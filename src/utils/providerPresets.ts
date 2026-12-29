@@ -14,6 +14,7 @@ export type SupportedProviderPresetId =
   | "opencode"
   | "copilot"
   | "ollama"
+  | "magpie"
   | "local_openai";
 
 export type ProviderPresetId = SupportedProviderPresetId | "customized";
@@ -35,6 +36,10 @@ export function resolveProviderPresetId(group: {
   presetIdOverride?: ProviderPresetId;
 }): ProviderPresetId {
   if (group.authMode !== "api_key") return "customized";
+  // Existing local rows were created before Magpie had a preset.
+  if (group.presetIdOverride === "local_openai" && isMagpieBase(group.apiBase)) {
+    return "magpie";
+  }
   return (
     normalizeProviderPresetId(group.presetIdOverride) ??
     detectProviderPreset(group.apiBase || "")
@@ -470,6 +475,17 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
     requiresApiKey: false,
   },
   {
+    id: "magpie",
+    label: "Magpie",
+    defaultApiBase: "http://127.0.0.1:3425/v1",
+    defaultProtocol: "responses_api",
+    supportedProtocols: ["responses_api", "openai_chat_compat"],
+    supportsResponsesEndpoint: true,
+    helperText: "Local Magpie uses Responses API by default. Leave the key blank unless your local proxy requires it.",
+    matches: isMagpieBase,
+    requiresApiKey: false,
+  },
+  {
     id: "local_openai",
     label: "Local (OpenAI-compatible)",
     defaultApiBase: "http://localhost:1234/v1",
@@ -546,6 +562,12 @@ export function providerSupportsResponsesEndpoint(apiBase: string): boolean {
   return Boolean(preset.supportsResponsesEndpoint);
 }
 
+export function isMagpieBase(apiBase?: string): boolean {
+  return /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):3425\/v1(?:\/responses)?\/?$/i.test(
+    apiBase?.trim() || "",
+  );
+}
+
 /** Magpie's local Responses endpoint accepts PDF data directly. This does
  * not imply that an arbitrary relay implements PDF input or /v1/files. */
 export function supportsInlineResponsesPdf(
@@ -556,9 +578,7 @@ export function supportsInlineResponsesPdf(
   return (
     protocol === "responses_api" &&
     (!authMode || authMode === "api_key") &&
-    /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):3425\/v1\/?$/i.test(
-      apiBase?.trim() || "",
-    )
+    isMagpieBase(apiBase)
   );
 }
 

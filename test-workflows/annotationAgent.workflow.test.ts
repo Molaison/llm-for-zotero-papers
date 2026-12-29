@@ -41,9 +41,8 @@ describe("workflow: answer an annotation with a second PDF page", function () {
       Zotero.Prefs.clear(prefix + "lastUsedRuntimeMode", true);
       const model = {
         id: "annotation-fixture-model",
-        model: "gpt-4.1",
+        model: "gpt-6.3-astra",
         temperature: 0.3,
-        providerProtocol: "responses_api" as const,
         outputTokenLimit: { mode: "auto" as const },
       };
       setModelProviderGroups([
@@ -51,8 +50,8 @@ describe("workflow: answer an annotation with a second PDF page", function () {
           id: "annotation-fixture",
           authMode: "api_key",
           apiBase,
-          apiKey: "fixture",
-          providerProtocol: "responses_api",
+          apiKey: "",
+          providerProtocol: "openai_chat_compat",
           models: [model],
         },
       ]);
@@ -111,6 +110,26 @@ describe("workflow: answer an annotation with a second PDF page", function () {
         await Zotero.Promise.delay(50);
       assert.isOk(checkbox(), "the sticky note appears in the drawer");
       checkbox()!.click();
+      root.querySelector<HTMLButtonElement>("#llm-annotation-preview")!.click();
+      const preview = () =>
+        root.querySelector<HTMLSelectElement>("#llm-annotation-images select");
+      const waitUntil = Date.now() + 12000;
+      while (!preview() && Date.now() < waitUntil)
+        await Zotero.Promise.delay(80);
+      assert.equal(
+        preview()?.options.length,
+        2,
+        "one overview, one native detail",
+      );
+      const previewImage = () =>
+        root.querySelector<HTMLImageElement>("#llm-annotation-images img")!.src;
+      const overview = previewImage();
+      preview()!.selectedIndex = 1;
+      preview()!.dispatchEvent(
+        new (root.ownerDocument!.defaultView as any).Event("change"),
+      );
+      const detail = previewImage();
+      assert.notEqual(detail, overview);
       toggle.click();
       const selector = { itemId: paper.id, contextItemId: pdf.id };
       let batchId = "";
@@ -175,7 +194,15 @@ describe("workflow: answer an annotation with a second PDF page", function () {
       assert.include(JSON.stringify(sent[0].input), target.comment);
       assert.include(JSON.stringify(sent[0].input), "v1");
       assert.notInclude(JSON.stringify(sent[0].input), target.version);
-      assert.include(JSON.stringify(sent[0].input), "input_image");
+      const parts = sent[0].input.flatMap((m: any) => m.content || []);
+      const images = parts.filter((p: any) => p.type === "input_image");
+      assert.deepEqual(
+        images.map((p: any) => p.image_url),
+        [overview, detail],
+      );
+      assert.isTrue(images.every((p: any) => p.detail === "high"));
+      assert.include(parts[parts.indexOf(images[1]) - 1].text, "Q1");
+      assert.equal(sent[0].model, "gpt-6.3-astra");
       assert.notInclude(
         JSON.stringify(sent[0].input),
         "input_file",

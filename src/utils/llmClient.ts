@@ -98,6 +98,7 @@ import {
   detectProviderPreset,
   getProviderPreset,
   isGrokApiBase,
+  isMagpieBase,
   providerSupportsFileUploads,
   supportsInlineResponsesPdf,
   type SupportedProviderPresetId,
@@ -527,12 +528,13 @@ function getApiConfig(overrides?: {
             : "");
   const apiBase = resolvedApiBase.trim().replace(/\/$/, "");
   const apiKey = (
-    overrides?.apiKey ||
-    defaultEntry?.apiKey ||
-    defaultProviderGroup?.apiKey ||
-    getPref("apiKeyPrimary") ||
-    getPref("apiKey") ||
-    ""
+    // A selected keyless provider must never inherit another row's credentials.
+    overrides?.apiKey ??
+    (overrides?.apiBase && apiBase !== prefApiBase.trim().replace(/\/$/, "")
+      ? ""
+      : defaultEntry?.apiKey ??
+        defaultProviderGroup?.apiKey ??
+        (getPref("apiKeyPrimary") || getPref("apiKey") || ""))
   ).trim();
   const modelPrimary =
     defaultEntry?.model ||
@@ -555,6 +557,7 @@ function getApiConfig(overrides?: {
       if (defaultProviderGroup?.providerProtocol)
         return defaultProviderGroup.providerProtocol;
     }
+    if (authMode === "api_key" && isMagpieBase(apiBase)) return "responses_api";
     return inferLegacyProviderProtocol({ authMode, apiBase });
   })();
 

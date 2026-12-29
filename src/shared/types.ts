@@ -313,6 +313,8 @@ export type AnnotationReplyTarget = {
   position: { pageIndex: number; rects: number[][]; nextPageRects?: number[][] };
 };
 export type AnnotationReplyPage = {
+  /** Ordered after this page's overview in the outgoing image sequence. */
+  details?: Array<{ marker: string; dataURL: string; nearbyText?: string }>;
   attachmentID: number;
   pageIndex: number;
   dataURL: string;
@@ -323,7 +325,7 @@ export type AnnotationReplyBatch = {
   protocol: "zotero-annotation-replies/v1";
   conversationKey: number;
   createdAt: number;
-  status: "inflight" | "uncertain" | "answered" | "invalid" | "applied" | "not-sent";
+  status: "inflight" | "uncertain" | "answered" | "invalid" | "applied" | "not-sent" | "released";
   targets: AnnotationReplyTarget[];
   pages: AnnotationReplyPage[];
   /** Zotero note key per selected identity, scoped to this version's batch. */

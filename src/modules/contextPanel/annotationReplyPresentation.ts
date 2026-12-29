@@ -24,6 +24,8 @@ export function annotationStatusLabel(
       return "解析失败（未写回）";
     case "applied":
       return "已回答（不重发）";
+    case "released":
+      return "已解锁，可重新选择";
     case "not-sent":
       return "未发送";
     default:

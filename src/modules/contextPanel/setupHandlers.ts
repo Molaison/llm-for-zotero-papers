@@ -4713,7 +4713,7 @@ export function setupHandlers(
         addChoice(
           "pdf",
           "PDF 原件",
-          "发送问题时将整份 PDF 附给当前模型。批注 Agent 只读取相关页面。",
+          "发送问题时将整份 PDF 附给当前模型。批注问答只发标记页和局部图。",
         );
       }
     }
@@ -5494,6 +5494,12 @@ export function setupHandlers(
     });
   }
 
+  const modelRouteHint = (entry: RuntimeModelEntry) => {
+    if (entry.providerLabel !== "Magpie") return "";
+    return entry.providerProtocol === "responses_api"
+      ? "，Responses API"
+      : "，Chat Completions";
+  };
   const getModelChoices = () => {
     const choices = isClaudeConversationSystem()
       ? getClaudeRuntimeModelEntries()
@@ -5541,7 +5547,7 @@ export function setupHandlers(
     const currentModelDisplay =
       selectedEntry?.displayModelLabel || currentModel;
     const currentModelHint = selectedEntry
-      ? `${selectedEntry.providerLabel}，${selectedEntry.displayModelLabel || selectedEntry.model}`
+      ? `${selectedEntry.providerLabel}，${selectedEntry.displayModelLabel || selectedEntry.model}${modelRouteHint(selectedEntry)}`
       : currentModel;
     return {
       selectedEntryId: selectedEntry?.entryId || "",
@@ -5776,7 +5782,7 @@ export function setupHandlers(
 
   const getModelOptionTitle = (entry: RuntimeModelEntry): string => {
     if (!isClaudeConversationSystem()) {
-      return `${entry.providerLabel}，${entry.model}`;
+      return `${entry.providerLabel}，${entry.model}${modelRouteHint(entry)}`;
     }
     const catalogModel =
       claudeModelCatalogModels.find((model) => model.value === entry.model) ||
