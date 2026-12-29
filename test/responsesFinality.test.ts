@@ -437,3 +437,21 @@ describe("Responses terminal integrity", function () {
     }
   });
 });
+
+describe("Magpie Responses stream finality", function() {
+  it("preserves finalized parts only for a metadata-only Magpie completion", async function() {
+    const draft = { type: "response.output_text.delta", delta: "draft" };
+    const final = { type: "response.output_text.done", text: "page 2" };
+    const parse = async (events: unknown[], enabled = true) =>
+      (await parseResponsesStream(stream(events), () => {}, undefined, undefined, {
+        preserveMagpieFinalParts: enabled,
+      })).text;
+    assert.equal(await parse([draft, final, completed()]), "page 2");
+    assert.equal(await parse([draft, completed()]), "");
+    assert.equal(await parse([draft, final, completed()], false), "");
+    assert.equal(await parse([draft, final, {
+      type: "response.completed",
+      response: { status: "completed", output_text: "", output: [] },
+    }]), "");
+  });
+});

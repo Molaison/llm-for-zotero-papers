@@ -297,6 +297,8 @@ export type CodexConversationSummary = {
 
 /** Frozen, library-qualified identity and user-authored version for PDF replies. */
 export type AnnotationReplyTarget = {
+  /** Short model-facing reference scoped to one frozen batch and identity. */
+  replyVersionRef?: string;
   identity: string;
   version: string;
   libraryID: number;

@@ -16,6 +16,10 @@ export class ResponsesText {
   private readonly items = new Map<string, string>();
   private finalText: string | undefined;
 
+  get allPartsFinal(): boolean {
+    return this.parts.size > 0 && [...this.parts.values()].every((part) => part.final);
+  }
+
   get text(): string {
     return (
       this.finalText ??
