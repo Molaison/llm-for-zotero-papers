@@ -5,13 +5,14 @@
  * focused tool can reuse target resolution, caching, and multimodal
  * helpers without duplicating code.
  */
-import type { ChatAttachment, PaperContextRef } from "../../../shared/types";
+import type { PaperContextRef } from "../../../shared/types";
 import { readAttachmentBytes } from "../../../services/attachmentStorage";
 import type {
   AgentModelContentPart,
   AgentRuntimeRequest,
   AgentToolDefinition,
 } from "../../types";
+import { findScopedPaper } from "../../services/pdfService";
 import type { ZoteroGateway } from "../../services/zoteroGateway";
 import { getTurnPaperScopeFromRequest } from "../../context/requestTurnPaperScope";
 import { getActiveTurnPaper } from "../../context/turnPaperScope";
@@ -195,6 +196,12 @@ function selectorIssues(
     mode === "visual" &&
     (isNonEmptyString(value.attachmentId) || isNonEmptyString(value.name));
   if (
+    identifiesUpload &&
+    (value.itemId !== undefined || value.contextItemId !== undefined)
+  ) {
+    issues.push(`${path} must identify either an upload or a Zotero item.`);
+  }
+  if (
     (value.itemId !== undefined || !identifiesUpload) &&
     !isPositiveInteger(value.itemId)
   )
@@ -356,6 +363,7 @@ function unresolvedTargetMessage(target: PdfTarget): string {
 function resolveTarget(
   target: PdfTarget,
   zoteroGateway: ZoteroGateway,
+  request: AgentRuntimeRequest,
 ): PaperContextRef | null {
   const paperContext = target.paperContext;
   if (paperContext && target.itemId && target.itemId !== paperContext.itemId) {
@@ -375,7 +383,17 @@ function resolveTarget(
     );
   }
   const itemId = target.itemId || paperContext?.itemId;
-  const contextItemId = target.contextItemId || paperContext?.contextItemId;
+  const scoped = itemId
+    ? findScopedPaper(
+        getTurnPaperScopeFromRequest(request),
+        itemId,
+        target.contextItemId || paperContext?.contextItemId,
+      )
+    : undefined;
+  const contextItemId =
+    target.contextItemId ||
+    paperContext?.contextItemId ||
+    scoped?.contextItemId;
   if (itemId || contextItemId) {
     const resolved = zoteroGateway.resolvePaperContextTarget({
       itemId,
@@ -390,6 +408,9 @@ function resolveTarget(
         "conflicting_paper_identity",
         "The explicit paper target resolved to a different Zotero paper.",
       );
+    }
+    if (resolved && scoped?.contentSourceMode) {
+      return { ...resolved, contentSourceMode: scoped.contentSourceMode };
     }
     return resolved;
   }
@@ -450,7 +471,11 @@ export function resolveDefaultTargets(
   if (targets?.length) {
     const resolved: PaperContextRef[] = [];
     for (const explicitTarget of targets) {
-      const paperContext = resolveTarget(explicitTarget, zoteroGateway);
+      const paperContext = resolveTarget(
+        explicitTarget,
+        zoteroGateway,
+        context.request,
+      );
       if (!paperContext) {
         throw new Error(unresolvedTargetMessage(explicitTarget));
       }
@@ -459,7 +484,7 @@ export function resolveDefaultTargets(
     return dedupePaperContextRefs(resolved).slice(0, maxCount);
   }
   if (target) {
-    const paperContext = resolveTarget(target, zoteroGateway);
+    const paperContext = resolveTarget(target, zoteroGateway, context.request);
     if (!paperContext) {
       throw new Error(unresolvedTargetMessage(target));
     }
@@ -473,21 +498,6 @@ export function resolveDefaultTargets(
   return dedupePaperContextRefs(activePaper ? [activePaper] : []).slice(
     0,
     maxCount,
-  );
-}
-
-// ---------------------------------------------------------------------------
-// Attachment helpers
-// ---------------------------------------------------------------------------
-
-export function firstNonImageAttachment(
-  attachments: ChatAttachment[] | undefined,
-): ChatAttachment | null {
-  const entries = Array.isArray(attachments) ? attachments : [];
-  return (
-    entries.find(
-      (entry) => entry.category !== "image" && Boolean(entry.storedPath),
-    ) || null
   );
 }
 

@@ -12,7 +12,10 @@ import type { QuoteCitation } from "../../../shared/types";
 import { parseDocumentReferences } from "../../../shared/documentReferences";
 import type { PdfService } from "../../services/pdfService";
 import type { PdfPageService } from "../../services/pdfPageService";
-import { parsePageSelectionValue } from "../../services/pdfPageService";
+import {
+  parsePageSelectionValue,
+  MAX_PAGES_PER_READ,
+} from "../../services/pdfPageService";
 import type { RetrievalService } from "../../services/retrievalService";
 import type { ZoteroGateway } from "../../services/zoteroGateway";
 import { readOnlyInvocationPlan } from "../../authorization/invocationPlan";
@@ -389,6 +392,11 @@ async function buildMineruVisualRedirect(params: {
   const mineruCacheDir = normalizeString(paperContext?.mineruCacheDir);
   if (!paperContext) return null;
   const query = params.input.query || params.context.request.userText || "";
+  if (
+    !parseDocumentReferences(query).length &&
+    !/\b(?:figures?|figs?)\b|图表|插图|图片/i.test(query)
+  )
+    return null;
   return {
     mode: "visual",
     status: "use_figures_mode",
@@ -1089,7 +1097,7 @@ export function createPaperReadTool(
     spec: {
       name: "paper_read",
       description:
-        "Read content from the active or targeted paper through one semantic tool. Provide target or targets, never both; omit both to use the current turn's paper scope. Use mode:'overview' for bounded summaries, mode:'targeted' with sections for known section names or query for specific textual evidence, mode:'outline' when section ids or chunk ranges are needed, mode:'full' for comprehensive full-text reading when useful, mode:'figures' for precise extracted figures from Zotero library PDFs, mode:'visual' for rendered PDF pages/layout, and mode:'capture' for the currently visible Zotero reader page.",
+        "Read the active or specified paper. Provide target or targets, never both. Omit both for the active paper. Use mode:'overview' for bounded summaries, mode:'targeted' with sections for known section names or query for specific textual evidence, mode:'outline' when section ids or chunk ranges are needed, mode:'full' for comprehensive full-text reading when useful, mode:'figures' for precise extracted figures from Zotero library PDFs, mode:'visual' for rendered PDF pages/layout, and mode:'capture' for the currently visible Zotero reader page.",
       inputSchema: {
         type: "object",
         additionalProperties: false,
@@ -1111,7 +1119,7 @@ export function createPaperReadTool(
           target: {
             type: "object",
             description:
-              "Optional explicit paper or visual target. Provide target or targets, never both; omit both to use the current turn's paper scope.",
+              "A paper selector. Pass contextItemId for the exact Zotero attachment.",
             properties: {
               ...PAPER_TARGET_SELECTOR_SCHEMA.properties,
               attachmentId: { type: "string" },
@@ -1128,7 +1136,7 @@ export function createPaperReadTool(
             type: "array",
             minItems: 1,
             description:
-              "Optional explicit paper targets. Provide target or targets, never both; omit both to use the current turn's paper scope.",
+              "Paper selectors for a batch. Provide target or targets, never both.",
             items: PAPER_TARGET_SELECTOR_SCHEMA,
           },
           query: { type: "string" },
@@ -1153,6 +1161,7 @@ export function createPaperReadTool(
               "Section ids from an outline read; restricts a targeted read to those sections",
           },
           pages: {
+            description: `Physical PDF pages counted from 1. Use targeted for text, visual for page images, or figures for figure crops. Use [4,5] or "4-5", up to ${MAX_PAGES_PER_READ} pages.`,
             anyOf: [
               { type: "string" },
               { type: "number" },
@@ -1309,7 +1318,24 @@ export function createPaperReadTool(
       if (!validateObject<Record<string, unknown>>(args)) {
         return fail("Expected an object");
       }
-      const mode = normalizeMode(args.mode);
+      const pages = normalizePages(args.pages);
+      if (
+        args.pages != null &&
+        !pages?.length &&
+        !(Array.isArray(args.pages) && !args.pages.length) &&
+        !(typeof args.pages === "string" && !args.pages.trim())
+      ) {
+        return fail(
+          `pages must give PDF page numbers from 1, e.g. [4,5] or "4-5", up to ${MAX_PAGES_PER_READ} pages.`,
+        );
+      }
+      const mode =
+        !args.mode && pages?.length ? "targeted" : normalizeMode(args.mode);
+      if (pages?.length && !["targeted", "visual", "figures"].includes(mode)) {
+        return fail(
+          "Use mode:'targeted', 'visual' or 'figures' to read specific PDF pages.",
+        );
+      }
       if (
         args.figureLabels !== undefined &&
         (!Array.isArray(args.figureLabels) ||
@@ -1370,7 +1396,7 @@ export function createPaperReadTool(
         queryVariants: normalizeStringArray(args.queryVariants),
         sections: normalizeStringArray(args.sections),
         sectionIds: normalizeStringArray(args.sectionIds),
-        pages: normalizePages(args.pages),
+        pages,
         neighborPages: normalizePositiveInt(args.neighborPages),
         maxChars: normalizePositiveInt(args.maxChars),
         topK: normalizePositiveInt(args.topK),
