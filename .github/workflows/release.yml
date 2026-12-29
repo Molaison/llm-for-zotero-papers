@@ -28,8 +28,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        timeout-minutes: 3
         with:
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Resolve version and avoid overwriting published releases
         id: version
@@ -80,8 +81,10 @@ jobs:
           set -euo pipefail
           jq -e --arg url "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/llm-for-zotero.xpi" \
             '.addons["zotero-llm@github.com.yilewang"].updates[0].update_link == $url' .scaffold/build/update-beta.json
-          if git rev-parse --verify "refs/tags/$TAG" >/dev/null 2>&1; then
-            test "$(git rev-parse "$TAG^{commit}")" = "$GITHUB_SHA"
+          existing_tag=$(git ls-remote --refs origin "refs/tags/$TAG")
+          if [[ -n "$existing_tag" ]]; then
+            git fetch --depth=1 --no-tags origin "refs/tags/$TAG:refs/tags/$TAG"
+            test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$GITHUB_SHA"
           else
             git tag "$TAG" "$GITHUB_SHA"
             git push origin "refs/tags/$TAG"
@@ -98,17 +101,8 @@ jobs:
         env:
           TAG: ${{ steps.version.outputs.tag }}
         run: |
-          cat > "$RUNNER_TEMP/papers-notes.md" <<'EOF'
-          CPR / ChatGPT Web papers 定制版。下载 llm-for-zotero.xpi 后从 Zotero 插件管理器安装。
-
-          保留单篇论文固定对话、首次 PDF 上传、六模型/思考强度和短标题命名。新增 GPT-6 Sol、GPT-6 Sol Instant。
-          同步远端对话会用远端已保存问答替换当前聊天，并保留输入框草稿；同步后可继续在原论文会话中提问。
-          新增 Zotero 内可操作的 bar/line/point 图表：经服务端输出结构化数据后，使用本地安全 SVG 渲染，支持缩放、平移、系列开关与数据表；不执行来自远端的 HTML/JS。
-          进一步支持结构化 area 面积图、pie 饼图、heatmap 热力图；Papers 连接测试会拦截错误协议，避免误发匿名论文推理。
-          对于不支持的 ChatGPT widget，仍提供原生 ChatGPT 对话链接查看。缺少原始结构化数据的远端历史无法凭纯文本重建图表。
-          配套 QA2 服务修复首次 PDF 提交前内容丢失：确认尚未点击 Send 时允许一次安全重试；发送状态不明的 PDF 不自动重传。
-          本 XPI Release 本身不部署 CPR 服务，不包含 API key、生产配置或用户论文。
-          papers.11 起启用 Zotero 自动更新，仅从本 fork 获取新版。旧版本首次需手动安装一次，之后自动检查更新。
-          EOF
-          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease --notes-file "$RUNNER_TEMP/papers-notes.md"
+          notes="docs/releases/$TAG.md"
+          if [[ -s "$notes" ]]; then
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease --title "Papers ${TAG#v}" --notes-file "$notes"
+          fi
           echo "Published https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"
