@@ -1,3 +1,4 @@
+import { supportsInlineResponsesPdf } from "../utils/providerPresets";
 import { isTextOnlyModel } from "./modelChecks";
 import type { ProviderCapabilities, ProviderParams } from "./types";
 import * as native from "./tiers/native";
@@ -34,6 +35,11 @@ export function resolveProviderCapabilities(
       model: params.model,
       apiBase: params.apiBase || "",
     }).directWebPdf;
+  const inlinePdf = supportsInlineResponsesPdf(
+    params.apiBase,
+    params.protocol,
+    params.authMode,
+  );
   const pdfDisabled =
     inputMode === "text_only" ||
     (inputMode === "auto" && isTextOnlyModel(params.model));
@@ -46,10 +52,10 @@ export function resolveProviderCapabilities(
 
   return {
     ...base,
-    ...(cprDirectWebPdf ? { pdf: "native" as const } : {}),
+    ...(cprDirectWebPdf || inlinePdf ? { pdf: "native" as const } : {}),
     promptCache: resolvePromptCacheCapability(params),
     images,
-    multimodal: images || (!pdfDisabled && base.pdf !== "none"),
+    multimodal: images || (!pdfDisabled && (inlinePdf || base.pdf !== "none")),
     ...(pdfDisabled ? { pdf: "none" as const } : {}),
   };
 }

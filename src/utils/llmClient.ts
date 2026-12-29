@@ -99,6 +99,7 @@ import {
   getProviderPreset,
   isGrokApiBase,
   providerSupportsFileUploads,
+  supportsInlineResponsesPdf,
   type SupportedProviderPresetId,
 } from "./providerPresets";
 import {
@@ -116,7 +117,7 @@ import {
   resolveProviderTransportEndpoint,
 } from "./providerTransport";
 import { parseDataUrl } from "../shared/dataUrl";
-import { readFileRefAsBase64 } from "../agent/model/shared";
+import { encodeBytesBase64, readFileRefAsBase64 } from "../agent/model/shared";
 import { buildMultipartRequest } from "./multipart";
 import {
   applyModelInputTokenCap,
@@ -1228,6 +1229,50 @@ function buildUploadRequest(params: {
           ) as ArrayBuffer)
         : request.body,
   };
+}
+
+export async function readInlineResponsesPdf(
+  file: ChatFileAttachment,
+  signal?: AbortSignal,
+) {
+  throwIfAborted(signal);
+  if (!file.storedPath || !isResponsesPdf(file)) {
+    throw new Error("PDF attachment is missing or unreadable.");
+  }
+  const bytes = await readLocalFileBytes(file.storedPath);
+  throwIfAborted(signal);
+  if (!new TextDecoder().decode(bytes.subarray(0, 1024)).includes("%PDF-")) {
+    throw new Error("The selected attachment does not contain a PDF header.");
+  }
+  return {
+    type: "input_file" as const,
+    filename: file.name.split(/[\\/]/).pop() || "document.pdf",
+    file_data: "data:application/pdf;base64," + encodeBytesBase64(bytes),
+  };
+}
+
+function isResponsesPdf(file: ChatFileAttachment) {
+  return file.mimeType === "application/pdf" || /\.pdf$/i.test(file.name);
+}
+
+type InlinePdf = Awaited<ReturnType<typeof readInlineResponsesPdf>>;
+
+async function prepareInlinePdfs(
+  params: ChatParams,
+  apiBase: string,
+  protocol?: string,
+  authMode?: string,
+): Promise<InlinePdf[]> {
+  const files: InlinePdf[] = [];
+  if (!supportsInlineResponsesPdf(apiBase, protocol, authMode)) return files;
+  for (const file of params.attachments ?? []) {
+    if (!isResponsesPdf(file)) continue;
+    if (params.inputMode === "text_only") {
+      throw new Error("PDF attachments require a multimodal model.");
+    }
+    files.push(await readInlineResponsesPdf(file, params.signal));
+  }
+  return files;
 }
 
 async function uploadAttachmentForResponses(params: {
@@ -3383,6 +3428,7 @@ function createChatPayloadBuilder(params: {
   messages: ChatMessage[];
   useResponses: boolean;
   responseFileIds?: string[];
+  inlinePdfs?: InlinePdf[];
   authMode: ModelProviderAuthMode;
   apiBase: string;
   providerProtocol?: ProviderProtocol;
@@ -3418,6 +3464,16 @@ function createChatPayloadBuilder(params: {
           preserveSystemMessages: isGrokApiBase(apiBase),
         })
       : null;
+    if (responsesInput && params.inlinePdfs?.length) {
+      const last = responsesInput.input.at(-1);
+      if (last?.role !== "user") throw new Error("Missing message for PDF input.");
+      last.content = [
+        ...(typeof last.content === "string"
+          ? [{ type: "input_text" as const, text: last.content }]
+          : last.content),
+        ...params.inlinePdfs,
+      ];
+    }
     const chatMessages = useResponses
       ? messages
       : mergeSystemMessagesForChatPayload(messages);
@@ -4465,8 +4521,13 @@ export async function callLLM(params: ChatParams): Promise<ModelTurnOutcome> {
   const useResponses =
     providerProtocol === "responses_api" ||
     providerProtocol === "codex_responses";
+  const inlinePdfs = await prepareInlinePdfs(
+    params,
+    apiBase,
+    providerProtocol,
+    authMode,
+  );
   // Only upload files via /v1/files for providers that actually host that endpoint.
-  // Third-party relays using responses_api get inline base64 instead (via buildResponsesInput).
   const canUploadFiles = useResponses && providerSupportsFileUploads(apiBase);
   const responseFileIds = canUploadFiles
     ? await uploadFilesForResponses({
@@ -4501,6 +4562,7 @@ export async function callLLM(params: ChatParams): Promise<ModelTurnOutcome> {
     authMode,
   });
   const buildPayload = createChatPayloadBuilder({
+    inlinePdfs,
     model,
     messages,
     useResponses,
@@ -4642,9 +4704,16 @@ export async function callLLMStream(
     if (encodedRequest.contentEncoding === "gzip") {
       headers["Content-Encoding"] = "gzip";
     }
-    const response = await getFetch()(resolveEndpoint(params.apiBase, "/v1/responses"), {
-      method: "POST", headers,
-      body: encodedRequest.body, signal: params.signal,
+    const response = await sendProviderRequest({
+      url: resolveEndpoint(params.apiBase, "/v1/responses"),
+      scope: params.requestScope ?? createProviderRequestScope(),
+      fetchFn: getFetch(),
+      init: {
+        method: "POST",
+        headers,
+        body: encodedRequest.body,
+        signal: params.signal,
+      },
     });
     if (!response.ok) {
       const failure = describeCprPapersHttpFailure({
@@ -4765,8 +4834,13 @@ export async function callLLMStream(
   const useResponses =
     providerProtocol === "responses_api" ||
     providerProtocol === "codex_responses";
+  const inlinePdfs = await prepareInlinePdfs(
+    params,
+    apiBase,
+    providerProtocol,
+    authMode,
+  );
   // Only upload files via /v1/files for providers that actually host that endpoint.
-  // Third-party relays using responses_api get inline base64 instead (via buildResponsesInput).
   const canUploadFiles = useResponses && providerSupportsFileUploads(apiBase);
   const responseFileIds = canUploadFiles
     ? await uploadFilesForResponses({
@@ -4801,6 +4875,7 @@ export async function callLLMStream(
     authMode,
   });
   const buildPayload = createChatPayloadBuilder({
+    inlinePdfs,
     model,
     messages,
     useResponses,

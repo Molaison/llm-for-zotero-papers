@@ -26,7 +26,10 @@ import { getOriginalAgentPermissionMode } from "../originalAgentPermissionMode";
 import { buildPermissionModeGuidance } from "./permissionModeGuidance";
 
 import { resolveProviderCapabilities } from "../../providers";
-import { providerSupportsFileUploads } from "../../utils/providerPresets";
+import {
+  providerSupportsFileUploads,
+  supportsInlineResponsesPdf,
+} from "../../utils/providerPresets";
 import type { ProviderCapabilities } from "../../providers";
 import { buildNotesDirectoryConfigSection } from "../../utils/notesDirectoryConfig";
 import { NOTE_EDITING_QUOTE_BLOCK_GUIDANCE } from "../../shared/quoteGuidance";
@@ -85,6 +88,11 @@ export function resolveRequestContentInputs(
   const pdfDocuments =
     capabilities.pdf === "native" &&
     (request.providerProtocol !== "responses_api" ||
+      supportsInlineResponsesPdf(
+        request.apiBase,
+        request.providerProtocol,
+        request.authMode,
+      ) ||
       providerSupportsFileUploads(request.apiBase || ""));
   return {
     images: capabilities.images,

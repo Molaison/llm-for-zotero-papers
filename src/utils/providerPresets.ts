@@ -546,6 +546,22 @@ export function providerSupportsResponsesEndpoint(apiBase: string): boolean {
   return Boolean(preset.supportsResponsesEndpoint);
 }
 
+/** Magpie's local Responses endpoint accepts PDF data directly. This does
+ * not imply that an arbitrary relay implements PDF input or /v1/files. */
+export function supportsInlineResponsesPdf(
+  apiBase?: string,
+  protocol?: string,
+  authMode?: string,
+): boolean {
+  return (
+    protocol === "responses_api" &&
+    (!authMode || authMode === "api_key") &&
+    /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):3425\/v1\/?$/i.test(
+      apiBase?.trim() || "",
+    )
+  );
+}
+
 /** Whether Responses requests may upload files to this provider. */
 export function providerSupportsFileUploads(apiBase: string): boolean {
   const id = detectProviderPreset(apiBase);

@@ -163,7 +163,7 @@ export function createAnnotationReplyController(deps: {
   );
   selectionSummary.setAttribute("role", "status");
   selectionSummary.setAttribute("aria-live", "polite");
-  trigger.append(selectionSummary);
+  trigger.append(createElement(doc, "span", "llm-annotation-label", { textContent: "批注" }), selectionSummary);
   const actions = deps.body.querySelector(".llm-actions-left");
   const source = actions?.querySelector("#llm-source-shortcut");
   actions?.insertBefore(trigger, source || null);

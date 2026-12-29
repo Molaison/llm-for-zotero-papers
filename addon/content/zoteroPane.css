@@ -17064,51 +17064,70 @@ item-pane-sidenav .llm-persistent-rail-entry[hidden] {
   display: none;
 }
 
-/* Round 5: give the context tray a readable order without wrapping or moving
-   any existing handler-owned nodes. Labels are presentation-only; the tray's
-   aria-label remains the accessible group name. */
-.llm-context-group-label {
-  flex: 0 0 100%;
-  min-width: 0;
-  margin: 3px 2px 0;
-  color: var(--bui-ink-2);
-  font-size: var(--llm-text-small);
-  font-weight: 650;
-  letter-spacing: 0.03em;
-  line-height: 1.2;
-  text-transform: uppercase;
-}
-
-.llm-context-group-label[data-context-group="add"] {
-  margin-top: 5px;
-  padding-top: 6px;
-  border-top: 0.5px solid var(--bui-line);
-}
-
-.llm-context-previews[data-scope="empty"] .llm-context-group-label {
-  display: none;
-}
-
-.llm-context-previews
-  > [data-context-group="current"]:not(.llm-context-group-label) {
-  border-color: var(--bui-line-strong);
-  background: var(--bui-surface);
-  border-radius: var(--bui-radius-chip);
-}
-
 .llm-context-previews > [data-context-group="added"] {
   border-color: var(--bui-line);
   background: var(--bui-field);
   border-radius: var(--bui-radius-chip);
 }
 
-@media (max-width: 420px) {
-  .llm-context-group-label {
-    margin-inline: 0;
-  }
-
-  .llm-context-group-label[data-context-group="add"] {
-    margin-top: 3px;
-    padding-top: 4px;
-  }
+/* The source and its delivery choice stay together in narrow reader panes. */
+.llm-paper-bar:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.llm-source-toggle::after {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-right: 1px solid currentColor;
+  border-bottom: 1px solid currentColor;
+  transform: translateY(-1px) rotate(45deg);
+}
+.llm-source-control[open] > .llm-source-toggle::after {
+  transform: translateY(1px) rotate(225deg);
+}
+.llm-paper-mode:empty {
+  display: none;
+}
+.llm-pdf-modes:not([hidden]) {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: var(--bui-radius-control);
+  background: var(--bui-inset);
+}
+.llm-pdf-modes .llm-pdf-choice {
+  appearance: none;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 4px 8px;
+  min-height: 28px;
+  color: var(--bui-ink-2);
+  font: inherit;
+  font-size: var(--llm-text-small);
+  border: 0.5px solid transparent;
+  border-radius: var(--bui-radius-chip);
+  background: transparent;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.llm-pdf-choice:hover {
+  background: var(--bui-hover);
+}
+.llm-pdf-choice[aria-pressed="true"] {
+  color: var(--bui-accent-ink);
+  background: var(--bui-accent-tint);
+  border-color: var(--bui-line-strong);
+  font-weight: 600;
+}
+.llm-pdf-choice:focus-visible {
+  outline: 2px solid var(--llm-indigo8);
+}
+.llm-actions-left > .llm-annotation-toggle {
+  padding-inline: 7px;
+  gap: 4px;
+  font-size: var(--llm-text-small);
+  background: var(--bui-field);
+  white-space: nowrap;
 }

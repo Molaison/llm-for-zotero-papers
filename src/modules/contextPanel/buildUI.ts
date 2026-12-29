@@ -865,24 +865,6 @@ function buildUI(body: Element, item?: Zotero.Item | null) {
   );
   selectedContextList.style.display = "none";
   selectedContextList.dataset.contextGroup = "added";
-  const currentContextLabel = createElement(
-    doc,
-    "span",
-    "llm-context-group-label",
-    { textContent: t("Current context") },
-  );
-  currentContextLabel.dataset.contextGroup = "current";
-  currentContextLabel.setAttribute("aria-hidden", "true");
-  currentContextLabel.hidden = !hasItem;
-  const addedContextLabel = createElement(
-    doc,
-    "span",
-    "llm-context-group-label",
-    { textContent: t("Add context") },
-  );
-  addedContextLabel.dataset.contextGroup = "add";
-  addedContextLabel.setAttribute("aria-hidden", "true");
-  addedContextLabel.hidden = !hasItem;
   contextPreviews.dataset.scope = isGlobalMode
     ? "library"
     : hasItem
@@ -895,12 +877,7 @@ function buildUI(body: Element, item?: Zotero.Item | null) {
   );
   // Agent mode is a composer concern: keep the same node and ID, but make it
   // visible beside the context chips instead of hiding it in the header menu.
-  contextPreviews.append(
-    currentContextLabel,
-    runtimeModeBtn,
-    selectedContextList,
-    addedContextLabel,
-  );
+  contextPreviews.append(runtimeModeBtn, selectedContextList);
 
   const paperPreview = createElement(doc, "div", "llm-paper-context-inline", {
     id: "llm-paper-context-preview",
@@ -946,7 +923,13 @@ function buildUI(body: Element, item?: Zotero.Item | null) {
     id: "llm-paper-bar",
   });
   paperBar.hidden = true;
-  paperBar.append(sourceControl);
+  const pdfModes = createElement(doc, "div", "llm-pdf-modes", {
+    id: "llm-pdf-modes",
+  });
+  pdfModes.hidden = true;
+  pdfModes.setAttribute("role", "group");
+  pdfModes.setAttribute("aria-label", t("Paper sources"));
+  paperBar.append(sourceControl, pdfModes);
   contextPreviews.prepend(paperBar);
   const sourceShortcut = createElement(
     doc,
@@ -1439,7 +1422,7 @@ function buildUI(body: Element, item?: Zotero.Item | null) {
   // Keep Add context in the same visible tray as Agent mode and selected
   // context. Moving the existing node preserves its event-handler contract.
   uploadSlot.dataset.contextGroup = "add";
-  contextPreviews.insertBefore(uploadSlot, addedContextLabel.nextSibling);
+  contextPreviews.insertBefore(uploadSlot, selectedContextList);
   actionsLeft.append(sourceShortcut);
   for (const button of [selectTextBtn, screenshotBtn])
     button.setAttribute("data-slash-base-item", "true");

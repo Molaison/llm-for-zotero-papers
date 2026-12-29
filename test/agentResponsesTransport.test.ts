@@ -1,3 +1,5 @@
+import { resolveProviderCapabilities } from "../src/providers";
+import { callLLM } from "../src/utils/llmClient";
 import { assert } from "chai";
 import { rejects } from "node:assert/strict";
 import { buildAgentResourceContextPlan } from "../src/agent/context/resourceContextPlan";
@@ -61,12 +63,13 @@ function params(apiBase = "https://relay.example/v1"): AgentStepParams {
 
 function mockTransport(
   fetch: (url: string, init: RequestInit) => Promise<Response>,
+  bytes = new Uint8Array([1]),
 ) {
   (globalThis as { ztoolkit?: unknown }).ztoolkit = {
     log: () => {},
     getGlobal: (key: string) => {
       if (key === "fetch") return fetch;
-      if (key === "IOUtils") return { read: async () => new Uint8Array([1]) };
+      if (key === "IOUtils") return { read: async () => bytes };
     },
   };
 }
@@ -207,6 +210,64 @@ describe("Responses agent transport", function () {
       role: "user",
       content: [{ type: "input_file", file_id: "uploaded" }],
     });
+  });
+
+  it("sends an explicit PDF inline to Magpie in Agent and Chat without enabling arbitrary file uploads", async function () {
+    const step = params("http://127.0.0.1:3425/v1");
+    const target = {
+      apiBase: step.request.apiBase!,
+      model: "ywl/gpt-6-sol",
+      protocol: "responses_api",
+    };
+    assert.equal(resolveProviderCapabilities(target).pdf, "native");
+    for (const override of [
+      { inputMode: "text_only" },
+      { protocol: "openai_chat_compat" },
+      { apiBase: "https://relay.example:3425/v1" },
+      { apiBase: "http://127.0.0.1:3425/v1/other" },
+    ]) {
+      assert.equal(
+        resolveProviderCapabilities({ ...target, ...override }).pdf,
+        "none",
+      );
+    }
+    const sent: any[] = [];
+    mockTransport(async (url, init) => {
+      assert.equal(url, target.apiBase + "/responses");
+      sent.push(JSON.parse(String(init.body)));
+      return Response.json({ status: "completed", output_text: "OK" });
+    }, new TextEncoder().encode("%PDF-test"));
+    step.messages = [{ role: "user", content: [file] }];
+    const adapter = createAgentModelAdapter(step.request);
+    assert.isTrue(
+      adapter.getCapabilities(step.request).contentInputs?.pdfDocuments,
+    );
+    assert.isFalse(adapter.getCapabilities(step.request).fileInputs);
+    await adapter.runStep(step);
+    const zotero = globalThis.Zotero;
+    try {
+      globalThis.Zotero = {
+        Prefs: { get: () => "", set: () => {} },
+      } as unknown as typeof Zotero;
+      await callLLM({
+        ...target,
+        providerProtocol: "responses_api",
+        apiKey: "fixture",
+        prompt: "Read this",
+        attachments: [file.file_ref],
+      });
+    } finally {
+      globalThis.Zotero = zotero;
+    }
+    assert.lengthOf(sent, 2);
+    for (const body of sent) {
+      assert.deepInclude(body.input.at(-1).content, {
+        type: "input_file",
+        filename: "source.pdf",
+        file_data: "data:application/pdf;base64," + btoa("%PDF-test"),
+      });
+      assert.notInclude(JSON.stringify(body), "/fixture/");
+    }
   });
 
   it("never sends a model request with a silently missing PDF", async function () {
