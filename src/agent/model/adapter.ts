@@ -24,6 +24,8 @@ export type AgentStepParams = {
   continuationMessages?: AgentModelMessage[];
   tools: ToolSpec[];
   signal?: AbortSignal;
+  /** An annotation batch only becomes uncertain once its model request starts. */
+  onProviderDispatch?: () => void;
   onTextDelta?: (delta: string) => void | Promise<void>;
   onReasoning?: (event: ReasoningEvent) => void | Promise<void>;
   onUsage?: (usage: UsageStats) => void | Promise<void>;

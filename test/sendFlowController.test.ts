@@ -1,4 +1,5 @@
 import { installAnnotationReplyTestDB } from "./helpers/annotationReplyDb";
+import { loadAnnotationReplyBatch } from "../src/utils/annotationReplyStore";
 import {
   listAnnotationReplyCandidates,
   prepareAnnotationReplyBatch,
@@ -93,6 +94,7 @@ describe("sendFlowController", function () {
       const h = createBaseDeps({
         annotationReplies: {
           hasSelection: () => true,
+          selectionKey: () => targets[0].version,
           prepare: async () => batch,
           settled: async () => {},
         },
@@ -118,11 +120,200 @@ describe("sendFlowController", function () {
     }
   });
 
+  it("routes a Responses batch with labelled images and exact selectors without another PDF upload", async function () {
+    const env = installAnnotationReplyTestDB();
+    try {
+      const pdf = env.attachment(34);
+      Object.assign(pdf, { parentID: 12 });
+      const comment = env.annotation(39, 34, "What does this diagram mean?");
+      const [candidate] = await listAnnotationReplyCandidates([34]);
+      const target = candidate.target!;
+      const batch = await prepareAnnotationReplyBatch([target], 101, [
+        {
+          attachmentID: 34,
+          pageIndex: 0,
+          dataURL: "data:image/png;base64,AA==",
+          context: "source page",
+        },
+      ]);
+      const h = createBaseDeps({
+        isAgentMode: () => true,
+        getSelectedProfile: () => ({
+          providerProtocol: "responses_api",
+          model: "gpt-4.1",
+          apiBase: "https://relay.example/v1",
+        }),
+        getSelectedFiles: () => [],
+        getSelectedImages: () => [],
+        getSelectedTextContextEntries: () => [],
+        getPdfModePaperContexts: () => [selectedPaper],
+        resolvePdfPaperAttachments: () =>
+          assert.fail("must use the Zotero attachment"),
+        annotationReplies: {
+          hasSelection: () => true,
+          selectionKey: () => target.version,
+          prepare: async () => batch,
+          settled: async () => {},
+        },
+        sendQuestion: async (
+          opts: import("../src/modules/contextPanel/types").SendQuestionOptions,
+        ) => {
+          assert.equal(opts.runtimeMode, "agent");
+          assert.equal(opts.question, "请逐条回答所选 PDF 文字批注。");
+          assert.include(opts.displayQuestion, batch.id);
+          assert.notInclude(opts.displayQuestion, comment.annotationComment);
+          assert.deepEqual(opts.images, [batch.pages[0].dataURL]);
+          assert.deepEqual(opts.annotationReply?.papers, [
+            { itemId: 12, contextItemId: 34 },
+          ]);
+          assert.equal(
+            opts.annotationReply?.sources.annotations[0].userComment,
+            comment.annotationComment,
+          );
+          assert.equal(
+            opts.annotationReply?.sources.pages[0].text,
+            "source page",
+          );
+          opts.onProviderDispatch!();
+          await opts.onAnnotationReplyComplete!(
+            JSON.stringify({
+              protocol: batch.protocol,
+              batchId: batch.id,
+              replies: [
+                {
+                  identity: target.identity,
+                  version: target.version,
+                  answer: "Explanation",
+                },
+              ],
+            }),
+            true,
+          );
+        },
+      });
+      h.inputBox.value = "";
+      await h.controller.doSend();
+      assert.include(comment.annotationComment, "Explanation");
+      assert.equal(env.saves(), 1);
+    } finally {
+      env.restore();
+    }
+  });
+
+  it("does not silently substitute a different annotation while resolving context", async function () {
+    let selection = "first";
+    const h = createBaseDeps({
+      annotationReplies: {
+        hasSelection: () => true,
+        selectionKey: () => selection,
+        prepare: () => assert.fail("the replacement must not be reserved"),
+        settled: async () => {},
+      },
+      resolveContextSource: async () => {
+        selection = "second";
+        return null;
+      },
+    });
+    await h.controller.doSend();
+    assert.equal(h.getCounts().sendCalled, 0);
+    assert.include(h.getLastStatus()?.message, "批注选择已变化");
+    assert.equal(h.inputBox.value, "ask question");
+  });
+
+  it("rejects additional files before resolving an annotation agent request", async function () {
+    const h = createBaseDeps({
+      isAgentMode: () => true,
+      getSelectedProfile: () => ({
+        providerProtocol: "responses_api",
+        model: "gpt-4.1",
+      }),
+      getSelectedFiles: () => [selectedFile],
+      getModelPdfSupport: () => assert.fail("no file resolution"),
+      annotationReplies: {
+        hasSelection: () => true,
+        selectionKey: () => "first",
+        prepare: () => assert.fail("no annotation reservation"),
+        settled: async () => {},
+      },
+    });
+    await h.controller.doSend();
+    assert.equal(h.getCounts().sendCalled, 0);
+    assert.include(h.getLastStatus()?.message, "请移除额外文件");
+    assert.equal(h.inputBox.value, "ask question");
+  });
+
+  for (const state of ["active", "transferred", "cancelled", "superseded"]) {
+    it(`checks Chat annotation ownership after persistence (${state})`, async function () {
+      const env = installAnnotationReplyTestDB();
+      try {
+        env.attachment(1);
+        const item = env.annotation(12, 1, "Original question");
+        const target = (await listAnnotationReplyCandidates([1]))[0].target!;
+        const batch = await prepareAnnotationReplyBatch([target], 101, [
+          {
+            attachmentID: 1,
+            pageIndex: 0,
+            dataURL: "data:image/png;base64,AA==",
+            context: "source page",
+          },
+        ]);
+        let key = 101;
+        let owner = 1;
+        const writable = state === "active" || state === "transferred";
+        const h = createBaseDeps({
+          getConversationKey: () => key,
+          isRequestOwner: (k: number, id: number) => k === key && id === owner,
+          annotationReplies: {
+            hasSelection: () => true,
+            selectionKey: () => target.version,
+            prepare: async () => batch,
+            settled: async () => {},
+          },
+          sendQuestion: async (
+            opts: import("../src/modules/contextPanel/types").SendQuestionOptions,
+          ) => {
+            assert.equal(opts.runtimeMode, "chat");
+            opts.onProviderDispatch!();
+            if (state === "cancelled") h.abortRequest();
+            if (state === "transferred") key = 202;
+            if (state === "superseded") owner++;
+            const raw = JSON.stringify({
+              protocol: batch.protocol,
+              batchId: batch.id,
+              replies: [
+                {
+                  identity: target.identity,
+                  version: target.version,
+                  answer: "Final answer",
+                },
+              ],
+            });
+            const result = await opts.onAnnotationReplyComplete!(
+              raw,
+              true,
+            ).then(() => "ok", String);
+            if (writable) assert.equal(result, "ok");
+            else assert.include(result, "请求已取消或被替换");
+          },
+        });
+        await h.controller.doSend();
+        const stored = await loadAnnotationReplyBatch(batch.id);
+        assert.equal(stored.status, writable ? "applied" : "uncertain");
+        assert.equal(env.saves(), writable ? 1 : 0);
+        if (!writable)
+          assert.equal(item.annotationComment, "Original question");
+      } finally {
+        env.restore();
+      }
+    });
+  }
+
   it("blocks annotation sends for image-disabled models before preparing a batch", async function () {
     let prepared = 0;
     const h = createBaseDeps({
       annotationReplies: {
         hasSelection: () => true,
+        selectionKey: () => "version",
         prepare: async () => {
           prepared++;
         },
@@ -478,6 +669,17 @@ describe("sendFlowController", function () {
     assert.deepEqual(runtimeRequest.attachments, [pdfAttachment]);
     assert.isUndefined(runtimeRequest.localDocuments);
     assert.isUndefined(runtimeRequest.pdfPaperContexts);
+    assert.deepInclude(runtimeRequest.selectedPaperContexts?.[0], pdfContext);
+    const scope = buildTurnPaperScope(runtimeRequest);
+    assert.isTrue(scope.ok);
+    if (scope.ok) {
+      const pdf = scope.scope.papers.find(
+        ({ paper }) => paper.contextItemId === 808,
+      );
+      assert.isDefined(pdf);
+      assert.notInclude(pdf?.roles, "raw_pdf");
+      assert.notInclude(pdf?.roles, "full_text");
+    }
   });
 
   it("splits mixed retry identities into exactly one ordinary, PDF, or full-text lane", function () {

@@ -263,6 +263,7 @@ import {
 import {
   filterManualPaperContextsAgainstAutoLoaded,
   isSamePaperContextRef,
+  isChatOnlyProfile,
   resolveRuntimeModeForConversation,
 } from "./modeBehavior";
 import {
@@ -1535,6 +1536,7 @@ export function setupHandlers(
       isRuntimeConversationSystem: isRuntimeConversationSystem(),
       runtimeConversationSystem: getConversationSystem(),
       isWebChat: isWebChatModeActive(),
+      profile: getSelectedProfile(),
       agentModeEnabled: getAgentModeEnabled(),
       displayConversationKind: resolveDisplayConversationKind(item),
       noteKind: noteSession?.noteKind || null,
@@ -1599,7 +1601,10 @@ export function setupHandlers(
       /* not ready */
     }
     // Hide the entire toggle when agent feature is disabled or in webchat mode.
-    const shouldHide = !agentFeatureEnabled || webChatActive;
+    const shouldHide =
+      !agentFeatureEnabled ||
+      webChatActive ||
+      isChatOnlyProfile(getSelectedProfile());
     runtimeModeBtn.style.display = shouldHide ? "none" : "";
     if (shouldHide) {
       panelRoot.dataset.runtimeMode = "chat";
@@ -1626,7 +1631,11 @@ export function setupHandlers(
     panelRoot.dataset.runtimeMode = mode;
   };
   const setCurrentRuntimeMode = (mode: ChatRuntimeMode) => {
-    if (!item || isRuntimeConversationSystem()) {
+    if (
+      !item ||
+      isRuntimeConversationSystem() ||
+      isChatOnlyProfile(getSelectedProfile())
+    ) {
       updateRuntimeModeButton();
       return;
     }

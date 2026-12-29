@@ -1,8 +1,4 @@
 import {
-  buildAgentRecoveryInstruction,
-  resolveAgentRecoverableCompletion,
-} from "./completion";
-import {
   buildReasoningPayload,
   buildPromptCachePayloadHints,
   postWithReasoningFallback,
@@ -19,11 +15,8 @@ import type { AgentModelAdapter, AgentStepParams } from "./adapter";
 import { buildAgentModelCapabilities } from "./contentCapabilities";
 import { resolveRequestContentInputs } from "./messageBuilder";
 import {
-  buildResponsesContinuationInput,
-  buildResponsesInitialInput,
-  type ResponsesPayload,
-  normalizeResponsesStepFromPayload,
-  parseResponsesStepStream,
+  buildResponsesStepInput,
+  finishResponsesStep,
 } from "./responsesShared";
 import { buildResponsesFunctionTools } from "./shared";
 import { CODEX_DIRECT_RESPONSES_URL } from "../../codexAuth/auth";
@@ -74,35 +67,16 @@ export class CodexResponsesAgentAdapter implements AgentModelAdapter {
       apiKey: request.apiKey || "",
       signal: params.signal,
     });
-    const initialInput = await buildResponsesInitialInput(params.messages, {
-      resolveFilePart: async (part) => [
+    const { instructions, inputItems } = await buildResponsesStepInput(
+      params,
+      this.conversationItems,
+      async (part) => [
         {
           type: "input_text" as const,
           text: `[Prepared file: ${part.file_ref.name}]`,
         },
       ],
-      signal: params.signal,
-    });
-    const instructions =
-      initialInput.instructions?.trim() ||
-      "You are the agent runtime inside a Zotero plugin.";
-    const followupInput = this.conversationItems
-      ? await buildResponsesContinuationInput(
-          params.continuationMessages || [],
-          {
-            resolveFilePart: async (part) => [
-              {
-                type: "input_text" as const,
-                text: `[Prepared file: ${part.file_ref.name}]`,
-              },
-            ],
-            signal: params.signal,
-          },
-        )
-      : [];
-    const inputItems = this.conversationItems
-      ? [...this.conversationItems, ...followupInput]
-      : initialInput.input;
+    );
     const isCodexDirect = request.authMode === "codex_auth";
     if (isCodexDirect) {
       assertCodexDirectModelAvailable(request.model || "");
@@ -163,54 +137,8 @@ export class CodexResponsesAgentAdapter implements AgentModelAdapter {
       },
       signal: params.signal,
     });
-    const normalized = response.body
-      ? await parseResponsesStepStream(
-          response.body,
-          params.onTextDelta,
-          params.onReasoning,
-          params.onUsage,
-        )
-      : normalizeResponsesStepFromPayload(
-          (await response.json()) as ResponsesPayload,
-        );
-
-    const recoveryReason = resolveAgentRecoverableCompletion(
-      normalized.completion,
-    );
-    if (recoveryReason) {
-      return {
-        kind: "incomplete",
-        reason: recoveryReason,
-        providerReason: normalized.completion.providerReason,
-        text: normalized.text,
-        recoveryInstruction: buildAgentRecoveryInstruction(
-          recoveryReason,
-          "tool call",
-        ),
-        assistantMessage: { role: "assistant", content: normalized.text },
-      };
-    }
-    this.conversationItems = [...inputItems, ...normalized.outputItems];
-
-    if (normalized.toolCalls.length) {
-      return {
-        kind: "tool_calls",
-        calls: normalized.toolCalls,
-        assistantMessage: {
-          role: "assistant",
-          content: normalized.text,
-          tool_calls: normalized.toolCalls,
-        },
-      };
-    }
-
-    return {
-      kind: "final",
-      text: normalized.text,
-      assistantMessage: {
-        role: "assistant",
-        content: normalized.text,
-      },
-    };
+    const result = await finishResponsesStep(response, params, inputItems);
+    this.conversationItems = result.conversationItems;
+    return result.step;
   }
 }

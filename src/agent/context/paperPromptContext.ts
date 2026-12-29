@@ -27,11 +27,18 @@ export async function preparePaperPromptContext(
   } = {},
 ): Promise<PaperPromptContext> {
   const result: PaperPromptContext = { blocks: [], quoteCitations: [] };
+  // Selected page images and text are already in the user turn. Additional
+  // evidence is read on demand from the exact selected PDFs.
+  if (request.annotationReply) return result;
   const scope = request.turnPaperScope;
   const papers = scope.papers
     .filter(
-      ({ roles }) =>
+      ({ roles, paper }) =>
         !roles.includes("raw_pdf") &&
+        !(
+          request.providerProtocol === "responses_api" &&
+          paper.contentSourceMode === "pdf"
+        ) &&
         (roles.includes("full_text") ||
           (!scope.collections.length && !scope.tags.length)),
     )

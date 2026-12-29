@@ -1,3 +1,7 @@
+import {
+  ANNOTATION_READ_MODES,
+  isAnnotationPaperRead,
+} from "../context/annotationReply";
 import { defaultInvocationPlan } from "../authorization/invocationPlan";
 import { RETIRED_TOOL_HINTS } from "../context/toolNames";
 import type { ActionContractService } from "../contracts/actionContract";
@@ -149,11 +153,35 @@ const MODEL_TOOL_DESCRIPTIONS: Readonly<Record<string, string>> = {
     "Persist validated Markdown and evidence as a versioned material reference.",
 };
 
-function modelToolSpec(spec: ToolSpec): ToolSpec {
+function modelToolSpec(spec: ToolSpec, annotationReply = false): ToolSpec {
   const compactSchema = compactModelSchema(spec.inputSchema) as Record<
     string,
     unknown
   >;
+  if (annotationReply && spec.name === "paper_read") {
+    // Only narrow the fresh compact copy. Normal conversations and MCP still
+    // need the original selector alternatives and reading modes.
+    const properties = compactSchema.properties as
+      | Record<string, Record<string, unknown>>
+      | undefined;
+    if (properties?.targets?.items) {
+      const selector = {
+        ...(properties.targets.items as object),
+        required: ["itemId", "contextItemId"],
+      };
+      properties.mode = { type: "string", enum: [...ANNOTATION_READ_MODES] };
+      properties.target = selector;
+      properties.targets.items = selector;
+      delete properties.figureLabels;
+      delete properties.includeSupplementary;
+    }
+    return {
+      ...spec,
+      description:
+        "Read only the selected annotation PDFs. Supply target or targets with exact itemId and contextItemId pairs from papers. Use overview for a summary, outline for section IDs, targeted for passages, or visual with a single target for page images. Pages are numbered from 1.",
+      inputSchema: compactSchema,
+    };
+  }
   return {
     ...spec,
     description: MODEL_TOOL_DESCRIPTIONS[spec.name] || spec.description,
@@ -175,7 +203,9 @@ export class AgentToolRegistry {
   ): AgentToolDefinition<any, any>[] {
     return Array.from(this.tools.values()).filter(
       (tool) =>
-        this.isModelVisibleTool(tool) && tool.isAvailable?.(request) !== false,
+        this.isModelVisibleTool(tool) &&
+        (!request.annotationReply || tool.spec.name === "paper_read") &&
+        tool.isAvailable?.(request) !== false,
     );
   }
 
@@ -210,7 +240,7 @@ export class AgentToolRegistry {
 
   listToolsForRequest(request: AgentRuntimeRequest): ToolSpec[] {
     return this.filterToolsForRequest(request).map((tool) =>
-      modelToolSpec(tool.spec),
+      modelToolSpec(tool.spec, Boolean(request.annotationReply)),
     );
   }
 
@@ -229,6 +259,14 @@ export class AgentToolRegistry {
     context: AgentToolContext,
     options: PreparedToolExecutionOptions = {},
   ): Promise<PreparedToolExecution> {
+    const batch = context.request?.annotationReply;
+    if (batch && !isAnnotationPaperRead(batch, call.name, call.arguments)) {
+      return createSyntheticErrorResult(
+        call,
+        "This batch only permits paper_read with explicit itemId and contextItemId from the selected PDFs.",
+        { inputRejected: true },
+      );
+    }
     const tool = this.tools.get(call.name);
     if (!tool) {
       if (isMalformedToolName(call.name)) {

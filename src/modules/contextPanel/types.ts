@@ -314,6 +314,7 @@ import type { ReasoningConfig as LLMReasoningConfig } from "../../utils/llmClien
 
 export type SendQuestionOptions = {
   annotationReplyBatchId?: string;
+  annotationReply?: import("../../agent/context/annotationReply").AnnotationReplyContext;
   onAnnotationReplyComplete?: (rawAnswer: string, complete: boolean) => Promise<void>;
   body: Element;
   item: Zotero.Item;

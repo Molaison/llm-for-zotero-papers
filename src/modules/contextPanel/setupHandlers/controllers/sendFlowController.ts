@@ -1,3 +1,5 @@
+import { buildAnnotationReplyContext } from "../../../../agent/context/annotationReply";
+import { isChatOnlyProfile } from "../../modeBehavior";
 import type { AnnotationReplyBatch } from "../../../../shared/types";
 import {
   annotationReplyPrompt,
@@ -91,6 +93,7 @@ export type SendFlowOptions =
 type SendFlowControllerDeps = {
   annotationReplies?: {
     hasSelection: () => boolean;
+    selectionKey: () => string;
     prepare: (
       conversationKey: number,
     ) => Promise<AnnotationReplyBatch | undefined>;
@@ -313,15 +316,16 @@ export function createSendFlowController(deps: SendFlowControllerDeps): {
     // `request.conversationKey` are captured above, so the send continues for
     // the conversation it was issued in, and rendering stays keyed by that
     // conversation.
-    const requestIsActive = () =>
-      deps.isRequestOwner(request.conversationKey, request.requestId) &&
-      !request.signal.aborted;
+    const requestIsActive = (key = request.conversationKey) =>
+      deps.isRequestOwner(key, request.requestId) && !request.signal.aborted;
     // Panel-level getters follow whatever conversation the panel shows, so
     // read them once, before the first await. A switch during preparation
     // must not change the runtime, profile, or model of this send.
     const panelSelectedProfile = deps.getSelectedProfile();
     const panel = {
       isAgentMode: deps.isAgentMode(),
+      hasAnnotationReplies: deps.annotationReplies?.hasSelection() || false,
+      annotationSelectionKey: deps.annotationReplies?.selectionKey(),
       isGlobalMode: deps.isGlobalMode(),
       isClaudeConversationSystem: deps.isClaudeConversationSystem(),
       isCodexConversationSystem: deps.isCodexConversationSystem(),
@@ -384,7 +388,8 @@ export function createSendFlowController(deps: SendFlowControllerDeps): {
       );
       const selectedTagContexts = deps.getSelectedTagContexts(item.id);
       const usesPluginAgentMode =
-        (panel.isAgentMode || panel.isClaudeConversationSystem) &&
+        ((panel.isAgentMode && !isChatOnlyProfile(earlyProfile)) ||
+          panel.isClaudeConversationSystem) &&
         !panel.isCodexConversationSystem;
       // Plugin Agent mode uses text/MinerU pipeline by default, but if the user
       // explicitly forced PDF mode on a paper, honour that choice.
@@ -462,11 +467,13 @@ export function createSendFlowController(deps: SendFlowControllerDeps): {
       const papersOwnsPdfUpload =
         earlyProfile?.paperRegistry === true && pdfModePaperContexts.length > 0;
       const earlyAdvancedParams = panel.advancedModelParams;
-      const hasAnnotationReplies =
-        deps.annotationReplies?.hasSelection() || false;
+      const { hasAnnotationReplies } = panel;
+      const annotationAgent = hasAnnotationReplies && usesPluginAgentMode;
       if (
         hasAnnotationReplies &&
-        (usesPluginAgentMode ||
+        ((annotationAgent &&
+          earlyProfile?.providerProtocol !== "responses_api") ||
+          panel.isClaudeConversationSystem ||
           panel.isCodexConversationSystem ||
           isWebChat ||
           panel.activeEditSession ||
@@ -480,13 +487,20 @@ export function createSendFlowController(deps: SendFlowControllerDeps): {
           ))
       ) {
         deps.setStatusMessage?.(
-          "批注回写请使用支持图片的 Chat / Papers 模型；不支持 Agent、网页、原生代理或编辑重试模式。",
+          "批注回写请使用支持图片的 Responses API Agent 或 Chat / Papers 模型；不支持网页、原生代理或编辑重试。",
           "error",
         );
         return;
       }
 
       const selectedBaseFiles = deps.getSelectedFiles(item.id);
+      if (annotationAgent && selectedBaseFiles.length) {
+        deps.setStatusMessage?.(
+          "批注 Agent 只读取所选批注对应的 PDF。请移除额外文件，或另开一轮提问。",
+          "error",
+        );
+        return;
+      }
       if (useCodexAttachmentPolicy) {
         const blockedAttachments =
           getBlockedCodexAppServerNativeAttachments(selectedBaseFiles);
@@ -527,7 +541,9 @@ export function createSendFlowController(deps: SendFlowControllerDeps): {
           uploadPdfForProvider: deps.uploadPdfForProvider,
           resolvePdfBytes: deps.resolvePdfBytes,
         },
-        paperContexts: pdfModePaperContexts,
+        // The annotation agent receives labelled pages and reads the original
+        // Zotero attachment on demand. Never upload an additional PDF copy.
+        paperContexts: annotationAgent ? [] : pdfModePaperContexts,
         selectedBaseFiles,
         selectedImageCountForBudget,
         profile: earlyProfile
@@ -614,7 +630,7 @@ export function createSendFlowController(deps: SendFlowControllerDeps): {
       if (!resolvedPromptText && hasImageInputs) {
         resolvedPromptText = "Please analyze the attached images.";
       }
-      if (!resolvedPromptText && hasAnnotationReplies)
+      if (hasAnnotationReplies && !text && !primarySelectedText)
         resolvedPromptText = "请逐条回答所选 PDF 文字批注。";
       if (!resolvedPromptText) return;
 
@@ -626,6 +642,7 @@ export function createSendFlowController(deps: SendFlowControllerDeps): {
       if (
         !text &&
         !primarySelectedText &&
+        !hasAnnotationReplies &&
         selectedScopeContextCount > 0 &&
         !selectedFiles.length &&
         !localDocuments.length &&
@@ -887,19 +904,32 @@ export function createSendFlowController(deps: SendFlowControllerDeps): {
       }).activeNoteContext;
       if (!requestIsActive()) return;
       if (hasAnnotationReplies) {
+        if (
+          panel.annotationSelectionKey !==
+          deps.annotationReplies?.selectionKey()
+        ) {
+          deps.setStatusMessage?.(
+            "批注选择已变化，请检查后重新发送。",
+            "error",
+          );
+          return;
+        }
         annotationBatch = await deps.annotationReplies!.prepare(
           textContextConversationKey,
         );
         if (!requestIsActive()) return;
-        if (annotationBatch) {
-          images.push(...annotationBatch.pages.map((page) => page.dataURL));
-          if (images.length > 9 && selectedProfile?.paperRegistry === true) {
-            throw new Error(
-              "Papers 批注批次最多 9 张图片（为首次 PDF 留一个附件位）；请缩小选择。没有发送模型。",
-            );
-          }
-          questionForSend += "\n\n" + annotationReplyPrompt(annotationBatch);
+        if (!annotationBatch) throw new Error("批注选择已变化，请重新选择。");
+        images.push(...annotationBatch.pages.map((page) => page.dataURL));
+        if (images.length > 9 && selectedProfile?.paperRegistry === true) {
+          throw new Error(
+            "Papers 批注批次最多 9 张图片（为首次 PDF 留一个附件位）；请缩小选择。没有发送模型。",
+          );
         }
+        if (images.length > MAX_SELECTED_IMAGES) {
+          throw new Error("图片数量超限，请减少截图或批注页后重试。");
+        }
+        if (!annotationAgent)
+          questionForSend += "\n\n" + annotationReplyPrompt(annotationBatch);
       }
       let webchatSendOutcome: "success" | "failed" | "cancelled" | null = null;
       const sendTask = deps.sendQuestion({
@@ -912,8 +942,19 @@ export function createSendFlowController(deps: SendFlowControllerDeps): {
         contextSource,
         question: questionForSend,
         annotationReplyBatchId: annotationBatch?.id,
+        annotationReply:
+          annotationAgent && annotationBatch
+            ? buildAnnotationReplyContext(annotationBatch)
+            : undefined,
         onAnnotationReplyComplete: annotationBatch
           ? async (raw, complete) => {
+              // Chat may transfer the same request to a durable conversation
+              // key while loading history. Check ownership after persistence.
+              if (
+                !requestIsActive() &&
+                !requestIsActive(deps.getConversationKey(item))
+              )
+                throw new Error("请求已取消或被替换，未回写批注。");
               if (!complete)
                 throw new Error(
                   "批注回答未完整结束；不回写、不自动重发。请查看批次状态。",

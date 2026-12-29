@@ -491,9 +491,13 @@ export function isPaperRegistryProviderTarget(params: {
   return params.paperRegistry === true;
 }
 
-export function assertPaperRegistryProviderProtocol(protocol: ProviderProtocol): void {
+export function assertPaperRegistryProviderProtocol(
+  protocol: ProviderProtocol,
+): void {
   if (protocol !== "responses_api" && protocol !== "codex_responses") {
-    throw new Error("论文登记路由仅支持 Responses API；请把这个模型的协议设为 Responses API。未发送匿名推理请求。");
+    throw new Error(
+      "论文登记路由仅支持 Responses API；请把这个模型的协议设为 Responses API。未发送匿名推理请求。",
+    );
   }
 }
 
@@ -560,11 +564,20 @@ export async function runProviderConnectionTest(params: {
   apiBase: string;
   apiKey: string;
   modelName: string;
+  /** The model's custom settings; their extra parameters ride along as in chat. */
+  profileOverride?: unknown;
 }): Promise<{ reply: string; capabilityLabel: string; warning?: string }> {
-  const { body, expectsSse } = buildConnectionRequestPayload({
+  const { body: baseBody, expectsSse } = buildConnectionRequestPayload({
     protocol: params.protocol,
     modelName: params.modelName,
   });
+  // A request the provider requires a parameter for (for example a relay's
+  // `prompt_cache_key`) fails without it, so the test sends what chat sends.
+  const extraBody = resolveUserExtraBody(
+    normalizeProfileOverride(params.profileOverride),
+    params.modelName,
+  );
+  const body = extraBody ? mergeBodyPatch(baseBody, extraBody) : baseBody;
   const url = resolveProviderTransportEndpoint({
     protocol: params.protocol,
     apiBase: params.apiBase,
@@ -753,11 +766,11 @@ async function postConnectionProbe(params: {
  * a level's meaning — users provide ids, the plugin encodes them, and the
  * model is the judge — so this is where the judgement is fetched and shown.
  *
- * Attribution stays clean: the extra JSON is probed alone first, and level
- * probes include it only when it passed, so one bad parameter cannot make
- * every level read as broken.
+ * Reuse a successful connection probe with the same model settings. Standalone
+ * checks still verify extra JSON before sending it with each level.
  */
 export async function runProviderSettingsChecks(params: {
+  extraBodyVerified?: boolean;
   requestScope?: ProviderRequestScope;
   fetchFn: typeof fetch;
   protocol: ProviderProtocol;
@@ -779,7 +792,9 @@ export async function runProviderSettingsChecks(params: {
   const extraBody = resolveUserExtraBody(override, params.modelName);
   let extraUsable = false;
   if (extraBody) {
-    const result = await probe(extraBody);
+    const result = params.extraBodyVerified
+      ? { ok: true }
+      : await probe(extraBody);
     extraUsable = result.ok;
     checks.push({ kind: "extra", ok: result.ok, error: result.error });
   }
