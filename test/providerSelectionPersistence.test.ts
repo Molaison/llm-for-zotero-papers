@@ -1,3 +1,4 @@
+import { prepareChatRequest } from "../src/utils/llmClient";
 import { resolveProviderPresetId } from "../src/utils/providerPresets";
 import { assert } from "chai";
 import {
@@ -53,6 +54,46 @@ describe("explicit provider selection persistence", function () {
     globalThis.Zotero = originalZotero;
   });
 
+  it("recognizes keyless Magpie after saving a generic local server and keeps Chat as an explicit override", function () {
+    const apiBase = "http://127.0.0.1:3425/v1";
+    for (const presetIdOverride of [
+      undefined,
+      "local_openai",
+      "magpie",
+    ] as const) {
+      const group = { ...localGroup(), apiBase, presetIdOverride };
+      setModelProviderGroups([group]);
+      const [runtime] = getRuntimeModelEntries();
+      assert.equal(runtime.providerLabel, "Magpie");
+      assert.equal(runtime.providerProtocol, "responses_api");
+      assert.isFalse(providerGroupRequiresApiKey(group));
+      assert.equal(
+        resolveProviderTransportEndpoint({
+          apiBase,
+          protocol: runtime.providerProtocol,
+        }),
+        apiBase + "/responses",
+      );
+      group.models[0].providerProtocol = "openai_chat_compat";
+      setModelProviderGroups([group]);
+      assert.equal(
+        getRuntimeModelEntries()[0].providerProtocol,
+        "openai_chat_compat",
+      );
+    }
+  });
+
+  it("does not attach the first provider's key to keyless Magpie requests", function () {
+    setModelProviderGroups([{...localGroup(),apiKey:"test-first-provider"}]);
+    const apiBase = "http://127.0.0.1:3425/v1";
+    const request = { apiBase, prompt: "ping", model: "gpt-6.3-astra" };
+    for (const apiKey of [undefined, ""]) {
+      const prepared = prepareChatRequest({ ...request, apiKey });
+      assert.equal(prepared.apiBase, apiBase);
+      assert.equal(prepared.apiKey, "");
+      assert.equal(prepared.providerProtocol, "responses_api");
+    }
+  });
   for (const scenario of [
     {
       preset: "local_openai" as const,

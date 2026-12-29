@@ -6,6 +6,7 @@ import type {
 } from "../../../../shared/types";
 import {
   listAnnotationReplyCandidates,
+  releaseUnconfirmedBatch,
   renderAnnotationReplyPages,
   prepareAnnotationReplyBatch,
   loadAnnotationReplyBatches,
@@ -270,7 +271,13 @@ export function createAnnotationReplyController(deps: {
     trigger.setAttribute("aria-label", targets.length ? `批注，${annotationSelectionSummary(targets)}` : "批注");
     updatePreviewAvailability();
     const chosen = deps.body.querySelector<HTMLElement>("#llm-annotation-chosen");
-    if (chosen) chosen.textContent = targets.length ? `已选 ${targets.length} 条` : "";
+    if (chosen) {
+      const regions = targets.flatMap(t => [
+        t.attachmentID + ":" + t.position.pageIndex,
+        ...(t.position.nextPageRects ? [t.attachmentID + ":" + (t.position.pageIndex+1)] : []),
+      ]);
+      chosen.textContent = targets.length ? `已选 ${targets.length} 条，${new Set(regions).size} 页概览 + ${regions.length} 张局部图` : "";
+    }
     for (const node of Array.from(
       list.querySelectorAll(".llm-annotation-row"),
     )) {
@@ -343,6 +350,23 @@ export function createAnnotationReplyController(deps: {
     if (!root.open || detail.hidden) return;
     detail.scrollTop = 0;
   };
+  const unlockButton = (id: string, count: number, origin: string) =>
+    button("llm-annotation-unlock-" + origin + "-" + id, "解除锁定，允许重新选择", async () => {
+      const ok = doc.defaultView?.confirm(
+        "上次请求可能已到达服务端。确认解除本批 " + count +
+        " 条批注的锁定？旧回答将不能再写回。此操作保留记录，不会自动发送。",
+      );
+      if (!ok || disposed) return;
+      await releaseUnconfirmedBatch(id);
+      await refresh();
+      if (disposed) return;
+      filter.value = "all";
+      filterButtons.forEach(b => b.setAttribute("aria-pressed",String(b.dataset.filter==="all")));
+      renderList();
+      navigate("list");
+      setStatus("已解除锁定。请核对批注并手动勾选发送。");
+      deps.onRepliesChanged?.();
+    });
   const renderFocus = () => {
     detail.replaceChildren();
     const candidate = candidates.find(
@@ -384,11 +408,13 @@ export function createAnnotationReplyController(deps: {
       createElement(doc, "pre", undefined, {textContent: JSON.stringify(target.position, null, 2)}),
     );
     detail.append(identity);
+    let pageTarget = target;
     const tools = createElement(doc, "div", "llm-annotation-toolbar");
     tools.append(
       button("llm-annotation-locate", "定位原文", async () => {
-        const location = await resolveAnnotationReplyLocation(target);
-        if (!disposed) await Zotero.Reader.open(target.attachmentID, location);
+        const selected = view === "preview" ? pageTarget : target;
+        const location = await resolveAnnotationReplyLocation(selected);
+        if (!disposed) await Zotero.Reader.open(selected.attachmentID, location);
       }),
     );
     tools.append(
@@ -418,6 +444,9 @@ export function createAnnotationReplyController(deps: {
         (t) => t.identity === target.identity && t.version === target.version,
       ),
     );
+    if (candidate.batchStatus === "uncertain" && candidate.batchId && candidate.batchSize) {
+      tools.append(unlockButton(candidate.batchId, candidate.batchSize, "source"));
+    }
     const savedReply = candidate.answer || (batch && annotationBatchPresentation(batch).replies.find(r => r.target.identity === target.identity)?.answer);
     if (savedReply) {
       const answer = createElement(doc, "section", "llm-annotation-source-answer");
@@ -455,7 +484,8 @@ export function createAnnotationReplyController(deps: {
         : pages && selection.has(target)
           ? pages
           : batch?.pages || [];
-    const sourcePages = values.filter(
+    const allSelected = values === pages && preparedKey === selectionKey();
+    const sourcePages = allSelected ? values : values.filter(
       (p) =>
         p.attachmentID === target.attachmentID &&
         (p.pageIndex === target.position.pageIndex ||
@@ -467,15 +497,17 @@ export function createAnnotationReplyController(deps: {
     });
     if (sourcePages.length) {
       const pageSelect = createElement(doc, "select", "llm-annotation-filter");
-      pageSelect.setAttribute("aria-label", "当前批注的原生页面");
-      sourcePages.forEach((p, i) =>
-        pageSelect.append(
-          createElement(doc, "option", undefined, {
-            value: String(i),
-            textContent: `第 ${p.pageIndex + 1} 页`,
-          }),
-        ),
-      );
+      pageSelect.setAttribute("aria-label", "预览发送的概览和高清局部图");
+      const frames = sourcePages.flatMap(p => [
+        { url:p.dataURL, label:"整页定位", page:p, marker:"", text:p.context },
+        ...(p.details ?? []).map(d => ({
+          url:d.dataURL, label:d.marker+" 高清局部", page:p, marker:d.marker, text:d.nearbyText || "",
+        })),
+      ]);
+      frames.forEach((frame,i) => pageSelect.append(createElement(doc,"option",undefined,{
+        value:String(i),textContent:(i+1)+"/"+frames.length+"，第 "+(frame.page.pageIndex+1)+" 页，"+frame.label,
+      })));
+      const caption = createElement(doc,"p","llm-annotation-help");
       const imageLink = createElement(
         doc,
         "button",
@@ -489,18 +521,28 @@ export function createAnnotationReplyController(deps: {
         "details",
         "llm-annotation-source-context",
       );
-      context.append(
-        createElement(doc, "summary", undefined, {
-          textContent: "页面文本",
-        }),
-      );
+      const contextLabel = createElement(doc, "summary");
+      context.append(contextLabel);
       const text = createElement(doc, "p");
       context.append(text);
       const show = () => {
-        const page = sourcePages[Number(pageSelect.value) || 0];
-        img.src = page.dataURL;
-        img.alt = `${target.identity}，${target.title}，第 ${page.pageIndex + 1} 页页图`;
-        text.textContent = page.context;
+        const frame = frames[Number(pageSelect.value) || 0];
+        img.src = frame.url;
+        img.alt = frame.label + "，第 " + (frame.page.pageIndex + 1) + " 页";
+        imageLink.setAttribute("aria-expanded","false");
+        const targets = allSelected ? selection.targets() : focusPages ? [target] : batch?.targets ?? [target];
+        const matched = targets[Number(frame.marker.slice(1))-1];
+        const pageTargets = targets.filter(t => t.attachmentID === frame.page.attachmentID &&
+          (t.position.pageIndex === frame.page.pageIndex ||
+          (t.position.nextPageRects && t.position.pageIndex+1 === frame.page.pageIndex)));
+        pageTarget = matched ?? pageTargets[0] ?? target;
+        caption.textContent = matched
+          ? frame.marker + "，" + readableAnnotationComment(matched.comment)
+          : pageTargets.map(t => "Q" + (targets.indexOf(t)+1) + "  " + readableAnnotationComment(t.comment)).join("\n");
+        caption.title = pageTarget.title;
+        text.textContent = frame.text;
+        context.hidden = !frame.text;
+        contextLabel.textContent = frame.marker ? "附近原文" : "页面文本";
       };
       imageLink.append(img);
       imageLink.addEventListener("click", () => {
@@ -509,7 +551,8 @@ export function createAnnotationReplyController(deps: {
       });
       pageSelect.addEventListener("change", show);
       show();
-      imageHost.append(pageSelect, imageLink, context);
+      caption.classList.add("llm-annotation-frame-caption");
+      imageHost.append(pageSelect, caption, imageLink, context);
     } else
       imageHost.append(
         createElement(doc, "p", "llm-annotation-help", {
@@ -687,6 +730,9 @@ export function createAnnotationReplyController(deps: {
                   createElement(doc, "p", "llm-annotation-context", {
                     textContent: p.context,
                   }),
+                  ...(p.details ?? []).map(d => createElement(doc,"img","llm-annotation-history-image", {
+                    src:d.dataURL, alt:d.marker+" 高清局部",
+                  })),
                 );
             };
             const revealSavedPage = () => revealFocus(
@@ -705,6 +751,9 @@ export function createAnnotationReplyController(deps: {
           },
         ),
       );
+      if (batch.status === "uncertain" && batch.rawAnswer === undefined) {
+        row.append(unlockButton(batch.id, batch.targets.length, "history"));
+      }
       if (batch.rawAnswer !== undefined)
         row.append(
           button(

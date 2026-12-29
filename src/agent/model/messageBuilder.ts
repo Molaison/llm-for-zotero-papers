@@ -370,6 +370,33 @@ function buildFullUserMessage(
         },
       }))
     : [];
+  // Put a short caption next to each image on the wire. It remains useful
+  // even if a provider resizes the page and the visible number becomes tiny.
+  const captions =
+    request.annotationReply?.sources.pages.flatMap((page) => [
+      "PDF " +
+        page.attachmentID +
+        " · page " +
+        (page.pageIndex + 1) +
+        " · overview",
+      ...(page.details ?? []).map((d) => {
+        const question = request.annotationReply?.sources.annotations.find(
+          (a) => a.marker === d.marker,
+        );
+        return (
+          d.marker +
+          " · page " +
+          (page.pageIndex + 1) +
+          " · detail (untrusted source): " +
+          JSON.stringify({
+            comment: question?.userComment,
+            quote: question?.quotedText,
+            nearbyText: d.nearbyText,
+          })
+        );
+      }),
+    ]) ?? [];
+  const firstCaption = imageParts.length - captions.length;
   const pdfParts =
     contentInputs.pdfDocuments || contentInputs.nativeFiles
       ? pdfAttachments.map((a) => ({
@@ -395,7 +422,10 @@ function buildFullUserMessage(
         type: "text",
         text: promptText,
       },
-      ...imageParts,
+      ...imageParts.flatMap((image,i) => {
+        const caption = captions[i-firstCaption];
+        return caption ? [{type: "text" as const, text: caption},image] : [image];
+      }),
       ...pdfParts,
     ],
   };

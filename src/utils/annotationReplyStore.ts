@@ -84,6 +84,21 @@ export async function releaseUnsentAnnotationReplyBatch(ref: Pick<AnnotationRepl
     await saveAnnotationReplyBatch(batch);
   });
 }
+/** Only an explicit user action may release an uncertain dispatch. Retain
+ * its audit record and reject late callbacks under the same transaction. */
+export async function releaseUnconfirmedBatch(id: string): Promise<void> {
+  await Zotero.DB.executeTransaction(async () => {
+    const batch = await loadAnnotationReplyBatch(id);
+    if (batch.status !== "uncertain" || batch.rawAnswer !== undefined) {
+      throw new Error("批次状态已变化，请刷新后检查。");
+    }
+    await Zotero.DB.queryAsync(`DELETE FROM ${ANNOTATION_CLAIMS} WHERE batch_id = ? AND generated_block IS NULL`, [batch.id]);
+    batch.status = "released";
+    batch.error = "已手动解除锁定，未自动重发。";
+    await saveAnnotationReplyBatch(batch);
+  });
+}
+
 export async function recordAnnotationReplyBlock(identity: string, version: string, block: string): Promise<void> {
   await Zotero.DB.queryAsync(`UPDATE ${ANNOTATION_CLAIMS} SET generated_block = ? WHERE identity = ? AND version = ?`, [block, identity, version]);
 }

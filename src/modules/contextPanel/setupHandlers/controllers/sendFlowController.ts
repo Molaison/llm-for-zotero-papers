@@ -382,7 +382,9 @@ export function createSendFlowController(deps: SendFlowControllerDeps): {
       const primarySelectedText = selectedTexts[0] || "";
       const contextSource = await deps.resolveContextSource();
       if (!requestIsActive()) return;
-      const allSelectedPaperContexts = deps.getSelectedPaperContexts(item.id);
+      const allSelectedPaperContexts = panel.hasAnnotationReplies
+        ? []
+        : deps.getSelectedPaperContexts(item.id);
       const selectedCollectionContexts = deps.getSelectedCollectionContexts(
         item.id,
       );
@@ -494,9 +496,12 @@ export function createSendFlowController(deps: SendFlowControllerDeps): {
       }
 
       const selectedBaseFiles = deps.getSelectedFiles(item.id);
-      if (annotationAgent && selectedBaseFiles.length) {
+      if (
+        (annotationAgent && selectedBaseFiles.length) ||
+        (hasAnnotationReplies && selectedBaseFiles.some(file => file.category === "pdf"))
+      ) {
         deps.setStatusMessage?.(
-          "批注 Agent 只读取所选批注对应的 PDF。请移除额外文件，或另开一轮提问。",
+          "批注问答只发送所选页面和局部图。请移除额外文件，或另开一轮提问。",
           "error",
         );
         return;
@@ -543,7 +548,7 @@ export function createSendFlowController(deps: SendFlowControllerDeps): {
         },
         // The annotation agent receives labelled pages and reads the original
         // Zotero attachment on demand. Never upload an additional PDF copy.
-        paperContexts: annotationAgent ? [] : pdfModePaperContexts,
+        paperContexts: hasAnnotationReplies ? [] : pdfModePaperContexts,
         selectedBaseFiles,
         selectedImageCountForBudget,
         profile: earlyProfile
@@ -919,7 +924,10 @@ export function createSendFlowController(deps: SendFlowControllerDeps): {
         );
         if (!requestIsActive()) return;
         if (!annotationBatch) throw new Error("批注选择已变化，请重新选择。");
-        images.push(...annotationBatch.pages.map((page) => page.dataURL));
+        for (const page of annotationBatch.pages) {
+          images.push(page.dataURL);
+          for (const detail of page.details ?? []) images.push(detail.dataURL);
+        }
         if (images.length > 9 && selectedProfile?.paperRegistry === true) {
           throw new Error(
             "Papers 批注批次最多 9 张图片（为首次 PDF 留一个附件位）；请缩小选择。没有发送模型。",
@@ -995,8 +1003,8 @@ export function createSendFlowController(deps: SendFlowControllerDeps): {
         conversationKey: textContextConversationKey,
         conversationKind: activeNoteScope?.conversationKind,
         paperContexts: selectedPaperContexts,
-        pdfPaperContexts: pdfModePaperContexts,
-        fullTextPaperContexts,
+        pdfPaperContexts: hasAnnotationReplies ? [] : pdfModePaperContexts,
+        fullTextPaperContexts: hasAnnotationReplies ? [] : fullTextPaperContexts,
         selectedCollectionContexts,
         selectedTagContexts,
         attachments: selectedFiles.length ? selectedFiles : undefined,

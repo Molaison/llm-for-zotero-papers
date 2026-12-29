@@ -1,12 +1,13 @@
+import { releaseUnconfirmedBatch } from "../src/utils/annotationReplyStore";
 import { assert } from "chai";
 import { installAnnotationReplyTestDB } from "./helpers/annotationReplyDb";
 import {
   listAnnotationReplyCandidates, prepareAnnotationReplyBatch, completeAnnotationReplyBatch,
   reparseAnnotationReplyBatch, settleAnnotationReplyBatch, parseAnnotationReplies,
-  annotationReplyPrompt, userAnnotationComment,
+  annotationReplyPrompt, userAnnotationComment, nearbyAnnotationText,
 } from "../src/services/pdf/annotationReplyService";
 import { loadAnnotationReplyBatch } from "../src/utils/chatStore";
-import { drawPdfAnnotationLabels, transformAnnotationRect } from "../src/services/pdf/pdfPageCapture";
+import { annotationCropBounds, drawPdfAnnotationLabels, transformAnnotationRect } from "../src/services/pdf/pdfPageCapture";
 import type { AnnotationReplyBatch } from "../src/shared/types";
 
 const pages = [{attachmentID:1,pageIndex:0,dataURL:"data:image/png;base64,AA==",context:"surrounding source text"}];
@@ -34,6 +35,21 @@ describe("PDF annotation replies with real SQLite ledger", function() {
     assert.equal((await loadAnnotationReplyBatch(batch.id)).status,"uncertain");
     await rejects(()=>prepareAnnotationReplyBatch(batch.targets,99,pages));
     assert.include((await listAnnotationReplyCandidates([1]))[0].blocked!,"uncertain");
+  });
+  it("allows manual unlock after an uncertain dispatch and fences late callbacks",async function() {
+    env.annotation(12,1,"Question");
+    const old = await prepare();
+    await rejects(()=>releaseUnconfirmedBatch(old.id));
+    await settleAnnotationReplyBatch(old.id,true);
+    assert.isString((await listAnnotationReplyCandidates([1]))[0].blocked);
+    await releaseUnconfirmedBatch(old.id);
+    assert.equal((await loadAnnotationReplyBatch(old.id)).status,"released");
+    const current = await prepare();
+    await rejects(()=>completeAnnotationReplyBatch(old.id,JSON.stringify(response(old))));
+    assert.equal(env.saves(),0);
+    await completeAnnotationReplyBatch(current.id,JSON.stringify(response(current)));
+    await rejects(()=>releaseUnconfirmedBatch(current.id));
+    assert.equal(env.saves(),1);
   });
   it("releases only a provably undispatched reservation",async function() {
     env.annotation(12,1,"Question");const batch=await prepare();
@@ -109,6 +125,16 @@ describe("PDF annotation replies with real SQLite ledger", function() {
 });
 
 describe("PDF.js annotation coordinates",function() {
+  it("shifts detail crops inward for pins and retains every selected line", function() {
+    assert.deepEqual(annotationCropBounds([[1820,2550,1835,2560]],1840,2560),{x:760,y:1880,w:1080,h:680});
+    const bounds = annotationCropBounds([[30,20,1200,40],[40,950,510,972]],1800,2500);
+    assert.isAtLeast(bounds.x+bounds.w,1200);
+    assert.isAtLeast(bounds.y+bounds.h,972);
+    const items = [ {str:"left column",transform:[8,0,0,8,20,710],width:126},
+      {str:"right column",transform:[8,0,0,8,350,710],width:97},
+      {str:"other line",transform:[8,0,0,8,20,470]} ];
+    assert.equal(nearbyAnnotationText(items,[[76,700,92,718]]),"left column");
+  });
   it("transforms crop offset and 90/270 degree rotation instead of inventing positions",function() {
     assert.deepEqual(transformAnnotationRect([20,40,50,60],[0,2,2,0,-40,-20]),[40,20,80,80]);
     assert.deepEqual(transformAnnotationRect([20,40,50,60],[0,-2,-2,0,200,180]),[80,80,120,140]);

@@ -79,6 +79,7 @@ import {
   detectProviderPreset,
   getProviderPreset,
   getProviderPresetProtocolOptions,
+  isMagpieBase,
   providerPresetRequiresApiKey,
   normalizeProviderPresetId,
   resolveProviderPresetId,
@@ -1878,6 +1879,12 @@ export async function registerPrefsScripts(_window: Window | undefined | null) {
           const nextPresetId =
             normalizeProviderPresetId(providerPresetSelect.value) ??
             "customized";
+          // Selecting a different server must not carry the previous server's key.
+          if (nextPresetId !== "customized" && group.authMode === "api_key" &&
+              nextPresetId !== selectedPresetId &&
+              (nextPresetId === "magpie" || isMagpieBase(group.apiBase))) {
+            group.apiKey = "";
+          }
           group.presetIdOverride = nextPresetId;
           // Customized keeps the existing URL so the user can edit it.
           if (nextPresetId !== "customized") {
@@ -2636,7 +2643,9 @@ export async function registerPrefsScripts(_window: Window | undefined | null) {
         );
         const autoOption = el(doc, "option") as HTMLOptionElement;
         autoOption.value = "";
-        autoOption.textContent = t("auto");
+        autoOption.textContent = selectedPresetId === "magpie"
+          ? t("auto") + " · Responses API"
+          : t("auto");
         protocolFieldSelect.appendChild(autoOption);
         const allowedProtocols = getProtocolOptions(
           group.authMode,

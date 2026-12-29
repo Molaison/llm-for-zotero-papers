@@ -10363,6 +10363,8 @@ label.llm-search-results-item:hover {
 .llm-annotation-drawer[data-view="source"] #llm-annotation-images {
   display: none;
 }
+.llm-annotation-drawer[data-view="preview"] .llm-annotation-question,
+.llm-annotation-drawer[data-view="preview"] .llm-annotation-detail > .llm-annotation-meta,
 .llm-annotation-drawer[data-view="preview"] .llm-annotation-quote,
 .llm-annotation-drawer[data-view="preview"] .llm-annotation-identity,
 .llm-annotation-drawer[data-view="preview"] .llm-annotation-source-answer,
@@ -10404,8 +10406,11 @@ label.llm-search-results-item:hover {
   width: 100%;
   height: auto;
 }
-.llm-annotation-drawer[data-view="preview"] .llm-annotation-question {
-  max-height: 3.5em;
+.llm-annotation-drawer .llm-annotation-frame-caption {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 0;
+  max-height: 6em;
   overflow: auto;
 }
 
