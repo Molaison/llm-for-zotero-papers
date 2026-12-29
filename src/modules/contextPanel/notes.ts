@@ -292,12 +292,9 @@ function injectCitationLinksIntoNoteHtml(
   );
 
   // --- Phase 2: inline citations ---
-  // Process each <p>…</p> block (but skip those already handled as blockquote tails).
   result = result.replace(
     /(<p>)([\s\S]*?)(<\/p>)/gi,
     (_match, prefix: string, innerHtml: string, suffix: string) => {
-      // Skip if this <p> is entirely wrapped in an <a> already (from phase 1).
-      if (/^<a\s/.test(innerHtml.trim())) return _match;
       // Extract text content for citation pattern matching.
       const plainText = innerHtml.replace(/<[^>]+>/g, "");
       if (!plainText.trim()) return _match;
@@ -321,13 +318,30 @@ function injectCitationLinksIntoNoteHtml(
         plainToHtmlMap[plainIdx] = htmlIdx;
         plainIdx++;
       }
-      // sentinel for end-of-string
-      plainToHtmlMap[plainIdx] = innerHtml.length;
+      // Both Markdown links and blockquote citations from phase 1 already
+      // have destinations. Protect only those spans, not the whole paragraph.
+      const anchors = Array.from(
+        innerHtml.matchAll(/<a\b[^>]*>[\s\S]*?<\/a>/gi),
+      );
 
       // Process mentions in reverse order to keep offsets valid.
       let modifiedHtml = innerHtml;
       for (let i = mentions.length - 1; i >= 0; i--) {
         const mention = mentions[i];
+        const htmlStart = plainToHtmlMap[mention.start];
+        // End just after the last character, before any adjacent opening tag.
+        const last = plainToHtmlMap[mention.end - 1];
+        if (htmlStart === undefined || last === undefined) continue;
+        const htmlEnd = last + 1;
+        if (
+          anchors.some(
+            (anchor) =>
+              anchor.index < htmlEnd &&
+              anchor.index + anchor[0].length > htmlStart,
+          )
+        )
+          continue;
+
         const candidates = matchAssistantCitationCandidates(
           mention.rawText,
           paperContexts,
@@ -336,11 +350,6 @@ function injectCitationLinksIntoNoteHtml(
         const bestCandidate = candidates[0];
         const uri = buildZoteroPdfUri(bestCandidate.contextItemId);
         if (!uri) continue;
-
-        // Map plain-text offsets to HTML offsets.
-        const htmlStart = plainToHtmlMap[mention.start];
-        const htmlEnd = plainToHtmlMap[mention.end];
-        if (htmlStart === undefined || htmlEnd === undefined) continue;
 
         const citationHtml = mention.extractedCitation.pageLabel
           ? escapeNoteHtml(formatUnverifiedCitationChipLabel(mention.rawText))

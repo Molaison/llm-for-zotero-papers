@@ -39,6 +39,42 @@ describe("notes citation page export", function () {
       originalZotero;
   });
 
+  it("keeps adjacent Markdown links and links only unlinked citations", function () {
+    const { noteHtml } = buildChatHistoryNotePayload([
+      {
+        role: "user",
+        text: "Explain",
+        timestamp: 1,
+        paperContexts: [
+          {
+            itemId: 1,
+            contextItemId: 23,
+            title: "Example",
+            firstCreator: "Kim",
+            year: "2024",
+          },
+        ],
+      },
+      {
+        role: "assistant",
+        text: "[原文](https://example.org) 引用了 (Kim, 2024)。\n\nSee [(Kim, 2024)](https://example.org) and (Kim, 2024)[原文](https://example.org).",
+        timestamp: 2,
+      },
+    ]);
+    const links = Array.from(
+      noteHtml.matchAll(/<a [^>]*href="([^"]+)"[^>]*>(.*?)<\/a>/g),
+      (m) => [m[1], m[2]],
+    );
+    const pdf = "zotero://open-pdf/library/items/ATTACH23";
+    assert.deepEqual(links, [
+      ["https://example.org", "原文"],
+      [pdf, "(Kim, 2024)"],
+      ["https://example.org", "(Kim, 2024)"],
+      [pdf, "(Kim, 2024)"],
+      ["https://example.org", "原文"],
+    ]);
+  });
+
   it("writes the corrected cached page into saved chat-history notes", function () {
     const quote =
       "We choose Hebbian learning, not only for its biological plausibility, but to also allow rapid learning when entering a new environment.";

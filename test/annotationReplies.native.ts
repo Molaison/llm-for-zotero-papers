@@ -135,7 +135,7 @@ export async function runAnnotationReplyNativeAcceptance(attachmentID?: number) 
   const originals = [first.annotationComment, second.annotationComment];
   const raw = JSON.stringify({protocol: batch.protocol, batchId: batch.id, replies: targets.map(t => ({identity:t.identity, version:t.version, answer:"合成验证答案：x < y & z > 0。"}))});
   await completeAnnotationReplyBatch(batch.id, raw);
-  assert("native-bold-preserves-comments", [first, second].every((a,i) => a.annotationComment.startsWith(originals[i]) && a.annotationComment.includes("<b>AI · ")));
+  assert("native-bold-preserves-comments", [first, second].every((a,i) => a.annotationComment.startsWith(originals[i]) && a.annotationComment.includes("<b>AI 回答：")));
   const after = first.annotationComment;
   await reparseAnnotationReplyBatch(batch.id);
   assert("reparse-idempotent", first.annotationComment === after);

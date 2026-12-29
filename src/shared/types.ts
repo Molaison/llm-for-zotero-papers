@@ -304,6 +304,7 @@ export type AnnotationReplyTarget = {
   attachmentKey: string;
   annotationID: number;
   annotationKey: string;
+  annotationType?: string;
   title: string;
   comment: string;
   quotedText: string;
@@ -323,6 +324,8 @@ export type AnnotationReplyBatch = {
   status: "inflight" | "uncertain" | "answered" | "invalid" | "applied" | "not-sent";
   targets: AnnotationReplyTarget[];
   pages: AnnotationReplyPage[];
+  /** Zotero note key per selected identity, scoped to this version's batch. */
+  linkedNotes?: Record<string, string>;
   rawAnswer?: string;
   error?: string;
 };

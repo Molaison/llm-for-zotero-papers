@@ -10,6 +10,9 @@ import {
   prepareAnnotationReplyBatch,
   loadAnnotationReplyBatches,
   reparseAnnotationReplyBatch,
+  resolveAnnotationReplyLocation,
+  saveAnnotationReplyNote,
+  settleAnnotationReplyBatch,
   type AnnotationReplyCandidate,
 } from "../../../../services/pdf/annotationReplyService";
 
@@ -222,6 +225,7 @@ export function createAnnotationReplyController(deps: {
   let candidates: AnnotationReplyCandidate[] = [];
   let batches: AnnotationReplyBatch[] = [];
   let scopeKey = "";
+  let attachmentIDs = new Set<number>();
   let conversationKey = 0;
   let pages: AnnotationReplyPage[] | undefined;
   let focusPages:
@@ -248,7 +252,7 @@ export function createAnnotationReplyController(deps: {
     previewButton.disabled = !selection.targets().length || busyButtons.has(previewButton);
     previewButton.title = selection.targets().length
       ? "渲染所选批注的实际 PDF 页面；不会发送"
-      : "先勾选至少一条可发送的文字批注";
+      : "先勾选至少一条可发送的批注或便签";
   };
   const updateSelection = () => {
     const targets = selection.targets();
@@ -322,7 +326,7 @@ export function createAnnotationReplyController(deps: {
   });
   filter.setAttribute("aria-label", "筛选批注（不清除已选项）");
   for (const [value, text] of [
-    ["all", "全部文字批注"],
+    ["all", "全部批注与便签"],
     ["new", "可发送"],
     ["blocked", "已处理 / 待确认"],
   ]) {
@@ -362,9 +366,14 @@ export function createAnnotationReplyController(deps: {
       createElement(doc, "div", "llm-annotation-meta", { textContent: annotationSourceLabel(target) }),
       createElement(doc, "blockquote", "llm-annotation-quote", {
         textContent:
-          target.quotedText || "无选中文本。",
+          target.quotedText || (target.annotationType === "note" ? "便签将使用所在页和标记位置作为上下文。" : "无选中文本。"),
       }),
     );
+    if (candidate.blocked && candidate.batchStatus !== "applied") {
+      detail.append(createElement(doc, "p", "llm-annotation-help", {
+        textContent: candidate.batchStatus ? annotationStatusLabel(candidate.batchStatus) : candidate.blocked,
+      }));
+    }
     const identity = createElement(doc, "details", "llm-annotation-identity");
     identity.append(
       createElement(doc, "summary", undefined, {textContent: "标识与位置"}),
@@ -375,10 +384,8 @@ export function createAnnotationReplyController(deps: {
     const tools = createElement(doc, "div", "llm-annotation-toolbar");
     tools.append(
       button("llm-annotation-locate", "定位原文", async () => {
-        await Zotero.Reader.open(target.attachmentID, {
-          pageIndex: target.position.pageIndex,
-          position: target.position,
-        });
+        const location = await resolveAnnotationReplyLocation(target);
+        if (!disposed) await Zotero.Reader.open(target.attachmentID, location);
       }),
     );
     tools.append(
@@ -408,11 +415,33 @@ export function createAnnotationReplyController(deps: {
         (t) => t.identity === target.identity && t.version === target.version,
       ),
     );
-    const savedReply = batch && annotationBatchPresentation(batch).replies.find(r => r.target.identity === target.identity);
+    const savedReply = candidate.answer || (batch && annotationBatchPresentation(batch).replies.find(r => r.target.identity === target.identity)?.answer);
     if (savedReply) {
       const answer = createElement(doc, "section", "llm-annotation-source-answer");
       answer.append(createElement(doc, "h3", undefined, {textContent: "回答"}),
-        createElement(doc, "p", undefined, {textContent: savedReply.answer}));
+        createElement(doc, "p", undefined, {textContent: savedReply}));
+      const batchID = candidate.batchId;
+      if (batchID && candidate.batchStatus === "applied") {
+        const noteButton = button(
+          "llm-annotation-note",
+          candidate.noteKey ? "打开关联笔记" : "另存为 Zotero 笔记",
+          async () => {
+            const saved = await saveAnnotationReplyNote(batchID, target.identity);
+            if (disposed) return;
+            candidate.noteKey = saved.noteKey;
+            if (selection.focused() === target.annotationID && view === "source") renderFocus();
+            const pane = Zotero.getActiveZoteroPane?.();
+            if (pane?.openNoteWindow) await pane.openNoteWindow(saved.noteID);
+            else if (pane?.selectItem) await pane.selectItem(saved.noteID, true);
+            else throw new Error("笔记已保存，请在 Zotero 文献库中打开。");
+            setStatus(saved.created ? "已保存关联笔记。" : "已打开关联笔记。");
+          },
+        );
+        noteButton.title = candidate.noteKey
+          ? "打开原笔记，保留手动编辑"
+          : "保存问题、原文和回答，并添加返回此批注的链接。独立 PDF 将保存为独立笔记。";
+        answer.append(noteButton);
+      }
       detail.append(answer);
     }
     const values =
@@ -505,7 +534,7 @@ export function createAnnotationReplyController(deps: {
       check.checked = !!target && selection.has(target);
       check.dataset.annotationIdentity = target?.identity || candidate.identity || "";
       check.title = candidate.blocked
-        ? (!target ? candidate.blocked : annotationStatusLabel(candidate.batchStatus))
+        ? (!candidate.batchStatus ? candidate.blocked : annotationStatusLabel(candidate.batchStatus))
         : "勾选后随下方发送提交";
       check.setAttribute(
         "aria-label",
@@ -532,7 +561,7 @@ export function createAnnotationReplyController(deps: {
       );
       focus.setAttribute("aria-controls", "llm-annotation-focus");
       const state = createElement(doc, "span", "llm-annotation-state", {
-        textContent: !target ? "无法发送，查看原因" : annotationStatusLabel(candidate.batchStatus),
+        textContent: !target ? "无法发送，查看原因" : candidate.batchStatus ? annotationStatusLabel(candidate.batchStatus) : candidate.blocked || annotationStatusLabel(),
       });
       state.title = state.textContent || "";
       state.setAttribute("aria-label", state.title);
@@ -639,12 +668,13 @@ export function createAnnotationReplyController(deps: {
                 createElement(doc, "blockquote", undefined, {textContent: t.quotedText || "无选中文本。"}),
               );
               host.replaceChildren(savedSource);
-              const p = batch.pages.find(
+              const savedPages = batch.pages.filter(
                 (p) =>
                   p.attachmentID === t.attachmentID &&
-                  p.pageIndex === t.position.pageIndex,
+                  (p.pageIndex === t.position.pageIndex ||
+                    (t.position.nextPageRects && p.pageIndex === t.position.pageIndex + 1)),
               );
-              if (p)
+              for (const p of savedPages)
                 host.append(
                   createElement(doc, "img", "llm-annotation-history-image", {
                     src: p.dataURL,
@@ -690,26 +720,33 @@ export function createAnnotationReplyController(deps: {
       historyBody.append(row);
     }
   };
-  const refresh = async () => {
+  const refresh = async (nativeChange = false) => {
     const current = ++revision;
     const scope = await deps.getScope();
     const key = JSON.stringify([scope.conversationKey, scope.attachmentIDs]);
+    const reuseHistory = nativeChange && key === scopeKey && !batches.some(b => b.status === "inflight");
     const [nextCandidates, nextBatches] = await Promise.all([
       listAnnotationReplyCandidates(scope.attachmentIDs),
-      loadAnnotationReplyBatches(scope.conversationKey),
+      reuseHistory ? batches : loadAnnotationReplyBatches(scope.conversationKey),
     ]);
     if (current !== revision || disposed) return;
+    const previous = selectionKey();
+    const focused = selection.focused();
+    const keepHistoryPreview = scopeKey === key && view === "preview" && previewReturn === "history";
     selection.reconcile(nextCandidates, scopeKey !== key);
     if (scopeKey !== key) focusPages = undefined;
+    if (!keepHistoryPreview && focused !== undefined && focused !== selection.focused() &&
+      (view === "source" || view === "preview")) showView("list");
     scopeKey = key;
+    attachmentIDs = new Set(scope.attachmentIDs);
     conversationKey = scope.conversationKey;
     candidates = nextCandidates;
     batches = nextBatches;
     pages = undefined;
     preparedKey = "";
     renderList();
-    renderFocus();
-    renderHistory();
+    if (!keepHistoryPreview) renderFocus();
+    if (!reuseHistory) renderHistory();
     const available = candidates.filter((c) => c.target && !c.blocked).length;
     count.textContent = String(candidates.length);
     filterButtons.forEach((b) => {
@@ -718,7 +755,8 @@ export function createAnnotationReplyController(deps: {
       b.textContent = `${key === "all" ? "全部" : key === "new" ? "待发送" : "已回答"} ${n}`;
     });
     showView(view);
-    setStatus(candidates.length ? "" : "当前 PDF 没有文字批注。");
+    if (previous !== selectionKey()) setStatus("已取消选择发生变化的批注，请检查后再发送。");
+    else if (!nativeChange || status.dataset.kind === "info") setStatus(candidates.length ? "" : "在 PDF 便签或批注评论里写下问题后，即可在这里选择并发送。");
   };
   const tools = createElement(doc, "div", "llm-annotation-toolbar");
   const count = createElement(doc, "span", "llm-annotation-count");
@@ -744,7 +782,7 @@ export function createAnnotationReplyController(deps: {
   tools.append(
     chosen, chooseAll, clear,
     (previewButton = button("llm-annotation-preview", "预览所选页面", async () => {
-      if (!selection.targets().length) throw new Error("请先勾选文字批注。");
+      if (!selection.targets().length) throw new Error("请先勾选批注或便签。");
       const key = selectionKey(),
         currentScope = scopeKey, requestNavigation = navigationVersion;
       const statusOwner = setStatus("正在生成预览…", "busy");
@@ -780,11 +818,40 @@ export function createAnnotationReplyController(deps: {
   // Reading and annotation views share one viewport; the composer never moves.
   (workspace || deps.body).append(root);
   const disposeLayout = installAnnotationReplyLayout(root);
+  // Zotero emits item events on every edit. Coalesce only changes affecting
+  // the visible PDFs, outside the notifier's own database transaction.
+  const win = doc.defaultView;
+  const notifier = typeof Zotero !== "undefined" && win ? Zotero.Notifier : undefined;
+  let refreshTimer: number | undefined;
+  const observer = notifier?.registerObserver({
+    notify(event, _type, ids) {
+      if (disposed || !root.open || !win || !["add", "modify", "delete", "trash", "move"].includes(event)) return;
+      if (!ids.some(value => {
+        const id = Number(value);
+        if (candidates.some(c => c.annotationID === id)) return true;
+        if (event === "delete" || event === "trash") return attachmentIDs.has(id);
+        try {
+          const item = Zotero.Items.get(id);
+          return !!item?.isAnnotation?.() && !!item.parentID && attachmentIDs.has(item.parentID);
+        } catch {
+          // A sync notification may name an unloaded item in a different library.
+          return false;
+        }
+      })) return;
+      if (refreshTimer !== undefined) win.clearTimeout(refreshTimer);
+      refreshTimer = win.setTimeout(() => {
+        refreshTimer = undefined;
+        if (!disposed && root.open) void run(() => refresh(true));
+      }, 180);
+    },
+  }, ["item"], "llm-annotation-replies");
   updateSelection();
   return {
     dispose: () => {
       disposed = true;
       revision++;
+      if (observer) notifier?.unregisterObserver(observer);
+      if (refreshTimer !== undefined) win?.clearTimeout(refreshTimer);
       disposeLayout();
       trigger.remove();
       root.remove();
@@ -792,25 +859,37 @@ export function createAnnotationReplyController(deps: {
       if (workspace) workspace.dataset.view = "reading";
     },
     hasSelection: () => selection.targets().length > 0,
+    selectionKey,
     prepare: async (key: number): Promise<AnnotationReplyBatch | undefined> => {
-      if (!selection.targets().length) return undefined;
       const targets = selection.targets();
-      const scope = await deps.getScope();
-      if (
-        scope.conversationKey !== key ||
-        conversationKey !== key ||
-        JSON.stringify([scope.conversationKey, scope.attachmentIDs]) !==
-          scopeKey
-      ) {
-        selection.clear();
-        updateSelection();
-        throw new Error("对话或 PDF 已切换；请刷新并重新选择批注。");
-      }
+      const requested = selectionKey();
+      const verifySelection = async () => {
+        const scope = await deps.getScope();
+        if (disposed || !targets.length || requested !== selectionKey()) {
+          throw new Error("批注选择已变化，请检查后重新发送。");
+        }
+        if (scope.conversationKey !== key || conversationKey !== key ||
+          JSON.stringify([scope.conversationKey, scope.attachmentIDs]) !== scopeKey) {
+          selection.clear();
+          renderList();
+          throw new Error("对话或 PDF 已切换；请刷新并重新选择批注。");
+        }
+      };
+      await verifySelection();
       const batch = await prepareAnnotationReplyBatch(
         targets,
         key,
-        preparedKey === selectionKey() ? pages : undefined,
+        preparedKey === requested ? pages : undefined,
       );
+      try {
+        // Rendering several background PDFs can take long enough for the user
+        // to switch papers or deselect a private comment before dispatch.
+        await verifySelection();
+      } catch (error) {
+        await settleAnnotationReplyBatch(batch.id, false);
+        throw error;
+      }
+      revision++;
       selection.clear();
       updateSelection();
       candidates = candidates.map((c) =>
