@@ -3,19 +3,32 @@ import { spawn } from "node:child_process";
 
 // A reproducible, focused native smoke run. The ordinary workflow suite
 // includes the quote-expansion regression alongside the other reading flows.
-const directory = ".scaffold/ui-redesign-regression";
+const papers = process.argv.includes("--papers");
+const directory = papers
+  ? ".scaffold/papers-regression"
+  : ".scaffold/ui-redesign-regression";
 await mkdir(directory, { recursive: true });
 await writeFile(
   `${directory}/flows.workflow.test.ts`,
-  [
-    "addTextLifecycle",
-    "actionNoteCopy",
-    "historyActivity",
-    "paragraphCitations",
-    "backgroundSendSwitch",
-    "selectedItemContext",
-    "dedicatedChatPane",
-  ]
+  (papers
+    ? [
+        "providerRequestParity",
+        "savedNoteCitationLinks",
+        "annotationAgent",
+        "backgroundPdfReads",
+        "pdfAnnotation",
+        "agentModePersistence",
+      ]
+    : [
+        "addTextLifecycle",
+        "actionNoteCopy",
+        "historyActivity",
+        "paragraphCitations",
+        "backgroundSendSwitch",
+        "selectedItemContext",
+        "dedicatedChatPane",
+      ]
+  )
     .map((name) => `import "../../test-workflows/${name}.workflow.test";`)
     .join("\n"),
 );

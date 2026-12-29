@@ -80,6 +80,7 @@ export function createPdfPageRenderer(
       if (input.capture) {
         const preview = await pdfPageService.captureActiveView({
           request: context.request,
+          target: input.target,
           neighborPages: input.neighborPages,
         });
         const previewImages = preview.artifacts
@@ -162,14 +163,14 @@ export function createPdfPageRenderer(
         attachmentId: input.target?.attachmentId,
         name: input.target?.name,
         pages: previewPages,
-        neighborPages: 0,
+        neighborPages: input.neighborPages,
       });
       return {
         toolName: "paper_read",
         title:
-          pages.length === 1
+          preview.pages.length === 1
             ? `${preview.target.title} - p${pages[0] + 1}`
-            : `${preview.target.title} - ${previewPages.length} page preview`,
+            : `${preview.target.title} - ${preview.pages.length} page preview`,
         description,
         confirmLabel: "Send to model",
         cancelLabel: "Cancel",
@@ -218,6 +219,7 @@ export function createPdfPageRenderer(
       if (input.capture) {
         const captured = await pdfPageService.captureActiveView({
           request: context.request,
+          target: input.target,
           neighborPages: input.neighborPages,
         });
         setCapturedCache(

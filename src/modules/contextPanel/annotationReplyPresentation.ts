@@ -33,14 +33,18 @@ export function annotationStatusLabel(
 
 export const readableAnnotationComment = (text: string) =>
   text.replace(/<\/?(?:b|i|sub|sup)>/g, "");
+function sourcePages(target: AnnotationReplyTarget) {
+  const start = target.position.pageIndex + 1;
+  return target.position.nextPageRects ? [start, start + 1] : [start];
+}
 export const annotationSourceLabel = (target: AnnotationReplyTarget) =>
-  `${target.title}，第 ${target.position.pageIndex + 1} 页`;
+  `${target.title}，第 ${sourcePages(target).join("–")} 页${target.annotationType === "note" ? "，便签" : ""}`;
 export function annotationSelectionSummary(
   targets: AnnotationReplyTarget[],
 ): string {
   if (!targets.length) return "未选批注";
   const attachments = new Set(targets.map(t => t.attachmentID));
-  const pages = [...new Set(targets.map(t => t.position.pageIndex + 1))];
+  const pages = [...new Set(targets.flatMap(sourcePages))].sort((a, b) => a - b);
   return attachments.size > 1
     ? `已选 ${targets.length} 条批注，${attachments.size} 份 PDF`
     : `已选 ${targets.length} 条批注，第 ${pages.join("、")} 页`;

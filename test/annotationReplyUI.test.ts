@@ -99,16 +99,16 @@ const response = (batch: AnnotationReplyBatch) =>
   });
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
-describe("annotation research drawer presentation", () => {
+describe("annotation research drawer presentation", function() {
   let env: ReturnType<typeof installAnnotationReplyTestDB>;
-  beforeEach(() => {
+  beforeEach(function() {
     env = installAnnotationReplyTestDB();
     env.attachment(1);
     env.annotation(11, 1, "");
     env.annotation(12, 1, "解释 <i>提高</i> 的含义");
     env.annotation(13, 1, "独立验证是否支持结论？");
   });
-  afterEach(() => env.restore());
+  afterEach(function() { return env.restore(); });
   const prepare = async () =>
     prepareAnnotationReplyBatch(
       (await listAnnotationReplyCandidates([1])).map((c) => c.target!),
@@ -116,7 +116,7 @@ describe("annotation research drawer presentation", () => {
       pages,
     );
 
-  it("keeps multi-selection separate from focused source, filters blocked versions on refresh", async () => {
+  it("keeps multi-selection separate from focused source, filters blocked versions on refresh", async function() {
     const candidates = await listAnnotationReplyCandidates([1]);
     const model = createAnnotationDrawerSelection();
     model.reconcile(candidates, true);
@@ -145,7 +145,7 @@ describe("annotation research drawer presentation", () => {
     assert.lengthOf(model.targets(), 0);
   });
 
-  it("maps every lifecycle explicitly without calling uncertain or answered a success", () => {
+  it("maps every lifecycle explicitly without calling uncertain or answered a success", function() {
     assert.include(annotationStatusLabel(), "新增");
     assert.include(annotationStatusLabel("inflight"), "处理中");
     assert.include(annotationStatusLabel("uncertain"), "结果待确认");
@@ -154,7 +154,7 @@ describe("annotation research drawer presentation", () => {
     assert.include(annotationStatusLabel("applied"), "不重发");
   });
 
-  it("keeps the real library/PDF/annotation identity when a source position is unavailable", async () => {
+  it("keeps the real library/PDF/annotation identity when a source position is unavailable", async function() {
     env.items.get(12).annotationPosition = "{}";
     const candidate = (await listAnnotationReplyCandidates([1]))[0];
     assert.equal(candidate.identity, "1:PDF1:ANN12");
@@ -163,7 +163,7 @@ describe("annotation research drawer presentation", () => {
     assert.isString(candidate.blocked);
   });
 
-  it("renders strict complete answers as text, keeps raw folded and never changes saved raw or claims", async () => {
+  it("renders strict complete answers as text, keeps raw folded and never changes saved raw or claims", async function() {
     const batch = await prepare(),
       raw = response(batch);
     await completeAnnotationReplyBatch(batch.id, raw);
@@ -197,7 +197,7 @@ describe("annotation research drawer presentation", () => {
     assert.equal(env.saves(), 2);
   });
 
-  it("reveals annotation status labels on icon focus and owning row focus without permanent copy", async () => {
+  it("reveals annotation status labels on icon focus and owning row focus without permanent copy", async function() {
     const batch = await prepare();
     for (const status of ["answered", "uncertain"] as const) {
       batch.status = status;
@@ -229,7 +229,7 @@ describe("annotation research drawer presentation", () => {
   });
 
   for (const invalid of ["unknown", "version", "duplicate", "partial"])
-    it(`does not project ${invalid} JSON as valid answers even if a record says applied`, async () => {
+    it(`does not project ${invalid} JSON as valid answers even if a record says applied`, async function() {
       const batch = await prepare();
       const data = JSON.parse(response(batch));
       if (invalid === "unknown") data.replies[0].identity = "other";
@@ -250,7 +250,7 @@ describe("annotation research drawer presentation", () => {
       assert.equal(env.saves(), 0);
     });
 
-  it("renders historical paired chat answers readably, suppresses fragments, and leaves ordinary chat alone", async () => {
+  it("renders historical paired chat answers readably, suppresses fragments, and leaves ordinary chat alone", async function() {
     const batch = await prepare(),
       raw = response(batch),
       user = `解释这些批注\n[Zotero annotation batch: ${batch.id}]`;
@@ -288,7 +288,7 @@ describe("annotation research drawer presentation", () => {
     assert.equal(env.saves(), 2);
   });
 
-  it("never labels uncertain/raw-mismatched chat as written back", async () => {
+  it("never labels uncertain/raw-mismatched chat as written back", async function() {
     const batch = await prepare();
     batch.status = "uncertain";
     batch.rawAnswer = response(batch);
@@ -311,7 +311,7 @@ describe("annotation research drawer presentation", () => {
     assert.include(mismatch.findByClass("llm-annotation-state")!.title, "尚未确认");
   });
 
-  it("actual controller wires disabled checkboxes, independent focus, an inline context trigger and saved history", async () => {
+  it("actual controller wires disabled checkboxes, independent focus, an inline context trigger and saved history", async function() {
     const first = (await listAnnotationReplyCandidates([1]))[0].target!;
     const batch = await prepareAnnotationReplyBatch([first], 7, pages);
     await completeAnnotationReplyBatch(batch.id, response(batch));
@@ -486,7 +486,7 @@ describe("annotation research drawer presentation", () => {
     };
   }
 
-  it("keeps a stable viewport budget across native panel scroll and preserves it when the viewport is invalid", () => {
+  it("keeps a stable viewport budget across native panel scroll and preserves it when the viewport is invalid", function() {
     const h = annotationLayoutHarness(true);
     try {
       assert.equal(h.styles.get("--llm-workspace-height"), "69px",
@@ -514,7 +514,7 @@ describe("annotation research drawer presentation", () => {
     assert.isNull(h.root.getAttribute("data-reading-workspace"));
   });
 
-  it("uses the whole viewport budget when Independent has no native collapsible chrome", () => {
+  it("uses the whole viewport budget when Independent has no native collapsible chrome", function() {
     const h = annotationLayoutHarness(false);
     try {
       assert.equal(h.styles.get("--llm-workspace-height"), "944px",
@@ -530,7 +530,7 @@ describe("annotation research drawer presentation", () => {
       h.restoreWindow();
     }
   });
-  it("keeps one workspace view while bulk selection, source, history and Escape preserve the composer", async () => {
+  it("keeps one workspace view while bulk selection, source, history and Escape preserve the composer", async function() {
     const body = host(), workspace = host(), chat = host(), compose = host(), actions = host();
     workspace.id = "llm-reading-workspace"; chat.id = "llm-chat-shell";
     actions.className = "llm-actions-left"; compose.id = "llm-compose-area";
@@ -586,7 +586,7 @@ describe("annotation research drawer presentation", () => {
     controller.dispose();
   });
 
-  it("disables empty preview, keeps comment first and exposes local busy/error without claiming", async () => {
+  it("disables empty preview, keeps comment first and exposes local busy/error without claiming", async function() {
     const body = host(), previews = host(), compose = host(), actions = host();
     previews.id = "llm-context-previews";
     actions.className = "llm-actions-left";
@@ -609,14 +609,16 @@ describe("annotation research drawer presentation", () => {
     assert.isFalse(preview.disabled);
     let readerEntered!: () => void;
     const entered = new Promise<void>(resolve => { readerEntered = resolve; });
-    (Zotero as any).Reader = { _readers: [], open: async () => {
-      readerEntered(); throw new Error("Native reader unavailable");
-    }};
+    (Zotero as any).Reader = { _readers: [], open: () => assert.fail("Preview must not activate a reader") };
+    env.items.get(1).isPDFAttachment = () => true;
+    env.items.get(1).getFilePathAsync = async () => {
+      readerEntered(); throw new Error("PDF unavailable");
+    };
     preview.dispatchFakeEvent("click");
     assert.isTrue(preview.disabled);
     assert.equal(preview.getAttribute("aria-busy"), "true");
     assert.equal(preview.textContent, "处理中…");
-    await entered; // Wait for version hashing before the native-reader failure.
+    await entered; // Wait for version hashing before the background read fails.
     await tick();
     const status = body.querySelector("#llm-annotation-status") as Node;
     assert.equal(status.dataset.kind, "error");
@@ -632,7 +634,7 @@ describe("annotation research drawer presentation", () => {
     controller.dispose();
   });
 
-  it("switches the active source view without changing selection or scrolling the composer", async () => {
+  it("switches the active source view without changing selection or scrolling the composer", async function() {
     const body = host(), previews = host(), compose = host(), actions = host();
     previews.id = "llm-context-previews"; actions.className = "llm-actions-left";
     compose.append(actions); body.append(previews, compose);
@@ -672,7 +674,7 @@ describe("annotation research drawer presentation", () => {
     controller.dispose();
   });
 
-  it("reveals page anchors for explicit previews but keeps row focus at the source header", async () => {
+  it("reveals page anchors for explicit previews but keeps row focus at the source header", async function() {
     const first = (await listAnnotationReplyCandidates([1]))[0].target!;
     const batch = await prepareAnnotationReplyBatch([first], 7, pages);
     env.annotation(14, 1, "另一个未发送问题");
@@ -732,7 +734,7 @@ describe("annotation research drawer presentation", () => {
     }
   });
 
-  it("caches late previews without stealing navigation and preserves saved historical quotes", async () => {
+  it("caches late previews without stealing navigation and preserves saved historical quotes", async function() {
     const first = (await listAnnotationReplyCandidates([1]))[0].target!;
     const batch = await prepareAnnotationReplyBatch([first], 7, pages);
     const originalQuote = batch.targets[0].quotedText;
@@ -741,7 +743,12 @@ describe("annotation research drawer presentation", () => {
       {compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022}}).outputText;
     let finish!: (value: typeof pages) => void;
     const exports = {} as {createAnnotationReplyController: typeof createAnnotationReplyController};
-    runInNewContext(compiled, {exports, Zotero: {Reader: {open: async () => {throw new Error("Location unavailable");}}}, require: (name: string) => {
+    let onLocate!: (location: {annotationID: string}) => void;
+    const locate = new Promise<{annotationID: string}>(resolve => {onLocate = resolve;});
+    runInNewContext(compiled, {exports, Zotero: {Reader: {open: async (_id: number, location: {annotationID: string}) => {
+      onLocate(location);
+      throw new Error("Location unavailable");
+    }}}, require: (name: string) => {
       if (name.endsWith("domHelpers")) return domHelpers;
       if (name.endsWith("annotationReplyPresentation")) return annotationPresentation;
       if (name.endsWith("annotationReplyService")) return {...annotationService,
@@ -756,7 +763,9 @@ describe("annotation research drawer presentation", () => {
     root.findAllByClass("llm-annotation-row-focus")[1].dispatchFakeEvent("click");
     const preview = body.querySelector("#llm-annotation-focus-preview") as Node;
     preview.focus(); preview.click();
-    body.querySelector("#llm-annotation-locate")!.click(); await tick();
+    body.querySelector("#llm-annotation-locate")!.click();
+    assert.equal((await locate).annotationID, "ANN13");
+    await tick();
     const failureText = body.querySelector("#llm-annotation-status")!.textContent;
     assert.include(failureText,"Location unavailable");
     body.querySelector("#llm-annotation-back")!.click();
@@ -795,4 +804,130 @@ describe("annotation research drawer presentation", () => {
     controller.dispose();
   });
 
+  it("refreshes native edits for the active attachment without retaining a stale selection", async function () {
+    let listener!: {notify(event: string, type: string, ids: number[]): void};
+    let scheduled: (() => void) | undefined;
+    let removed = false;
+    const originalView = doc.defaultView;
+    Object.assign(doc, {
+      defaultView: {
+        setTimeout(callback: () => void) {scheduled = callback; return 1;},
+        clearTimeout() {scheduled = undefined;},
+      },
+    });
+    Object.assign(Zotero, {
+      Notifier: {
+        registerObserver(observer: typeof listener) {listener = observer; return "native-listener";},
+        unregisterObserver(key: string) {removed = key === "native-listener";},
+      },
+    });
+    const body = host();
+    const controller = createAnnotationReplyController({
+      body: element(body),
+      getScope: async () => ({attachmentIDs: [1], conversationKey: 7}),
+    });
+    try {
+      await controller.settled();
+      const root = body.querySelector("#llm-annotation-replies") as Node;
+      root.open = true;
+      const check = root.findAllByTag("input")[0] as Node;
+      check.checked = true;
+      check.dispatchFakeEvent("change");
+      env.attachment(2);
+      env.annotation(25, 2, "Unrelated item");
+      listener.notify("add", "item", [25]);
+      assert.isUndefined(scheduled, "other PDFs do not refresh the drawer");
+      env.items.get(12).annotationComment = "Changed native note";
+      listener.notify("modify", "item", [12]);
+      assert.isFunction(scheduled);
+      scheduled!();
+      for (let i = 0; i < 100 && controller.hasSelection(); i++) await tick();
+      assert.isFalse(controller.hasSelection());
+      assert.include(collectFakeText(root), "Changed native note");
+      assert.include(body.querySelector("#llm-annotation-status")!.textContent, "已取消选择");
+      listener.notify("delete", "item", [12]);
+    } finally {
+      controller.dispose();
+      Object.assign(doc, {defaultView: originalView});
+    }
+    assert.isTrue(removed);
+    assert.isUndefined(scheduled);
+  });
+
+  it("offers the linked note in the source view even when another conversation answered the same question", async function () {
+    const batch = await prepare();
+    await completeAnnotationReplyBatch(batch.id, response(batch));
+    const source = batch.targets[0];
+    const body = host();
+    const controller = createAnnotationReplyController({
+      body: element(body),
+      getScope: async () => ({attachmentIDs: [1], conversationKey: 8}),
+    });
+    try {
+      await controller.settled();
+      const drawer = body.querySelector("#llm-annotation-replies") as Node;
+      drawer.open = true;
+      drawer.findAllByClass("llm-annotation-row-focus")[0].dispatchFakeEvent("click");
+      assert.include(collectFakeText(body.querySelector("#llm-annotation-focus")), "提高15个百分点");
+      assert.equal(body.querySelector("#llm-annotation-note")!.textContent, "另存为 Zotero 笔记");
+      const stored = await loadAnnotationReplyBatch(batch.id);
+      stored.linkedNotes = {[source.identity]: "NOTEKEY1"};
+      await saveAnnotationReplyBatch(stored);
+      await controller.settled();
+      const button = body.querySelector("#llm-annotation-note") as Node;
+      assert.equal(button.textContent, "打开关联笔记");
+      let opened: number | undefined;
+      Object.assign(Zotero, {
+        getActiveZoteroPane: () => ({openNoteWindow(id: number) {opened = id;}}),
+      });
+      Object.assign(Zotero.Items, {
+        getByLibraryAndKeyAsync: async (libraryID: number, key: string) => ({
+          id: 95, key, libraryID, isNote: () => true,
+        }),
+      });
+      button.click();
+      for (let i = 0; i < 100 && !opened; i++) await tick();
+      assert.equal(opened, 95);
+      assert.equal(env.saves(), 2, "opening a note makes no annotation write");
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it("cancels a reservation if the active paper changes while preparing page images", async function () {
+    const compiled = ts.transpileModule(readFileSync("src/modules/contextPanel/setupHandlers/controllers/annotationReplyController.ts", "utf8"),
+      {compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022}}).outputText;
+    const exports = {} as {createAnnotationReplyController: typeof createAnnotationReplyController};
+    let key = 7;
+    let reserved!: AnnotationReplyBatch;
+    runInNewContext(compiled, {exports, require: (name: string) => {
+      if (name.endsWith("domHelpers")) return domHelpers;
+      if (name.endsWith("annotationReplyPresentation")) return annotationPresentation;
+      if (name.endsWith("annotationReplyService")) return {...annotationService,
+        prepareAnnotationReplyBatch: async (targets: AnnotationReplyBatch["targets"], id: number) => {
+          reserved = await prepareAnnotationReplyBatch(targets, id, pages);
+          key = 8;
+          return reserved;
+        }};
+      throw new Error(name);
+    }});
+    const body = host();
+    const controller = exports.createAnnotationReplyController({
+      body: element(body),
+      getScope: async () => ({attachmentIDs: [1], conversationKey: key}),
+    });
+    try {
+      await controller.settled();
+      const check = body.findAllByTag("input")[0] as Node;
+      check.checked = true;
+      check.dispatchFakeEvent("change");
+      const message = await controller.prepare(7).then(() => "", String);
+      assert.include(message, "已切换");
+      assert.equal((await loadAnnotationReplyBatch(reserved.id)).status, "not-sent");
+      assert.isEmpty(await getAnnotationReplyClaims(reserved.targets[0].identity));
+      assert.isFalse(controller.hasSelection());
+    } finally {
+      controller.dispose();
+    }
+  });
 });

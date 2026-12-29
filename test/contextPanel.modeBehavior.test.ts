@@ -68,6 +68,35 @@ describe("contextPanel mode behavior", function () {
     );
   });
 
+  it("starts a Responses paper in Agent and respects explicit choices", function () {
+    const paper = {
+      agentModeEnabled: true,
+      displayConversationKind: "paper" as const,
+      profile: { providerProtocol: "responses_api" },
+    };
+    assert.equal(resolveRuntimeModeForConversation(paper), "agent");
+    for (const choice of [
+      { cachedMode: "chat" as const },
+      { lastUsedRuntimeMode: "chat" as const },
+      { agentModeEnabled: false },
+    ]) {
+      assert.equal(
+        resolveRuntimeModeForConversation({ ...paper, ...choice }),
+        "chat",
+      );
+    }
+    for (const route of [{ paperRegistry: true }, { directWebPdf: true }]) {
+      assert.equal(
+        resolveRuntimeModeForConversation({
+          ...paper,
+          cachedMode: "agent",
+          profile: { ...paper.profile, ...route },
+        }),
+        "chat",
+      );
+    }
+  });
+
   it("defaults library chat to agent when agent mode is enabled", function () {
     assert.equal(
       resolveRuntimeModeForConversation({

@@ -2139,8 +2139,7 @@ export function restoreConversationComposeContext(item: Zotero.Item): boolean {
     conversationKey <= 0 ||
     itemId <= 0 ||
     !loadedConversationKeys.has(conversationKey) ||
-    initializedConversationComposeContextKeys.has(conversationKey)
-    ||
+    initializedConversationComposeContextKeys.has(conversationKey) ||
     // Explicit composer actions are item-scoped, while history is keyed by
     // conversation. A bound/portal item can use different IDs for the two.
     initializedConversationComposeContextKeys.has(itemId)
@@ -7402,6 +7401,16 @@ export async function editUserTurnAndRetry(opts: {
     appLogger.debug("LLM: editUserTurnAndRetry — user message not found");
     return false;
   }
+  if (isAnnotationReplyTurn(history[userIndex]!.text)) {
+    const ui = getPanelRequestUI(body);
+    if (ui.status)
+      setStatus(
+        ui.status,
+        "请在 Zotero 原批注中编辑问题，再选择新版本发送。",
+        "warning",
+      );
+    return false;
+  }
   const assistantIndex = userIndex + 1;
   if (
     assistantIndex >= history.length ||
@@ -8150,7 +8159,17 @@ async function buildAgentRuntimeRequest(
   const localDocuments = params.localDocuments?.length
     ? params.localDocuments
     : undefined;
+  // Only local providers bind raw_pdf to an absolute document path.
+  // A Responses PDF is a regular selected source with a separate upload.
   const rawPdfPaperContexts = localDocuments ? normalizedPdfPaperContexts : [];
+  const providerPapers =
+    !localDocuments &&
+    params.effectiveRequestConfig.providerProtocol === "responses_api"
+      ? normalizedPdfPaperContexts.map((paper) => ({
+          ...paper,
+          contentSourceMode: "pdf" as const,
+        }))
+      : [];
   if (localDocuments) {
     validateLocalPdfDocumentBatch({
       pdfPaperContexts: rawPdfPaperContexts,
@@ -8174,6 +8193,7 @@ async function buildAgentRuntimeRequest(
     )}:${Math.floor(Number(paper.contextItemId))}`;
   const activePaperContext = params.activePaperContext
     ? [
+        ...providerPapers,
         ...(enrichedPaperContexts || []),
         ...(enrichedFullTextPapers || []),
         ...rawPdfPaperContexts,
@@ -8225,7 +8245,12 @@ async function buildAgentRuntimeRequest(
     selectedTextSources: params.selectedTextSources,
     selectedTextPaperContexts: params.selectedTextPaperContexts,
     selectedTextNoteContexts: params.selectedTextNoteContexts,
-    selectedPaperContexts: enrichedPaperContexts,
+    selectedPaperContexts: providerPapers.length
+      ? normalizePaperContexts([
+          ...providerPapers,
+          ...(enrichedPaperContexts || []),
+        ])
+      : enrichedPaperContexts,
     pdfPaperContexts: rawPdfPaperContexts.length
       ? rawPdfPaperContexts.map((paper) => ({
           ...paper,
@@ -8599,47 +8624,11 @@ async function retryLatestAgentResponse(
   return true;
 }
 
-async function sendAgentQuestion(opts: {
-  body: Element;
-  item: Zotero.Item;
-  requestId?: number;
-  onProviderDispatch?: () => void;
-  contextSource?: ResolvedContextSource | null;
-  question: string;
-  images?: string[];
-  model?: string;
-  apiBase?: string;
-  apiKey?: string;
-  authMode?:
-    | "api_key"
-    | "codex_auth"
-    | "codex_app_server"
-    | "copilot_auth"
-    | "webchat";
-  providerProtocol?: ProviderProtocol;
-  modelEntryId?: string;
-  modelProviderLabel?: string;
-  reasoning?: LLMReasoningConfig;
-  advanced?: AdvancedModelParams;
-  displayQuestion?: string;
-  selectedTextContexts?: SelectedTextContext[];
-  resolvedSelectedTextAnchors?: ResolvedSelectedTextAnchor[];
-  selectedTexts?: string[];
-  selectedTextSources?: SelectedTextSource[];
-  selectedTextPaperContexts?: (PaperContextRef | undefined)[];
-  selectedTextNoteContexts?: (NoteContextRef | undefined)[];
-  paperContexts?: PaperContextRef[];
-  pdfPaperContexts?: PaperContextRef[];
-  fullTextPaperContexts?: PaperContextRef[];
-  selectedCollectionContexts?: CollectionContextRef[];
-  selectedTagContexts?: TagContextRef[];
-  attachments?: ChatAttachment[];
-  modelAttachments?: ChatAttachment[];
-  localDocuments?: readonly import("../../shared/types").LocalDocumentResource[];
-  forcedSkillIds?: string[];
-  pdfUploadSystemMessages?: string[];
-  conversationSystem?: ConversationSystem;
-}): Promise<void> {
+async function sendAgentQuestion(
+  opts: import("./types").SendQuestionOptions & {
+    conversationSystem?: ConversationSystem;
+  },
+): Promise<void> {
   const ownershipLease = capturePanelOperationLease(opts.body);
   const isOwnershipCurrent = (operation: string) =>
     Boolean(
@@ -8825,40 +8814,9 @@ export async function sendQuestion(
   if (effectiveRuntimeMode === "agent" && !skipAgentDispatch) {
     try {
       await sendAgentQuestion({
-        body,
-        item,
-        contextSource: opts.contextSource,
-        question,
-        images,
-        model,
-        apiBase,
-        apiKey,
-        authMode: opts.authMode,
-        providerProtocol: opts.providerProtocol,
-        modelEntryId: opts.modelEntryId,
-        modelProviderLabel: opts.modelProviderLabel,
-        reasoning,
-        advanced,
-        displayQuestion,
-        selectedTextContexts,
-        resolvedSelectedTextAnchors,
-        selectedTexts,
-        selectedTextSources,
-        selectedTextPaperContexts,
-        selectedTextNoteContexts,
-        paperContexts,
-        pdfPaperContexts,
-        fullTextPaperContexts,
-        selectedCollectionContexts,
-        selectedTagContexts,
-        attachments,
-        modelAttachments,
-        localDocuments,
-        forcedSkillIds: opts.forcedSkillIds,
-        pdfUploadSystemMessages: opts.pdfUploadSystemMessages,
+        ...opts,
         conversationSystem: effectiveConversationSystem,
         requestId: thisRequestId,
-        onProviderDispatch: opts.onProviderDispatch,
       });
     } finally {
       if (claimedHere) {

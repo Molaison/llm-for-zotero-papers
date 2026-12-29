@@ -2,11 +2,12 @@ import {
   ResponsesText,
   type ResponsesTextPosition,
 } from "../../utils/responsesText";
+import { groupToolContinuationMessages, stringifyUnknown } from "./shared";
+import type { AgentStepParams } from "./adapter";
 import {
-  createFallbackToolCallId,
-  groupToolContinuationMessages,
-  stringifyUnknown,
-} from "./shared";
+  buildAgentRecoveryInstruction,
+  resolveAgentRecoverableCompletion,
+} from "./completion";
 import { stringifyMessageContent } from "./messageBuilder";
 import {
   normalizeProviderCompletion,
@@ -18,6 +19,7 @@ import { extractContextCacheUsage } from "../../contextCache/manager";
 import type {
   AgentModelContentPart,
   AgentModelMessage,
+  AgentModelStep,
   AgentToolCall,
 } from "../types";
 
@@ -46,6 +48,7 @@ type ResponsesOutputContent = {
 type ResponsesOutputItem = {
   id?: unknown;
   type?: unknown;
+  status?: unknown;
   call_id?: unknown;
   name?: unknown;
   arguments?: unknown;
@@ -56,6 +59,14 @@ type ResponsesOutputItem = {
 export type ResponsesPayload = {
   id?: unknown;
   status?: unknown;
+  error?: unknown;
+  usage?: {
+    input_tokens?: unknown;
+    output_tokens?: unknown;
+    total_tokens?: unknown;
+    input_tokens_details?: unknown;
+    prompt_tokens_details?: unknown;
+  };
   incomplete_details?: { reason?: unknown } | null;
   output_text?: unknown;
   output?: unknown;
@@ -235,7 +246,14 @@ export async function buildResponsesInitialInput(
     }
     if (message.role === "system") {
       const text = stringifyMessageContent(message.content);
-      if (text) instructionsParts.push(text);
+      if (!text) continue;
+      // Keep paper text out of the single 1,048,576-character instructions
+      // field. The host still supplies the citation and tool-use rules there.
+      if (message.sourceData) {
+        input.push({ type: "message", role: "user", content: text });
+      } else {
+        instructionsParts.push(text);
+      }
       continue;
     }
     if (
@@ -302,6 +320,37 @@ export async function buildResponsesContinuationInput(
   return outputs;
 }
 
+export async function buildResponsesStepInput(
+  params: AgentStepParams,
+  previous: unknown[] | null,
+  resolveFilePart: ResponsesFilePartResolver,
+) {
+  const options = { resolveFilePart, signal: params.signal };
+  // The previous input already contains the uploaded files and paper text.
+  // Rebuild the instructions, but only resolve attachments in the new delta.
+  const initial = await buildResponsesInitialInput(
+    previous
+      ? params.messages.filter((m) => m.role === "system" && !m.sourceData)
+      : params.messages,
+    options,
+  );
+  const inputItems = previous
+    ? [
+        ...previous,
+        ...(await buildResponsesContinuationInput(
+          params.continuationMessages || [],
+          options,
+        )),
+      ]
+    : initial.input;
+  return {
+    instructions:
+      initial.instructions?.trim() ||
+      "You are the agent runtime inside a Zotero plugin.",
+    inputItems,
+  };
+}
+
 function extractOutputTextFromContent(content: unknown): string {
   if (!content) return "";
   if (typeof content === "string") return content;
@@ -335,8 +384,7 @@ function extractOutputTextFromContent(content: unknown): string {
   return "";
 }
 
-function extractToolCallsFromOutputs(outputs: unknown): AgentToolCall[] {
-  if (!Array.isArray(outputs)) return [];
+function normalizeToolCallsInPlace(outputs: unknown[]): AgentToolCall[] {
   const calls: AgentToolCall[] = [];
   const callIds = new Set<string>();
   const itemIds = new Set<string>();
@@ -349,14 +397,20 @@ function extractToolCallsFromOutputs(outputs: unknown): AgentToolCall[] {
     if (typeValue !== "function_call") continue;
     const name =
       typeof row.name === "string" && row.name.trim() ? row.name.trim() : "";
-    if (!name) continue;
+    const itemId = typeof row.id === "string" ? row.id.trim() : "";
     const callId =
       typeof row.call_id === "string" && row.call_id.trim()
         ? row.call_id.trim()
-        : typeof row.id === "string" && row.id.trim()
-          ? row.id.trim()
-          : createFallbackToolCallId("tool", index);
-    const itemId = typeof row.id === "string" ? row.id.trim() : "";
+        : itemId;
+    if (
+      !name ||
+      !callId ||
+      (row.status != null && row.status !== "completed")
+    ) {
+      throw new Error(
+        "The provider returned an incomplete tool call; no tool was executed.",
+      );
+    }
     if (callIds.has(callId) || (itemId && itemIds.has(itemId))) {
       throw new Error(
         "The provider returned a duplicate or conflicting tool call identifier; no tool was executed.",
@@ -379,6 +433,17 @@ function extractToolCallsFromOutputs(outputs: unknown): AgentToolCall[] {
         "The provider returned non-object tool arguments; the tool was not executed.",
       );
     }
+    // Some relays supply only the item id or already-decoded arguments.
+    // Replay the same call_id as its function_call_output on the next step.
+    outputs[index] = {
+      ...row,
+      name,
+      call_id: callId,
+      arguments:
+        typeof row.arguments === "string"
+          ? row.arguments
+          : JSON.stringify(args),
+    };
     calls.push({ id: callId, name, arguments: args });
   }
   return calls;
@@ -392,7 +457,12 @@ function extractOutputText(outputs: unknown): string {
       const row = output as ResponsesOutputItem;
       const typeValue =
         typeof row.type === "string" ? row.type.toLowerCase() : "";
-      if (typeValue === "function_call") return "";
+      if (
+        typeValue === "function_call" ||
+        typeValue === "reasoning" ||
+        typeValue === "reasoning_summary"
+      )
+        return "";
       return (
         extractOutputTextFromContent(row.content) ||
         normalizeResponsesText(row.text)
@@ -462,11 +532,15 @@ function mergeResponseOutputItems(
 export function normalizeResponsesStepFromPayload(
   data: ResponsesPayload,
 ): NormalizedResponsesStep {
-  const outputs = Array.isArray(data.output) ? data.output : [];
+  const outputs = Array.isArray(data.output) ? [...data.output] : [];
   const responseId =
     typeof data.id === "string" && data.id.trim() ? data.id.trim() : undefined;
   const status =
-    typeof data.status === "string" ? data.status.trim().toLowerCase() : "";
+    data.error != null
+      ? "failed"
+      : typeof data.status === "string"
+        ? data.status.trim().toLowerCase()
+        : "";
   let completion = normalizeProviderCompletion(
     !status || status === "incomplete"
       ? data.incomplete_details?.reason
@@ -483,9 +557,7 @@ export function normalizeResponsesStepFromPayload(
     };
   }
   const toolCalls =
-    completion.status === "complete"
-      ? extractToolCallsFromOutputs(outputs)
-      : [];
+    completion.status === "complete" ? normalizeToolCallsInPlace(outputs) : [];
   const text =
     stringifyUnknown(data.output_text).trim() ||
     extractOutputText(outputs).trim();
@@ -496,6 +568,128 @@ export function normalizeResponsesStepFromPayload(
     outputItems: outputs,
     completion,
   };
+}
+
+async function reportResponsesUsage(
+  usage: ResponsesPayload["usage"],
+  onUsage: AgentStepParams["onUsage"],
+) {
+  if (!onUsage || !usage) return;
+  const promptTokens =
+    typeof usage.input_tokens === "number" ? usage.input_tokens : 0;
+  const completionTokens =
+    typeof usage.output_tokens === "number" ? usage.output_tokens : 0;
+  const totalTokens =
+    typeof usage.total_tokens === "number"
+      ? usage.total_tokens
+      : promptTokens + completionTokens;
+  if (totalTokens > 0) {
+    await onUsage({
+      promptTokens,
+      completionTokens,
+      totalTokens,
+      ...extractContextCacheUsage(usage),
+      ...(typeof usage.input_tokens === "number"
+        ? { contextTokens: promptTokens, contextWindowIsAuthoritative: true }
+        : {}),
+    });
+  }
+}
+
+/** A relay can return a single JSON response even when streaming was requested. */
+async function readResponsesStep(
+  response: Response,
+  params: AgentStepParams,
+): Promise<NormalizedResponsesStep> {
+  const contentType = response.headers?.get?.("content-type") || "";
+  if (response.body && !/[/+]json(?:\s*;|$)/i.test(contentType)) {
+    return parseResponsesStepStream(
+      response.body,
+      params.onTextDelta,
+      params.onReasoning,
+      params.onUsage,
+    );
+  }
+  const data = (await response.json()) as ResponsesPayload;
+  await reportResponsesUsage(data.usage, params.onUsage);
+  return normalizeResponsesStepFromPayload(data);
+}
+
+function replayableOutputItems(step: NormalizedResponsesStep): unknown[] {
+  const items =
+    step.completion.status === "complete"
+      ? [...step.outputItems]
+      : step.outputItems.filter((item) => {
+          const type = String(
+            (item as ResponsesOutputItem | null)?.type || "",
+          ).toLowerCase();
+          return type !== "function_call" && type !== "tool_call";
+        });
+  // Responses rejects an orphan reasoning item immediately before a user
+  // message. A truncated tool call must never be replayed during recovery.
+  while (
+    (items.at(-1) as ResponsesOutputItem | undefined)?.type === "reasoning"
+  ) {
+    items.pop();
+  }
+  if (step.text && !step.toolCalls.length && !extractOutputText(items)) {
+    items.push({ type: "message", role: "assistant", content: step.text });
+  }
+  return items;
+}
+
+export async function finishResponsesStep(
+  response: Response,
+  params: AgentStepParams,
+  inputItems: unknown[],
+): Promise<{ step: AgentModelStep; conversationItems: unknown[] }> {
+  const normalized = await readResponsesStep(response, params);
+  params.signal?.throwIfAborted();
+  const { text, toolCalls, completion } = normalized;
+  const reason = resolveAgentRecoverableCompletion(completion);
+  const conversationItems = [
+    ...inputItems,
+    ...replayableOutputItems(normalized),
+  ];
+  const assistantMessage = { role: "assistant" as const, content: text };
+  if (reason) {
+    return {
+      conversationItems,
+      step: {
+        kind: "incomplete",
+        reason,
+        providerReason: completion.providerReason,
+        text,
+        recoveryInstruction: buildAgentRecoveryInstruction(reason, "tool call"),
+        assistantMessage,
+      },
+    };
+  }
+  if (toolCalls.length) {
+    const ids = new Set(toolCalls.map((call) => call.id));
+    for (const item of inputItems) {
+      const previous = item as ResponsesOutputItem | null;
+      if (
+        previous?.type === "function_call_output" &&
+        ids.has(String(previous.call_id))
+      ) {
+        throw new Error(
+          "The provider repeated a completed tool call identifier; no tool was executed.",
+        );
+      }
+    }
+    return {
+      conversationItems,
+      step: {
+        kind: "tool_calls",
+        calls: toolCalls,
+        assistantMessage: { ...assistantMessage, tool_calls: toolCalls },
+      },
+    };
+  }
+  if (!text)
+    throw new Error("The Responses API returned no answer or tool calls.");
+  return { conversationItems, step: { kind: "final", text, assistantMessage } };
 }
 
 export async function parseResponsesStepStream(
@@ -531,6 +725,14 @@ export async function parseResponsesStepStream(
       (entry) => getResponseOutputItemKey(entry) === key,
     );
     if (existingIndex >= 0) {
+      if (
+        completedOutputKeys.has(key) &&
+        streamedOutputs[existingIndex].type === "function_call"
+      ) {
+        throw new Error(
+          "The provider changed a completed tool call; no tool was executed.",
+        );
+      }
       streamedOutputs[existingIndex] = {
         ...streamedOutputs[existingIndex],
         ...normalizedItem,
@@ -620,10 +822,10 @@ export async function parseResponsesStepStream(
   try {
     readStream: while (true) {
       const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
+      buffer += decoder.decode(value, { stream: !done });
       const lines = buffer.split("\n");
-      buffer = lines.pop() || "";
+      // Some relays close immediately after the terminal JSON, without LF.
+      buffer = done ? "" : lines.pop() || "";
 
       for (const line of lines) {
         const trimmed = line.trim();
@@ -634,6 +836,7 @@ export async function parseResponsesStepStream(
         const parsed = JSON.parse(data) as {
           type?: unknown;
           item_id?: unknown;
+          arguments?: unknown;
           output_index?: unknown;
           content_index?: unknown;
           delta?: unknown;
@@ -799,12 +1002,37 @@ export async function parseResponsesStepStream(
           }
           continue;
         }
+        if (eventType === "response.function_call_arguments.done") {
+          // A relay may keep arguments only on this event. It is never
+          // sufficient to authorize a call without a completed output item.
+          const item = streamedOutputs.find(
+            (entry) =>
+              entry.type === "function_call" &&
+              typeof parsed.item_id === "string" &&
+              entry.id === parsed.item_id,
+          );
+          if (
+            item &&
+            typeof parsed.arguments === "string" &&
+            !completedOutputKeys.has(getResponseOutputItemKey(item) ?? "")
+          ) {
+            item.arguments = parsed.arguments;
+          }
+          continue;
+        }
         if (
           eventType === "response.output_item.added" ||
           eventType === "response.output_item.delta" ||
           eventType === "response.output_item.done"
         ) {
-          mergeOutputItem(parsed.item);
+          const item = parsed.item as ResponsesOutputItem | undefined;
+          mergeOutputItem(
+            eventType === "response.output_item.done" &&
+              item?.type === "function_call" &&
+              item.status == null
+              ? { ...item, status: "completed" }
+              : item,
+          );
           await emitReasoningFromOutputItem(parsed.item);
           const itemKey = getResponseOutputItemKey(parsed.item);
           if (eventType === "response.output_item.done" && itemKey)
@@ -860,55 +1088,11 @@ export async function parseResponsesStepStream(
             const delta = answer.finish(finalText);
             if (delta && onTextDelta) await onTextDelta(delta);
           }
-          const usage =
-            parsed.response &&
-            typeof parsed.response === "object" &&
-            "usage" in parsed.response
-              ? (
-                  parsed.response as {
-                    usage?: {
-                      input_tokens?: unknown;
-                      output_tokens?: unknown;
-                      total_tokens?: unknown;
-                      input_tokens_details?: unknown;
-                      prompt_tokens_details?: unknown;
-                    };
-                  }
-                ).usage
-              : undefined;
-          const totalTokens =
-            typeof usage?.total_tokens === "number"
-              ? usage.total_tokens
-              : (typeof usage?.input_tokens === "number"
-                  ? usage.input_tokens
-                  : 0) +
-                (typeof usage?.output_tokens === "number"
-                  ? usage.output_tokens
-                  : 0);
-          if (onUsage && totalTokens > 0) {
-            const cacheUsage = extractContextCacheUsage(usage);
-            await onUsage({
-              promptTokens:
-                typeof usage?.input_tokens === "number"
-                  ? usage.input_tokens
-                  : 0,
-              completionTokens:
-                typeof usage?.output_tokens === "number"
-                  ? usage.output_tokens
-                  : 0,
-              totalTokens,
-              ...cacheUsage,
-              ...(typeof usage?.input_tokens === "number"
-                ? {
-                    contextTokens: usage.input_tokens,
-                    contextWindowIsAuthoritative: true,
-                  }
-                : {}),
-            });
-          }
+          await reportResponsesUsage(parsed.response?.usage, onUsage);
           break readStream;
         }
       }
+      if (done) break;
     }
   } finally {
     void reader.cancel().catch(() => {});
@@ -930,7 +1114,11 @@ export async function parseResponsesStepStream(
       output: outputItems,
     });
     const finalText = answer.text.trim();
-    if (!finalText && (outputItems.length || eventTypesSeen.size > 0)) {
+    if (
+      !finalText &&
+      !normalized.toolCalls.length &&
+      (outputItems.length || eventTypesSeen.size > 0)
+    ) {
       logEmptyResponse(
         "LLM Agent: Empty responses step after completed payload",
         {
@@ -955,7 +1143,7 @@ export async function parseResponsesStepStream(
       responseId: normalized.responseId || responseId,
       text: finalText,
       toolCalls: normalized.toolCalls,
-      outputItems,
+      outputItems: normalized.outputItems,
       completion: normalized.completion,
     };
   }

@@ -161,13 +161,11 @@ export function findAttachment(
   args: { attachmentId?: string; name?: string },
 ): ChatAttachment | null {
   const list = Array.isArray(attachments) ? attachments : [];
-  if (args.attachmentId) {
-    const byId = list.find((entry) => entry.id === args.attachmentId);
-    if (byId) return byId;
-  }
-  if (args.name) {
-    const byName = list.find((entry) => entry.name === args.name);
-    if (byName) return byName;
-  }
-  return null;
+  if (!args.attachmentId && !args.name) return null;
+  const matches = list.filter(
+    (entry) =>
+      (!args.attachmentId || entry.id === args.attachmentId) &&
+      (!args.name || entry.name === args.name),
+  );
+  return matches.length === 1 ? matches[0] : null;
 }

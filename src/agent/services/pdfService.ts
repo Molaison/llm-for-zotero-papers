@@ -10,19 +10,24 @@ import {
   resolvePaperContextRefFromAttachment,
 } from "../../services/paperContent/paperAttribution";
 import type { PaperContextRef } from "../../shared/types";
+import type { TurnPaperScope } from "../context/turnPaperScope";
 import type { PdfContext } from "../../services/paperContent/types";
 
 function getFirstPdfChildAttachment(
   item: Zotero.Item | null | undefined,
 ): Zotero.Item | null {
-  if (!item) return null;
+  if (!item || item.deleted) return null;
   if (isPdfContextAttachment(item)) {
     return item;
   }
   if (!item.isRegularItem?.()) return null;
   for (const attachmentId of item.getAttachments()) {
     const attachment = Zotero.Items.get(attachmentId);
-    if (isPdfContextAttachment(attachment)) {
+    if (
+      attachment &&
+      !attachment.deleted &&
+      isPdfContextAttachment(attachment)
+    ) {
       return attachment;
     }
   }
@@ -33,11 +38,44 @@ export function resolveContextItemFromPaperContext(
   paperContext: PaperContextRef,
 ): Zotero.Item | null {
   const direct = Zotero.Items.get(paperContext.contextItemId);
+  if (
+    !direct ||
+    direct.deleted ||
+    (paperContext.libraryID && direct.libraryID !== paperContext.libraryID)
+  )
+    return null;
   if (isSupportedContextAttachment(direct)) {
+    if (
+      direct.parentID !== undefined &&
+      (direct.parentID || direct.id) !== paperContext.itemId
+    )
+      return null;
     return direct;
   }
-  const item = Zotero.Items.get(paperContext.itemId);
-  return getFirstPdfChildAttachment(item);
+  // Only a parent-only reference may choose its first PDF. A deleted or
+  // moved attachment must never be replaced by a sibling under its old ID.
+  return paperContext.itemId === paperContext.contextItemId
+    ? getFirstPdfChildAttachment(direct)
+    : null;
+}
+
+/** Keep item-only calls on the exact file supplied for the current turn. */
+export function findScopedPaper(
+  scope: TurnPaperScope | undefined,
+  itemId: number,
+  contextItemId?: number,
+): PaperContextRef | undefined {
+  if (!scope) return undefined;
+  const matches = scope.papers.filter(
+    ({ paper }) =>
+      paper.itemId === itemId &&
+      (!contextItemId || paper.contextItemId === contextItemId),
+  );
+  if (matches.length > 1)
+    throw new Error(
+      "Multiple attachments match this itemId. Supply contextItemId.",
+    );
+  return matches[0]?.paper;
 }
 
 function canInspectZoteroItems(): boolean {

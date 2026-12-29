@@ -789,6 +789,8 @@ export type AgentSystemMessage = {
   role: "system";
   content: string | AgentModelContentPart[];
   cachePolicy?: "stable-prefix";
+  /** Preloaded source material sent as input on the Responses API. */
+  sourceData?: true;
 };
 
 export type AgentUserMessage = {
@@ -919,6 +921,8 @@ export type AgentExecutionContext = Readonly<{
 }>;
 
 export type AgentRuntimeRequestInput = AgentRequest & {
+  /** Set only for a host-selected batch, never inferred from chat text. */
+  annotationReply?: import("./context/annotationReply").AnnotationReplyContext;
   /** Last successfully used explicit command directory; never filesystem authority. */
   workingDirectory?: string;
   /** Set by the host entry point, never by model tool arguments. */
@@ -1054,6 +1058,8 @@ export type AgentAttachmentResourceSummary = {
 export type AgentRuntimeOutcome =
   | {
       kind: "completed";
+      /** Only a successful final model step grants the UI a reply to validate. */
+      annotationReplyBatchId?: string;
       runId: string;
       text: string;
       documentId?: string;

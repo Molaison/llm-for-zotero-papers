@@ -285,6 +285,19 @@ describe("agent model factory", function () {
     );
   });
 
+  it("uses Responses on a custom endpoint without assuming a Files API", function () {
+    for (const providerProtocol of ["responses_api", undefined] as const) {
+      const request = makeRequest({
+        providerProtocol,
+        apiBase: "https://relay.example/v1/responses",
+      });
+      const adapter = createAgentModelAdapter(request);
+      assert.equal(adapter.constructor.name, "OpenAIResponsesAgentAdapter");
+      assert.isTrue(adapter.supportsTools(request));
+      assert.isFalse(adapter.getCapabilities(request).fileInputs);
+    }
+  });
+
   it("keeps file-input capability limited to native file transports", function () {
     const responsesAdapter = createAgentModelAdapter(
       makeRequest({

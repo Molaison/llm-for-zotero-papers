@@ -1,3 +1,4 @@
+import { isAnnotationReplyTurn } from "../../../services/pdf/annotationReplyService";
 import { scheduleChatContentScroll } from "../chatScrollSnapshots";
 import {
   applyTaskDocumentCitations,
@@ -675,6 +676,7 @@ async function finalizeAgentTurnOutcome(ctx: {
   uiRelease: RequestUiReleaseController;
   /** Send skips the assistant persist when a /compact turn already handled it. */
   skipAssistantPersist: boolean;
+  onAnnotationReplyComplete?: import("../types").SendQuestionOptions["onAnnotationReplyComplete"];
 }): Promise<void> {
   const {
     deps,
@@ -764,6 +766,31 @@ async function finalizeAgentTurnOutcome(ctx: {
       }),
       runtimeRequest.conversationGeneration,
     ).catch(() => null);
+  }
+  if (runtimeRequest.annotationReply && ctx.onAnnotationReplyComplete) {
+    // The final event may arrive before persistence, cancellation or a run
+    // failure. Only the terminal outcome for this exact batch can write.
+    if (
+      !deps.isRequestOwner(conversationKey, thisRequestId) ||
+      deps.cancelledRequestId(conversationKey) >= thisRequestId ||
+      deps.currentAbortController(conversationKey)?.signal.aborted
+    )
+      return;
+    if (
+      outcome.kind !== "completed" ||
+      outcome.annotationReplyBatchId !== runtimeRequest.annotationReply.batchId
+    ) {
+      uiRelease.releaseReady("批注回答未完整结束，未回写。", "error");
+      return;
+    }
+    try {
+      await ctx.onAnnotationReplyComplete(outcome.text, true);
+      uiRelease.releaseReady("批注已写回", "ready");
+    } catch (error) {
+      uiRelease.releaseReady(`批注未回写：${String(error)}`, "error");
+    }
+    refreshChatSafely();
+    return;
   }
   uiRelease.releaseReady();
 }
@@ -1342,7 +1369,7 @@ export type AgentEngineDeps = {
 };
 
 type RequestUiReleaseController = {
-  releaseReady: () => void;
+  releaseReady: (message?: string, kind?: StatusKind) => void;
   isReleased: () => boolean;
 };
 
@@ -1355,7 +1382,7 @@ function createRequestUiReleaseController(params: {
   setStatusSafely: (text: string, kind: StatusKind) => void;
 }): RequestUiReleaseController {
   let released = false;
-  const releaseReady = () => {
+  const releaseReady = (message = "Ready", kind: StatusKind = "ready") => {
     if (released) return;
     released = true;
     if (!params.deps.finishRequest(params.conversationKey, params.requestId)) {
@@ -1366,7 +1393,7 @@ function createRequestUiReleaseController(params: {
       params.conversationKey,
       params.requestId,
     );
-    params.setStatusSafely("Ready", "ready");
+    params.setStatusSafely(message, kind);
     params.scheduleQueueDrain();
   };
   return {
@@ -1421,52 +1448,7 @@ function quoteCitationsForAgentPersistence(
 // ---------------------------------------------------------------------------
 
 export async function sendAgentTurn(
-  opts: {
-    body: Element;
-    item: Zotero.Item;
-    requestId?: number;
-    onProviderDispatch?: () => void;
-    contextSource?: ResolvedContextSource | null;
-    question: string;
-    images?: string[];
-    model?: string;
-    apiBase?: string;
-    apiKey?: string;
-    authMode?:
-      | "api_key"
-      | "codex_auth"
-      | "codex_app_server"
-      | "copilot_auth"
-      | "webchat";
-    providerProtocol?:
-      | "codex_responses"
-      | "responses_api"
-      | "openai_chat_compat"
-      | "anthropic_messages"
-      | "gemini_native"
-      | "ollama_native"
-      | "web_sync";
-    modelEntryId?: string;
-    modelProviderLabel?: string;
-    reasoning?: LLMReasoningConfig;
-    advanced?: AdvancedModelParams;
-    displayQuestion?: string;
-    selectedTextContexts?: SelectedTextContext[];
-    resolvedSelectedTextAnchors?: ResolvedSelectedTextAnchor[];
-    selectedTexts?: string[];
-    selectedTextSources?: SelectedTextSource[];
-    selectedTextPaperContexts?: (PaperContextRef | undefined)[];
-    selectedTextNoteContexts?: (NoteContextRef | undefined)[];
-    paperContexts?: PaperContextRef[];
-    pdfPaperContexts?: PaperContextRef[];
-    fullTextPaperContexts?: PaperContextRef[];
-    selectedCollectionContexts?: CollectionContextRef[];
-    selectedTagContexts?: TagContextRef[];
-    attachments?: ChatAttachment[];
-    modelAttachments?: ChatAttachment[];
-    localDocuments?: readonly LocalDocumentResource[];
-    forcedSkillIds?: string[];
-  },
+  opts: import("../types").SendQuestionOptions,
   deps: AgentEngineDeps,
 ): Promise<void> {
   const {
@@ -1565,7 +1547,8 @@ export async function sendAgentTurn(
     : [];
 
   const historyForRun = deps.chatHistory.get(conversationKey) || [];
-  const isCompactCommand = /^\/compact(?:\s|$)/i.test(question.trim());
+  const isCompactCommand =
+    !opts.annotationReply && /^\/compact(?:\s|$)/i.test(question.trim());
   const userMessage: Message = {
     role: "user",
     text: shownQuestion,
@@ -1818,9 +1801,11 @@ export async function sendAgentTurn(
     effectiveRequestConfig,
     history: llmHistory,
   });
+  if (opts.annotationReply)
+    runtimeRequest.annotationReply = opts.annotationReply;
   const agentRuntime = deps.getAgentRuntime();
   const capabilities = agentRuntime.getCapabilities(runtimeRequest);
-  if (!capabilities.toolCalls) {
+  if (!capabilities.toolCalls && !opts.annotationReply) {
     if (ui.inputBox) ui.inputBox.disabled = false;
     opts.onProviderDispatch?.();
     const fallback = await agentRuntime.runTurn({
@@ -1922,9 +1907,26 @@ export async function sendAgentTurn(
     let compactEventHandled = false;
 
     if (ui.inputBox) ui.inputBox.disabled = false;
-    opts.onProviderDispatch?.();
+    if (opts.annotationReply) {
+      if (
+        runtimeRequest.providerProtocol !== "responses_api" ||
+        !capabilities.toolCalls ||
+        !capabilities.contentInputs?.images ||
+        !images?.length ||
+        opts.annotationReplyBatchId !== opts.annotationReply.batchId
+      ) {
+        throw new Error(
+          "批注任务需要支持图片和工具调用的 Responses API 模型。",
+        );
+      }
+    } else {
+      opts.onProviderDispatch?.();
+    }
     const outcome = await agentRuntime.runTurn({
       request: runtimeRequest,
+      onProviderDispatch: opts.annotationReply
+        ? opts.onProviderDispatch
+        : undefined,
       signal: deps.currentAbortController(conversationKey)?.signal,
       onStart: async (runId) => {
         assistantMessage.agentRunId = runId;
@@ -1986,6 +1988,7 @@ export async function sendAgentTurn(
       persistAssistantOnce,
       uiRelease,
       skipAssistantPersist: isCompactCommand && compactEventHandled,
+      onAnnotationReplyComplete: opts.onAnnotationReplyComplete,
     });
   } catch (err) {
     await handleAgentTurnFailure({
@@ -2123,6 +2126,13 @@ export async function retryAgentTurn(
       ui.status.textContent = "No retryable response found";
     }
     releaseRequest();
+    return;
+  }
+  if (isAnnotationReplyTurn(retryPair.userMessage.text)) {
+    releaseRequest();
+    if (ui.status)
+      ui.status.textContent =
+        "批注批次不会重发，请在批注问答中重新解析已存答案。";
     return;
   }
   const reconstructedRetryPayload = deps.reconstructRetryPayload(

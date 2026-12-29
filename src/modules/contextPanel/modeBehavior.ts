@@ -10,6 +10,12 @@ export type RuntimeModeResolutionInput = {
     | string
     | null;
   isWebChat?: boolean;
+  /** A registered paper session and a direct web session own their own history. */
+  profile?: {
+    providerProtocol?: string;
+    paperRegistry?: boolean;
+    directWebPdf?: boolean;
+  } | null;
   agentModeEnabled?: boolean;
   displayConversationKind?: "global" | "paper" | null;
   noteKind?: "standalone" | "item" | string | null;
@@ -40,6 +46,16 @@ export function filterManualPaperContextsAgainstAutoLoaded(
   );
 }
 
+export function isChatOnlyProfile(
+  profile: RuntimeModeResolutionInput["profile"],
+): boolean {
+  return Boolean(
+    profile?.paperRegistry ||
+    profile?.directWebPdf ||
+    profile?.providerProtocol === "web_sync",
+  );
+}
+
 export function resolveRuntimeModeForConversation(
   input: RuntimeModeResolutionInput,
 ): ChatRuntimeMode {
@@ -50,7 +66,7 @@ export function resolveRuntimeModeForConversation(
   ) {
     return "agent";
   }
-  if (input.isWebChat) return "chat";
+  if (input.isWebChat || isChatOnlyProfile(input.profile)) return "chat";
   if (!input.agentModeEnabled) return "chat";
   if (input.cachedMode === "agent" || input.cachedMode === "chat") {
     return input.cachedMode;
@@ -65,5 +81,5 @@ export function resolveRuntimeModeForConversation(
   ) {
     return input.lastUsedRuntimeMode;
   }
-  return "chat";
+  return input.profile?.providerProtocol === "responses_api" ? "agent" : "chat";
 }

@@ -32,6 +32,17 @@ jobs:
           test/codexZoteroMcpServer.test.ts test/codexAppServerProcess.test.ts
           test/codexAppServerNativeClient.test.ts test/codexQuota.test.ts
           test/webSourceAttribution.test.ts test/paperWarmOnIntent.test.ts
+      - name: Annotation and Responses Agent regressions
+        run: >-
+          node --import tsx node_modules/mocha/bin/mocha.js --require ./test/register.cjs
+          test/annotationAgent.test.ts test/annotationReplyNotes.test.ts
+          test/annotationReplyService.test.ts test/annotationReplyFormatting.test.ts
+          test/annotationReplyPresentation.test.ts test/agentEngineFinalRelease.test.ts
+          test/agentModelFactory.test.ts test/agentResponsesTransport.test.ts
+          test/agentPdfAccess.test.ts test/zoteroAttachmentCapability.test.ts
+          test/contextPanel.modeBehavior.test.ts test/sendFlowController.test.ts
+          test/notes.citationPages.test.ts test/providerSettingsChecks.test.ts
+          test/providerRequestContract.test.ts
       - name: Library context regressions
         run: >-
           node --import tsx node_modules/mocha/bin/mocha.js --require ./test/register.cjs
@@ -59,3 +70,5 @@ jobs:
           test/annotationReplyUI.test.ts test/annotationReplyLayout.test.ts
       - name: Native reading workflows including quote expansion
         run: node scripts/run-ui-regression.mjs
+      - name: Native annotation, Responses and PDF workflows
+        run: npm run test:papers

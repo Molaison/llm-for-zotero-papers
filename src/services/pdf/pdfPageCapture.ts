@@ -12,10 +12,8 @@ export function getPdfPageRenderScaleForCount(total: number): number {
 }
 
 // ── Zotero reader introspection helpers ──────────────────────────────────────
-// These mirror the equivalent private helpers in agent/services/pdfPageService
-// but live here so contextPanel code can use them without importing agent code.
 
-function unwrapWrappedJsObject<T>(value: T): T {
+export function unwrapWrappedJsObject<T>(value: T): T {
   if (!value || (typeof value !== "object" && typeof value !== "function")) {
     return value;
   }
@@ -171,7 +169,7 @@ export function getPdfViewerApplication(reader: any): any | null {
   return null;
 }
 
-function getReaderDocument(reader: any): Document | null {
+export function getReaderDocument(reader: any): Document | null {
   return (
     reader?._iframeWindow?.document ||
     reader?._iframe?.contentDocument ||
@@ -285,7 +283,7 @@ async function waitForRenderedPageCanvas(
   return null;
 }
 
-function getCloneInto(): CloneIntoFn | undefined {
+export function getCloneInto(): CloneIntoFn | undefined {
   const globalWithClone = globalThis as unknown as {
     cloneInto?: CloneIntoFn;
     Components?: { utils?: { cloneInto?: CloneIntoFn } };
@@ -295,7 +293,10 @@ function getCloneInto(): CloneIntoFn | undefined {
   );
 }
 
-function getPdfRenderWindow(canvasDoc: Document, reader: any): Window | null {
+export function getPdfRenderWindow(
+  canvasDoc: Document,
+  reader: any,
+): Window | null {
   try {
     const canvasWindow = unwrapWrappedJsObject(
       canvasDoc.defaultView || null,
@@ -778,22 +779,32 @@ async function waitForRenderFontsReady(
       return { waited: false, timedOut: false, status: beforeStatus };
     }
 
-    let timedOut = false;
-    await Promise.race([
-      ready,
-      new Promise<void>((resolve) => {
-        setTimeout(() => {
-          timedOut = true;
-          resolve();
-        }, timeoutMs);
-      }),
-    ]);
-
+    // A hidden browser may never paint another animation frame. Keep the
+    // timeout in force until the font wait and the optional paint both finish.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let frame: number | undefined;
     const view = renderDoc.defaultView;
-    if (!timedOut && typeof view?.requestAnimationFrame === "function") {
-      await new Promise<void>((resolve) => {
-        view.requestAnimationFrame(() => resolve());
-      });
+    let timedOut = false;
+    try {
+      await Promise.race([
+        (async () => {
+          await ready;
+          if (!timedOut && !renderDoc.hidden && view?.requestAnimationFrame) {
+            await new Promise<void>((resolve) => {
+              frame = view.requestAnimationFrame(() => resolve());
+            });
+          }
+        })(),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            resolve();
+          }, timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      if (frame !== undefined) view?.cancelAnimationFrame(frame);
     }
 
     return { waited: true, timedOut, status: getFontFaceSetStatus(renderDoc) };
@@ -838,6 +849,7 @@ function clearRenderCanvas(
 export type PdfJsPageRenderOptions = {
   scale?: number;
   allowVisibleCanvasFallback?: boolean;
+  intent?: "display" | "print";
   /** Only these frozen comment-bearing annotations are painted, never reader overlays. */
   annotationLabels?: Array<{ identity: string; rects: number[][] }>;
 
@@ -972,37 +984,24 @@ export async function renderPdfPageToDataUrl(
         reader,
       );
 
-      let renderParams:
-        | { canvasContext: CanvasRenderingContext2D; viewport: unknown }
-        | unknown = {
+      let renderArgs = {
         canvasContext: rawContext,
         viewport: renderViewport,
-        ...(options.annotationLabels ? {annotationMode: 0} : {}),
+        intent: options.intent ?? (options.annotationLabels ? "print" : "display"),
+        ...(options.annotationLabels ? { annotationMode: 0 } : {}),
       };
       const cloneIntoFn = getCloneInto();
       if (renderWindow && typeof cloneIntoFn === "function") {
         try {
-          renderParams = cloneIntoFn(
-            {
-              canvasContext: rawContext,
-              viewport: renderViewport,
-        ...(options.annotationLabels ? {annotationMode: 0} : {}),
-            },
-            renderWindow,
-            {
-              cloneFunctions: false,
-              wrapReflectors: true,
-            },
-          );
+          renderArgs = cloneIntoFn(renderArgs, renderWindow, {
+            cloneFunctions: false,
+            wrapReflectors: true,
+          });
         } catch {
           // fall back to plain params
         }
       }
 
-      const renderArgs = renderParams as {
-        canvasContext: CanvasRenderingContext2D;
-        viewport: unknown;
-      };
       const fontStatusBeforeRender = getFontFaceSetStatus(renderDoc);
       await awaitPdfRenderTask(pdfPage.render(renderArgs));
 
@@ -1056,6 +1055,15 @@ export async function renderPdfPageToBytes(
   return dataUrl ? dataUrlToBytes(dataUrl) : null;
 }
 
+export function getCurrentPdfPageIndex(app: {
+  pdfViewer?: { currentPageNumber?: number };
+  page?: number;
+}): number | null {
+  // PDF labels are printed folios (e.g. "iv") and can differ from page numbers.
+  const page = Number(app.pdfViewer?.currentPageNumber ?? app.page);
+  return Number.isSafeInteger(page) && page >= 1 ? page - 1 : null;
+}
+
 /**
  * Captures the currently visible PDF page in the active Zotero reader as a
  * PNG data URL, or returns null if no PDF is open / rendering fails.
@@ -1070,23 +1078,15 @@ export async function captureCurrentPdfPage(): Promise<string | null> {
   const app = getPdfViewerApplication(reader);
   if (!app?.pdfDocument) return null;
 
-  const rawPageNumber = Number(
-    app?.pdfViewer?.currentPageNumber ||
-      app?.pdfViewer?.currentPageLabel ||
-      app?.page ||
-      1,
-  );
-  const pageIndex = Math.max(
-    0,
-    Number.isFinite(rawPageNumber) ? Math.floor(rawPageNumber) - 1 : 0,
-  );
+  const pageIndex = getCurrentPdfPageIndex(app);
+  if (pageIndex === null) return null;
   const pageNumber = pageIndex + 1;
 
   const renderedOffscreen = await renderPdfPageToDataUrl(
     app,
     reader,
     pageNumber,
-    { scale: PDF_PAGE_MODEL_RENDER_SCALE },
+    { scale: PDF_PAGE_MODEL_RENDER_SCALE, intent: "print" },
   );
   if (renderedOffscreen) return renderedOffscreen;
 
@@ -1105,16 +1105,16 @@ export function getPdfPageCount(): number {
   const reader = getActiveReaderForSelectedTab();
   if (!reader) return 0;
 
-  const app = getPdfViewerApplication(reader);
-  if (!app?.pdfDocument) return 0;
+  return getPdfDocumentPageCount(getPdfViewerApplication(reader));
+}
 
-  const pdfDocument = unwrapWrappedJsObject(
-    app.pdfDocument as { numPages?: number },
-  );
+export function getPdfDocumentPageCount(
+  app: { pdfDocument?: { numPages?: number } } | null,
+): number {
+  if (!app?.pdfDocument) return 0;
+  const pdfDocument = unwrapWrappedJsObject(app.pdfDocument);
   const rawCount = Number(
-    pdfDocument?.numPages ??
-      (app as { pdfDocument?: { numPages?: number } })?.pdfDocument?.numPages ??
-      0,
+    pdfDocument.numPages ?? app.pdfDocument.numPages ?? 0,
   );
   return Number.isFinite(rawCount) && rawCount > 0 ? Math.floor(rawCount) : 0;
 }
@@ -1145,42 +1145,21 @@ export function parsePageRanges(input: string, maxPage: number): number[] {
 }
 
 /**
- * Navigates the reader to a specific page index (0-based).
- */
-
-async function navigateReaderToPage(
-  reader: any,
-  pageIndex: number,
-): Promise<boolean> {
-  if (typeof reader?.navigate !== "function") return false;
-  const idx = Math.max(0, Math.floor(pageIndex));
-  try {
-    await reader.navigate({ pageIndex: idx, pageLabel: `${idx + 1}` });
-    return true;
-  } catch {
-    try {
-      await reader.navigate({ pageIndex: idx });
-      return true;
-    } catch {
-      return false;
-    }
-  }
-}
-
-/**
  * Captures the rendered canvas for a given page (1-indexed) as a PNG data URL.
  * Prefers off-screen PDF.js rendering and only falls back to the visible reader
  * canvas after off-screen attempts fail.
  */
 export async function capturePdfPageToDataUrl(
   app: any,
-
   reader: any,
   pageNumber: number,
   options: PdfJsPageRenderOptions = {},
 ): Promise<string | null> {
+  // PDF.js uses requestAnimationFrame for display renders, which stalls
+  // when the user switches tabs or the document lives in a hidden browser.
   const primary = await renderPdfPageToDataUrl(app, reader, pageNumber, {
-    scale: options.scale,
+    ...options,
+    intent: "print",
   });
   if (primary) return primary;
 
@@ -1190,19 +1169,21 @@ export async function capturePdfPageToDataUrl(
       ? Math.max(PDF_PAGE_MODEL_RETRY_SCALE, (options.scale as number) - 0.6)
       : PDF_PAGE_MODEL_RETRY_SCALE;
   const retry = await renderPdfPageToDataUrl(app, reader, pageNumber, {
+    ...options,
     scale: retryScale,
+    intent: "print",
   });
   if (retry) return retry;
 
-  if (options.allowVisibleCanvasFallback === false) return null;
+  if (options.allowVisibleCanvasFallback === false || options.annotationLabels)
+    return null;
 
-  await navigateReaderToPage(reader, pageNumber - 1);
-  const rendered = await waitForRenderedPageCanvas(
-    app,
-    reader,
-    pageNumber,
-    3000,
-  );
+  // Only use a canvas already present for this exact page. Never move the
+  // reader to make a missing page visible.
+  const doc = getReaderDocument(reader);
+  const rendered =
+    getPageViewCanvas(app, pageNumber - 1) ||
+    (doc && findRenderedPageCanvas(doc, pageNumber));
   if (rendered && rendered.width > 0 && rendered.height > 0) {
     const visibleUrl = canvasToDataUrl(rendered);
     if (visibleUrl && !isCanvasLikelyBlank(rendered)) {
@@ -1215,7 +1196,6 @@ export async function capturePdfPageToDataUrl(
 
 export async function capturePdfPageToBytes(
   app: any,
-
   reader: any,
   pageNumber: number,
   options: PdfJsPageRenderOptions = {},
@@ -1231,8 +1211,7 @@ export async function capturePdfPageToBytes(
 
 /**
  * Captures specific PDF pages (1-indexed) as high-quality PNG data URLs.
- * Navigates the reader to each page and captures the rendered canvas,
- * then restores the original page position.
+ * Leaves page changes made by the user during the batch alone.
  */
 export async function capturePdfPages(
   pageNumbers: number[],
@@ -1246,35 +1225,21 @@ export async function capturePdfPages(
   const app = getPdfViewerApplication(reader);
   if (!app?.pdfDocument) return [];
 
-  // Remember original page so we can restore it after
-  const originalPageNumber = Number(
-    app?.pdfViewer?.currentPageNumber ||
-      app?.pdfViewer?.currentPageLabel ||
-      app?.page ||
-      1,
-  );
-
   const results: string[] = [];
   const total = pageNumbers.length;
   const renderScale = getPdfPageRenderScaleForCount(total);
-  try {
-    for (let idx = 0; idx < total; idx++) {
-      opts?.onProgress?.(idx + 1, total);
-      const dataUrl = await capturePdfPageToDataUrl(
-        app,
-        reader,
-        pageNumbers[idx],
-        { scale: renderScale },
-      );
-      if (dataUrl) {
-        results.push(dataUrl);
-      }
-      await new Promise((resolve) => setTimeout(resolve, total >= 10 ? 25 : 0));
+  for (let idx = 0; idx < total; idx++) {
+    opts?.onProgress?.(idx + 1, total);
+    const dataUrl = await capturePdfPageToDataUrl(
+      app,
+      reader,
+      pageNumbers[idx],
+      { scale: renderScale },
+    );
+    if (dataUrl) {
+      results.push(dataUrl);
     }
-  } finally {
-    // Restore original page position
-    const restoreIndex = Math.max(0, Math.floor(originalPageNumber) - 1);
-    await navigateReaderToPage(reader, restoreIndex);
+    await new Promise((resolve) => setTimeout(resolve, total >= 10 ? 25 : 0));
   }
   return results;
 }

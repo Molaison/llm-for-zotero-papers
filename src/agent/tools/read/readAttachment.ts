@@ -1,4 +1,4 @@
-import type { AgentToolDefinition } from "../../types";
+import type { AgentRuntimeRequest, AgentToolDefinition } from "../../types";
 import type { PdfPageService } from "../../services/pdfPageService";
 import type { ZoteroGateway } from "../../services/zoteroGateway";
 import { AttachmentReadService } from "../../services/attachmentReadService";
@@ -9,7 +9,7 @@ import {
   ok,
   validateObject,
 } from "../shared";
-import { normalizeTarget, firstNonImageAttachment } from "./pdfToolUtils";
+import { normalizeTarget } from "./pdfToolUtils";
 import type { PdfTarget } from "./pdfToolUtils";
 import { readOnlyInvocationPlan } from "../../authorization/invocationPlan";
 
@@ -18,6 +18,26 @@ type ReadAttachmentInput = {
   maxChars?: number;
   attachFile?: boolean;
 };
+
+/** Resolve the review and execution against the same exact uploaded file. */
+function resolveUpload(request: AgentRuntimeRequest, target?: PdfTarget) {
+  if (target && !target.attachmentId && !target.name) return null;
+  const files = (request.attachments || []).filter(
+    (entry) => entry.category !== "image",
+  );
+  if (!target && !files.length) return null;
+  const upload = target
+    ? findAttachment(request.attachments, target)
+    : files.length === 1
+      ? files[0]
+      : null;
+  if (!upload?.storedPath || upload.category === "image") {
+    throw new Error(
+      "Could not identify the attached file. Use its exact attachmentId.",
+    );
+  }
+  return upload;
+}
 
 export function createReadAttachmentTool(
   zoteroGateway: ZoteroGateway,
@@ -98,6 +118,29 @@ export function createReadAttachmentTool(
         maxChars: normalizePositiveInt(args.maxChars),
         attachFile: args.attachFile === true,
       };
+      const rawTarget = args.target;
+      if (
+        rawTarget !== undefined &&
+        (!input.target ||
+          !validateObject<Record<string, unknown>>(rawTarget) ||
+          Object.entries(rawTarget).some(([key, value]) => {
+            if (key === "itemId" || key === "contextItemId")
+              return !Number.isSafeInteger(value) || Number(value) < 1;
+            if (key === "name" || key === "attachmentId")
+              return typeof value !== "string" || !value.trim();
+            return true;
+          }))
+      ) {
+        return fail(
+          "Use a valid attachment target with positive Zotero IDs or a non-empty upload name or ID.",
+        );
+      }
+      if (
+        (input.target?.attachmentId || input.target?.name) &&
+        (input.target?.itemId || input.target?.contextItemId)
+      ) {
+        return fail("Choose either an uploaded file or a Zotero attachment.");
+      }
       if (!input.attachFile && !input.target?.contextItemId) {
         return fail(
           "read_attachment requires target.contextItemId — the Zotero attachment item ID to read",
@@ -109,16 +152,20 @@ export function createReadAttachmentTool(
       if (!input.attachFile) return null as never;
 
       const explicitTarget = input.target;
-      const attachment =
-        (explicitTarget?.attachmentId || explicitTarget?.name
-          ? findAttachment(context.request.attachments, {
-              attachmentId: explicitTarget.attachmentId,
-              name: explicitTarget.name,
-            })
-          : null) || firstNonImageAttachment(context.request.attachments);
+      const attachment = resolveUpload(context.request, explicitTarget);
+      const libraryPdf = attachment
+        ? null
+        : await pdfPageService.resolveTarget({
+            request: context.request,
+            ...explicitTarget,
+          });
       const attachmentName =
-        attachment?.name || explicitTarget?.name || "Attached file";
-      const mimeType = attachment?.mimeType || "application/pdf";
+        attachment?.name ||
+        libraryPdf?.attachmentName ||
+        libraryPdf?.title ||
+        "Attached file";
+      const mimeType =
+        attachment?.mimeType || libraryPdf?.mimeType || "application/pdf";
       return {
         toolName: "read_attachment",
         title: attachmentName,
@@ -160,15 +207,12 @@ export function createReadAttachmentTool(
       if (input.attachFile) {
         // Attach file mode — prepare file for model
         const explicitTarget = input.target;
-        const uploadedAttachment =
-          (explicitTarget?.attachmentId || explicitTarget?.name
-            ? findAttachment(context.request.attachments, {
-                attachmentId: explicitTarget.attachmentId,
-                name: explicitTarget.name,
-              })
-            : null) || firstNonImageAttachment(context.request.attachments);
+        const uploadedAttachment = resolveUpload(
+          context.request,
+          explicitTarget,
+        );
 
-        if (uploadedAttachment && uploadedAttachment.category !== "image") {
+        if (uploadedAttachment) {
           if (uploadedAttachment.category === "pdf") {
             const prepared = await pdfPageService.preparePdfFileForModel({
               request: context.request,
@@ -227,6 +271,7 @@ export function createReadAttachmentTool(
       }
       return attachmentReadService.readAttachmentContent({
         attachmentId: contextItemId,
+        itemId: input.target?.itemId,
         maxChars: input.maxChars,
       });
     },

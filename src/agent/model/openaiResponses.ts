@@ -20,15 +20,8 @@ import { buildAgentModelCapabilities } from "./contentCapabilities";
 import { resolveAgentTransmittedOutputPolicy } from "./limits";
 import { estimateWirePayloadTokens } from "../../utils/modelInputCap";
 import {
-  buildAgentRecoveryInstruction,
-  resolveAgentRecoverableCompletion,
-} from "./completion";
-import {
-  buildResponsesContinuationInput,
-  buildResponsesInitialInput,
-  type ResponsesPayload,
-  normalizeResponsesStepFromPayload,
-  parseResponsesStepStream,
+  buildResponsesStepInput,
+  finishResponsesStep,
 } from "./responsesShared";
 import { buildResponsesFunctionTools } from "./shared";
 import { resolveRequestContentInputs } from "./messageBuilder";
@@ -56,6 +49,12 @@ async function uploadFilePart(
     ],
     signal,
   });
+  signal?.throwIfAborted();
+  if (!fileIds.length) {
+    throw new Error(
+      "The Responses API could not upload the attachment. Check file access and /v1/files support, or use extracted text or page images.",
+    );
+  }
   return fileIds.map((fileId) => ({
     type: "input_file" as const,
     file_id: fileId,
@@ -91,27 +90,11 @@ export class OpenAIResponsesAgentAdapter implements AgentModelAdapter {
       apiKey: request.apiKey || "",
       signal: params.signal,
     });
-    const initialInput = await buildResponsesInitialInput(params.messages, {
-      resolveFilePart: async (part, signal) =>
-        uploadFilePart(part, request, signal),
-      signal: params.signal,
-    });
-    const instructions =
-      initialInput.instructions?.trim() ||
-      "You are the agent runtime inside a Zotero plugin.";
-    const followupInput = this.conversationItems
-      ? await buildResponsesContinuationInput(
-          params.continuationMessages || [],
-          {
-            resolveFilePart: async (part, signal) =>
-              uploadFilePart(part, request, signal),
-            signal: params.signal,
-          },
-        )
-      : [];
-    const inputItems = this.conversationItems
-      ? [...this.conversationItems, ...followupInput]
-      : initialInput.input;
+    const { instructions, inputItems } = await buildResponsesStepInput(
+      params,
+      this.conversationItems,
+      (part, signal) => uploadFilePart(part, request, signal),
+    );
     const url = resolveProviderTransportEndpoint({
       protocol: "responses_api",
       apiBase: request.apiBase || "",
@@ -126,6 +109,8 @@ export class OpenAIResponsesAgentAdapter implements AgentModelAdapter {
         tools: params.tools,
       }),
     );
+    params.signal?.throwIfAborted();
+    params.onProviderDispatch?.();
     const response = await postWithReasoningFallback({
       url,
       scope: { conversationKey: request.conversationKey },
@@ -166,64 +151,8 @@ export class OpenAIResponsesAgentAdapter implements AgentModelAdapter {
       },
       signal: params.signal,
     });
-    const normalized = response.body
-      ? await parseResponsesStepStream(
-          response.body,
-          params.onTextDelta,
-          params.onReasoning,
-          params.onUsage,
-        )
-      : normalizeResponsesStepFromPayload(
-          (await response.json()) as ResponsesPayload,
-        );
-    const recoveryReason = resolveAgentRecoverableCompletion(
-      normalized.completion,
-    );
-    if (recoveryReason) {
-      this.conversationItems = [
-        ...inputItems,
-        ...normalized.outputItems.filter((item) => {
-          if (!item || typeof item !== "object") return true;
-          const type = String(
-            (item as { type?: unknown }).type ?? "",
-          ).toLowerCase();
-          return type !== "function_call" && type !== "tool_call";
-        }),
-      ];
-      return {
-        kind: "incomplete",
-        reason: recoveryReason,
-        providerReason: normalized.completion.providerReason,
-        text: normalized.text,
-        recoveryInstruction: buildAgentRecoveryInstruction(
-          recoveryReason,
-          "tool call",
-        ),
-        assistantMessage: {
-          role: "assistant",
-          content: normalized.text,
-        },
-      };
-    }
-    this.conversationItems = [...inputItems, ...normalized.outputItems];
-    if (normalized.toolCalls.length) {
-      return {
-        kind: "tool_calls",
-        calls: normalized.toolCalls,
-        assistantMessage: {
-          role: "assistant",
-          content: normalized.text,
-          tool_calls: normalized.toolCalls,
-        },
-      };
-    }
-    return {
-      kind: "final",
-      text: normalized.text,
-      assistantMessage: {
-        role: "assistant",
-        content: normalized.text,
-      },
-    };
+    const result = await finishResponsesStep(response, params, inputItems);
+    this.conversationItems = result.conversationItems;
+    return result.step;
   }
 }

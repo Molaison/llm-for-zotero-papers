@@ -219,6 +219,84 @@ function createDeps(params: {
 }
 
 describe("agent engine final UI release", function () {
+  for (const result of [
+    "matched",
+    "cancelled",
+    "wrong batch",
+    "failed",
+    "no vision",
+  ]) {
+    it(`validates the terminal annotation batch before writing (${result})`, async function () {
+      const statuses: string[] = [];
+      const answers: string[] = [];
+      let dispatched = false;
+      const runtime = {
+        getCapabilities: () => ({
+          toolCalls: true,
+          contentInputs: { images: result !== "no vision" },
+        }),
+        runTurn: async (params: any) => {
+          params.onProviderDispatch();
+          await params.onEvent({ type: "final", text: "stream preview" });
+          assert.isEmpty(answers);
+          if (result === "cancelled") deps.currentAbortController(123)?.abort();
+          return {
+            kind: "completed",
+            text: "terminal answer",
+            runId: "batch-run",
+            usedFallback: false,
+            annotationReplyBatchId:
+              result === "failed"
+                ? undefined
+                : result === "wrong batch"
+                  ? "different"
+                  : "expected",
+          };
+        },
+      } as unknown as AgentRuntime;
+      const deps = createDeps({
+        runtime,
+        pendingWrites: [],
+        idleRestores: [],
+        statuses,
+      });
+      const originalConfig = deps.resolveEffectiveRequestConfig;
+      deps.resolveEffectiveRequestConfig = (input) => ({
+        ...originalConfig(input),
+        providerProtocol: "responses_api",
+      });
+      deps.chatHistory.set(123, []);
+      await sendAgentTurn(
+        {
+          item: fakeItem(123),
+          body: {} as Element,
+          question: "Answer",
+          images: ["data:image/png;base64,AA=="],
+          annotationReplyBatchId: "expected",
+          annotationReply: {
+            batchId: "expected",
+            protocol: "zotero-annotation-replies/v1",
+            papers: [],
+            sources: { annotations: [], pages: [] },
+          },
+          onProviderDispatch: () => {
+            dispatched = true;
+          },
+          onAnnotationReplyComplete: async (raw, complete) => {
+            if (complete) answers.push(raw);
+          },
+        },
+        deps,
+      );
+      assert.equal(dispatched, result !== "no vision");
+      assert.deepEqual(
+        answers,
+        result === "matched" ? ["terminal answer"] : [],
+      );
+      if (result === "matched") assert.include(statuses, "批注已写回");
+    });
+  }
+
   it("preserves exact active paper identity for retries and edited-message overrides", async function () {
     const retry = async (
       conversationKey: number,

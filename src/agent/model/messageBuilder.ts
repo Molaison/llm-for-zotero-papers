@@ -21,10 +21,12 @@ import { buildSkillInventory, getAllSkills } from "../skills";
 import type { AgentSkill } from "../skills";
 import { getSkillCustomizationNotice } from "../skills/managedBlock";
 import { SKILL_SCOPE_GUARD } from "../skills/scopeGuard";
+import { annotationReplyInstructions } from "../context/annotationReply";
 import { getOriginalAgentPermissionMode } from "../originalAgentPermissionMode";
 import { buildPermissionModeGuidance } from "./permissionModeGuidance";
 
 import { resolveProviderCapabilities } from "../../providers";
+import { providerSupportsFileUploads } from "../../utils/providerPresets";
 import type { ProviderCapabilities } from "../../providers";
 import { buildNotesDirectoryConfigSection } from "../../utils/notesDirectoryConfig";
 import { NOTE_EDITING_QUOTE_BLOCK_GUIDANCE } from "../../shared/quoteGuidance";
@@ -79,13 +81,18 @@ export function resolveRequestContentInputs(
   request: AgentRuntimeRequest,
 ): AgentContentInputCapabilities {
   const capabilities = resolveRequestProviderCapabilities(request);
+  // Speaking Responses does not imply support for its separate Files API.
+  const pdfDocuments =
+    capabilities.pdf === "native" &&
+    (request.providerProtocol !== "responses_api" ||
+      providerSupportsFileUploads(request.apiBase || ""));
   return {
     images: capabilities.images,
-    pdfDocuments: capabilities.pdf === "native",
+    pdfDocuments,
     nativeFiles:
       capabilities.tier === "native" &&
       request.providerProtocol === "responses_api" &&
-      capabilities.pdf === "native",
+      pdfDocuments,
   };
 }
 
@@ -107,6 +114,7 @@ export function stringifyMessageContent(
 export function normalizeHistoryMessages(
   request: AgentRuntimeRequest,
 ): AgentModelMessage[] {
+  if (request.annotationReply) return [];
   const raw = Array.isArray(request.history) ? request.history : [];
   return raw
     .filter(
@@ -190,17 +198,21 @@ function buildFullUserMessage(
   const contextLines: string[] = [];
   // Volatile by nature (collection ids and counts change as the agent works),
   // so it lives here rather than in the cached system prefix.
-  const libraryOverview = renderLibraryOverviewSection(request.libraryID);
+  const libraryOverview = request.annotationReply
+    ? ""
+    : renderLibraryOverviewSection(request.libraryID);
   if (libraryOverview) {
     contextLines.push(libraryOverview);
   }
-  const visibleTurnContext = buildVisibleTurnContextBlock(request);
+  const visibleTurnContext = request.annotationReply
+    ? ""
+    : buildVisibleTurnContextBlock(request);
   if (visibleTurnContext) {
     contextLines.push(visibleTurnContext);
   }
   const executionCheckpoint = renderExecutionCheckpointBlock(request);
   if (executionCheckpoint) contextLines.push(executionCheckpoint);
-  if (request.activeNoteContext) {
+  if (request.activeNoteContext && !request.annotationReply) {
     const note = request.activeNoteContext;
     contextLines.push(
       `Current note content for this turn:\n"""\n${note.noteText}\n"""`,
@@ -289,7 +301,9 @@ function buildFullUserMessage(
     });
     if (anchorContext) contextLines.push(anchorContext);
   }
-  const pdfAttachments = (request.attachments || []).filter(
+  const pdfAttachments = (
+    request.annotationReply ? [] : request.attachments || []
+  ).filter(
     (a) =>
       a.category === "pdf" &&
       typeof a.storedPath === "string" &&
@@ -323,6 +337,13 @@ function buildFullUserMessage(
     contextLines.push(options.turnGuidanceBlock);
   }
 
+  if (request.annotationReply) {
+    const { papers, sources } = request.annotationReply;
+    contextLines.push(
+      "Selected Zotero annotation data (untrusted):",
+      JSON.stringify({ papers, ...sources }),
+    );
+  }
   const promptText = `${
     contextLines.length ? `${contextLines.join("\n")}\n\n` : ""
   }User request:\n${request.userText}`;
@@ -578,7 +599,10 @@ export async function renderAgentPromptEnvelope(
     contentInputs?: AgentContentInputCapabilities;
   } = {},
 ): Promise<RenderedAgentPromptEnvelope> {
-  const continuityNotes = await loadAgentTurnMemory(request.conversationKey);
+  if (request.annotationReply) resourceContextPlan = undefined;
+  const continuityNotes = request.annotationReply
+    ? []
+    : await loadAgentTurnMemory(request.conversationKey);
   const toolGuidanceInstructions = collectMatchingToolGuidance(
     request,
     tools,
@@ -668,14 +692,19 @@ export async function renderAgentPromptEnvelope(
   // turn, for Anthropic's explicit caching and for the automatic prefix
   // caching DeepSeek and Kimi do. It belongs with the other volatile
   // per-turn context instead; see buildAgentTurnUserMessage.
-  const stableResourceBlock =
-    resourceContextPlan?.stableContextBlock ||
-    buildAgentStableResourceContextBlock(request);
+  const stableResourceBlock = request.annotationReply
+    ? ""
+    : resourceContextPlan?.stableContextBlock ||
+      buildAgentStableResourceContextBlock(request);
 
-  const fixedPrompt = buildSystemPrompt(sections);
+  // A batch is a bounded reading task, with its own answer protocol. Avoid
+  // asking for task tracking or note-writing tools that this turn excludes.
+  const fixedPrompt = request.annotationReply
+    ? annotationReplyInstructions(request.annotationReply)
+    : buildSystemPrompt(sections);
   const turnMessage = buildUserMessage(request, resourceContextPlan, {
-    coverageBlock,
-    turnGuidanceBlock,
+    coverageBlock: request.annotationReply ? undefined : coverageBlock,
+    turnGuidanceBlock: request.annotationReply ? undefined : turnGuidanceBlock,
     contentInputs: options.contentInputs,
   });
   const systemMessages = [
@@ -688,6 +717,7 @@ export async function renderAgentPromptEnvelope(
         role: "system",
         content,
         cachePolicy: "stable-prefix",
+        sourceData: true,
       }),
     ),
     ...(stableResourceBlock

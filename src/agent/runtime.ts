@@ -512,6 +512,7 @@ export class AgentRuntime {
     request: AgentRuntimeRequestInput;
     onEvent?: (event: AgentEvent) => void | Promise<void>;
     onStart?: (runId: string) => void | Promise<void>;
+    onProviderDispatch?: () => void;
     signal?: AbortSignal;
     /**
      * False when this run replays a question the local usage ledger already
@@ -769,6 +770,7 @@ export class AgentRuntime {
             : undefined,
       });
       const interruptedPriorRun =
+        !request.annotationReply &&
         latestPriorRun?.status === "failed" &&
         latestPriorRun.finalText === INTERRUPTED_AGENT_RUN_MARKER
           ? latestPriorRun
@@ -776,6 +778,19 @@ export class AgentRuntime {
       webSourceRunId = runId;
       const adapter = this.adapterFactory(request);
       const adapterCapabilities = adapter.getCapabilities(request);
+      // The model catalog can have changed since the composer preflight.
+      if (
+        request.annotationReply &&
+        (request.providerProtocol !== "responses_api" ||
+          !adapterCapabilities.toolCalls ||
+          !adapter.supportsTools(request) ||
+          !resolveCapabilitiesContentInputs(adapterCapabilities).images ||
+          !request.screenshots?.length)
+      ) {
+        throw new Error(
+          "批注任务需要支持图片和工具调用的 Responses API 模型。",
+        );
+      }
       const eventStreamRedactor = new AgentEventLocalDocumentStreamRedactor(
         request.conversationKey,
       );
@@ -1180,6 +1195,7 @@ export class AgentRuntime {
       // resumes only when the whole message asks to continue; any other
       // message starts with no ledger.
       if (
+        !request.annotationReply &&
         !request.executionCheckpoint &&
         latestPriorRun &&
         recordsOutcomes() &&
@@ -1255,6 +1271,8 @@ export class AgentRuntime {
         transcriptSegment.messages,
       );
       const promptTranscriptMessages = (): AgentModelMessage[] => {
+        // Keep the existing transcript in storage, outside the bounded batch.
+        if (request.annotationReply) return [];
         const retainedActionMessage = buildRetainedActionMessage(
           transcriptSegment.messages,
           transcriptMessagesForPrompt,
@@ -1269,7 +1287,7 @@ export class AgentRuntime {
         ];
       };
 
-      if (isManualCompactRequest(request)) {
+      if (!request.annotationReply && isManualCompactRequest(request)) {
         const policy = resolveAgentContextBudgetPolicy();
         const budget = buildAgentContextBudgetState({
           messages: transcriptMessagesForPrompt,
@@ -1427,6 +1445,7 @@ export class AgentRuntime {
         outputTokenLimit: request.advanced?.outputTokenLimit,
       }).softLimitTokens;
       if (
+        !request.annotationReply &&
         (budgetState.shouldCompact || transcriptSegment.compactedAt) &&
         transcriptMessagesForPrompt.length
       ) {
@@ -1818,6 +1837,11 @@ export class AgentRuntime {
           kind: "completed",
           runId,
           text: redactedFinalText,
+          ...(request.annotationReply &&
+          status === "completed" &&
+          stopRule === "final_answer"
+            ? { annotationReplyBatchId: request.annotationReply.batchId }
+            : {}),
           ...(options.documentId ? { documentId: options.documentId } : {}),
           ...(finalQuoteCitations
             ? { quoteCitations: finalQuoteCitations }
@@ -1918,7 +1942,7 @@ export class AgentRuntime {
       ): Promise<string> => {
         const segment = `${keptAnswerVisibleText}${streamed}`;
         if (!segment) return "";
-        if (!isSubstantiveAnswerText(segment)) {
+        if (request.annotationReply || !isSubstantiveAnswerText(segment)) {
           await rollbackCommittedStreamedText(streamed);
           await rollbackKeptAnswer();
           return "";
@@ -2057,6 +2081,7 @@ export class AgentRuntime {
         // usage row even if this round never finishes.
         usageRecorder.markDispatched();
         const step = await adapter.runStep({
+          onProviderDispatch: params.onProviderDispatch,
           request,
           messages: modelInput.messages,
           continuationMessages: modelInput.continuationMessages,
@@ -2716,6 +2741,9 @@ export class AgentRuntime {
             );
           }
           if (step.kind === "incomplete") {
+            if (request.annotationReply) {
+              throw new Error("批注回答未完整结束；未回写，未自动重发。");
+            }
             const truncatedAnswerText = step.text || "";
             if (
               step.reason === "output_limit" &&
@@ -2860,6 +2888,11 @@ export class AgentRuntime {
             continue;
           }
           if (step.kind === "final") {
+            // Preserve the authoritative terminal payload byte-for-byte for
+            // batch validation. Prose/citation rewriting would corrupt JSON.
+            if (request.annotationReply) {
+              return await completeRun(step.text, "completed", "final_answer");
+            }
             const returnedText = step.text || "";
             const streamedTextOffset = stepStreamedText
               ? returnedText.indexOf(stepStreamedText)
