@@ -205,7 +205,14 @@ export async function prepareAnnotationReplyBatch(targets: AnnotationReplyTarget
   }
   const id = crypto.randomUUID();
   const batch: AnnotationReplyBatch = {id, protocol: ANNOTATION_REPLY_PROTOCOL, conversationKey,
-    createdAt: Date.now(), status: "inflight", targets, pages};
+    createdAt: Date.now(), status: "inflight", pages,
+    // Never ask the model to transcribe a full revision digest. Each batch
+    // has a fresh UUID and an immutable ordered list of selected revisions.
+    targets: targets.map((target, index) => ({
+      ...target,
+      replyVersionRef: `v${index + 1}`,
+    })),
+  };
   await reserveAnnotationReplyBatch(batch);
   return batch;
 }
@@ -213,7 +220,7 @@ export async function prepareAnnotationReplyBatch(targets: AnnotationReplyTarget
 export function annotationReplySourceData(batch: AnnotationReplyBatch) {
   return {
     annotations: batch.targets.map(t => ({
-      identity: t.identity, version: t.version, pdf: t.title,
+      identity: t.identity, version: t.replyVersionRef ?? t.version, pdf: t.title,
       attachmentID: t.attachmentID, annotationType: t.annotationType,
       pageIndex: t.position.pageIndex, userComment: t.comment,
       quotedText: t.quotedText, position: t.position,
@@ -264,11 +271,15 @@ export function parseAnnotationReplies(batch: AnnotationReplyBatch, raw: string)
   const seen = new Set<string>();
   for (const reply of value.replies) {
     const target = batch.targets.find(t => t.identity === reply?.identity);
-    if (!target || seen.has(reply.identity) || reply.version !== target.version
+    if (!target || seen.has(reply.identity)
+      || (reply.version !== target.version &&
+        (!target.replyVersionRef || reply.version !== target.replyVersionRef))
       || typeof reply.answer !== "string" || !reply.answer.trim()
       || /<\/?[a-z][^>]*>/i.test(reply.answer)) {
       throw new Error("回答含未知、重复、过期、未选中的 identity，或非纯文本答案；没有回写。");
     }
+    // All ledger, edit and write-back checks use the full local revision.
+    reply.version = target.version;
     seen.add(reply.identity);
   }
   return value.replies;

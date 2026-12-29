@@ -121,7 +121,7 @@ describe("workflow: answer an annotation with a second PDF page", function () {
           replies: [
             {
               identity: target.identity,
-              version: target.version,
+              version: "v1",
               answer: "Titanium (page 2).",
             },
           ],
@@ -173,6 +173,8 @@ describe("workflow: answer an annotation with a second PDF page", function () {
       );
       assert.notInclude(sent[0].instructions, target.comment);
       assert.include(JSON.stringify(sent[0].input), target.comment);
+      assert.include(JSON.stringify(sent[0].input), "v1");
+      assert.notInclude(JSON.stringify(sent[0].input), target.version);
       assert.include(JSON.stringify(sent[0].input), "input_image");
       assert.notInclude(
         JSON.stringify(sent[0].input),

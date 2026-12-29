@@ -2,7 +2,7 @@
 
 这是 [yilewang/llm-for-zotero](https://github.com/yilewang/llm-for-zotero) 的 CPR / ChatGPT Web papers 定制版，保留原 AGPL-3.0 许可证和上游署名。
 
-## 3.14.8-papers.4 · 选择论文来源
+## 3.14.8-papers.5 · 选择论文来源
 
 使用本地 Magpie（`http://127.0.0.1:3425/v1`，Responses API，多模态模型）打开 Zotero 中的 PDF 后，侧栏输入框上方可直接选择论文来源。
 

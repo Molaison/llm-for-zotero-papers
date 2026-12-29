@@ -4918,7 +4918,13 @@ export async function callLLMStream(
   }
 
   return useResponses
-    ? parseResponsesStream(res.body, onDelta, onReasoning, onUsage)
+    ? parseResponsesStream(res.body, onDelta, onReasoning, onUsage, {
+        preserveMagpieFinalParts: supportsInlineResponsesPdf(
+          apiBase,
+          providerProtocol,
+          authMode,
+        ),
+      })
     : parseStreamResponse(res.body, onDelta, onReasoning, onUsage);
 }
 
@@ -5223,7 +5229,11 @@ export async function parseResponsesStream(
   onDelta: (delta: string) => void,
   onReasoning?: (event: ReasoningEvent) => void,
   onUsage?: (usage: UsageStats) => void,
-  options: { requireCompleted?: boolean; collectRichWidgets?: boolean } = {},
+  options: {
+    requireCompleted?: boolean;
+    collectRichWidgets?: boolean;
+    preserveMagpieFinalParts?: boolean;
+  } = {},
 ): Promise<ModelTurnOutcome> {
   const reader = body.getReader() as ReadableStreamDefaultReader<Uint8Array>;
   const decoder = new TextDecoder("utf-8");
@@ -5747,9 +5757,20 @@ export async function parseResponsesStream(
           const finalText =
             normalizeStreamText(parsed.response?.output_text) ||
             extractOutputTextFromOutputs(parsed.response?.output);
+          // Magpie sends the answer in *.done events, followed by a
+          // metadata-only completion with output: []. Never promote drafts
+          // or override an explicit output_text (including an empty string).
+          const metadataOnly =
+            options.preserveMagpieFinalParts &&
+            sawCompleted &&
+            parsed.response.output_text === undefined &&
+            Array.isArray(parsed.response.output) &&
+            parsed.response.output.length === 0 &&
+            answer.allPartsFinal;
           if (
-            parsed.response?.output_text !== undefined ||
-            Array.isArray(parsed.response?.output)
+            !metadataOnly &&
+            (parsed.response.output_text !== undefined ||
+              Array.isArray(parsed.response.output))
           )
             emitText(answer.finish(finalText));
           const u = parsed.response?.usage;

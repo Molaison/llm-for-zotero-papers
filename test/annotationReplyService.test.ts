@@ -10,7 +10,7 @@ import { drawPdfAnnotationLabels, transformAnnotationRect } from "../src/service
 import type { AnnotationReplyBatch } from "../src/shared/types";
 
 const pages = [{attachmentID:1,pageIndex:0,dataURL:"data:image/png;base64,AA==",context:"surrounding source text"}];
-const response = (batch:AnnotationReplyBatch) => ({protocol:batch.protocol,batchId:batch.id,replies:batch.targets.map(t=>({identity:t.identity,version:t.version,answer:"Explanation: x < y & z > 0."}))});
+const response = (batch:AnnotationReplyBatch) => ({protocol:batch.protocol,batchId:batch.id,replies:batch.targets.map(t=>({identity:t.identity,version:t.replyVersionRef ?? t.version,answer:"Explanation: x < y & z > 0."}))});
 async function rejects(fn:()=>Promise<unknown>, message?:string) {
   let error:unknown;try{await fn();}catch(e){error=e;}assert.instanceOf(error,Error);if(message)assert.include(String(error),message);
 }
@@ -84,9 +84,27 @@ describe("PDF annotation replies with real SQLite ledger", function() {
     await completeAnnotationReplyBatch(batch.id,raw);
     assert.equal((await reparseAnnotationReplyBatch(batch.id)).status,"applied");assert.equal(env.saves(),1);
   });
+  it("binds short revision references to the exact batch and identity", async () => {
+    env.annotation(12,1,"One?");env.annotation(13,1,"Two?");
+    const batch = await prepare();
+    const raw = response(batch);
+    assert.deepEqual(raw.replies.map(r => r.version), ["v1", "v2"]);
+    assert.notInclude(annotationReplyPrompt(batch), batch.targets[0].version);
+    const parse = () => parseAnnotationReplies(batch, JSON.stringify(raw));
+    assert.deepEqual(parse().map(r => r.version), batch.targets.map(t => t.version));
+    raw.replies[0].version = "v2";
+    assert.throws(parse);
+    raw.replies[0].version = "v1";
+    raw.batchId = "another";
+    assert.throws(parse);
+    raw.batchId = batch.id;
+    for (const t of batch.targets) delete t.replyVersionRef;
+    assert.throws(parse);
+    assert.lengthOf(parseAnnotationReplies(batch, JSON.stringify(response(batch))), 2);
+  });
   it("includes selected source, exact identities and page context in model prompt",async()=>{
     env.annotation(12,1,"Why?");const batch=await prepare();const prompt=annotationReplyPrompt(batch);
-    for(const text of [batch.targets[0].identity,batch.targets[0].version,"Why?","source quote","surrounding source text"])assert.include(prompt,text);
+    for(const text of [batch.targets[0].identity,batch.targets[0].replyVersionRef!,"Why?","source quote","surrounding source text"])assert.include(prompt,text);
   });
 });
 
