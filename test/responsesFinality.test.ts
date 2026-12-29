@@ -438,8 +438,8 @@ describe("Responses terminal integrity", function () {
   });
 });
 
-describe("Magpie Responses stream finality", () => {
-  it("preserves finalized parts only for a metadata-only Magpie completion", async () => {
+describe("Magpie Responses stream finality", function() {
+  it("preserves finalized parts only for a metadata-only Magpie completion", async function() {
     const draft = { type: "response.output_text.delta", delta: "draft" };
     const final = { type: "response.output_text.done", text: "page 2" };
     const parse = async (events: unknown[], enabled = true) =>
