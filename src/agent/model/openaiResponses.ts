@@ -1,10 +1,14 @@
-import { providerSupportsFileUploads } from "../../utils/providerPresets";
+import {
+  providerSupportsFileUploads,
+  supportsInlineResponsesPdf,
+} from "../../utils/providerPresets";
 import {
   buildReasoningPayload,
   buildPromptCachePayloadHints,
   postWithReasoningFallback,
   resolveRequestAuthState,
   uploadFilesForResponses,
+  readInlineResponsesPdf,
   type ChatFileAttachment,
 } from "../../utils/llmClient";
 import { normalizeTemperature } from "../../utils/normalization";
@@ -31,6 +35,18 @@ async function uploadFilePart(
   request: AgentRuntimeRequest,
   signal?: AbortSignal,
 ) {
+  if (
+    supportsInlineResponsesPdf(
+      request.apiBase,
+      request.providerProtocol,
+      request.authMode,
+    )
+  ) {
+    if (request.advanced?.inputMode === "text_only") {
+      throw new Error("PDF attachments require a multimodal model.");
+    }
+    return [await readInlineResponsesPdf(part.file_ref, signal)];
+  }
   if (!providerSupportsFileUploads(request.apiBase || "")) {
     throw new Error(
       "This provider does not support file uploads; use rendered document content.",

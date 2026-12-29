@@ -1616,7 +1616,7 @@ export function setupHandlers(
       ".llm-agent-toggle-label",
     ) as HTMLSpanElement | null;
     if (label) {
-      label.textContent = t("Agent (beta)");
+      label.textContent = "Agent";
     }
     runtimeModeBtn.classList.toggle("llm-agent-toggle-enabled", enabled);
     runtimeModeBtn.dataset.mode = mode;
@@ -4623,15 +4623,100 @@ export function setupHandlers(
       heading.textContent = t("Paper sources");
       heading.title = primaryPaper?.title || t("Paper sources");
     }
-    if (mode)
-      mode.textContent = primaryPaper
-        ? resolvePaperContentSourceMode(itemId, primaryPaper) === "pdf"
-          ? "PDF"
-          : t("Text")
-        : "";
     const sourceControl = body.querySelector<HTMLDetailsElement>(
       "#llm-source-control",
     );
+    const choices = body.querySelector<HTMLElement>("#llm-pdf-modes");
+    const currentMode =
+      primaryPaper && resolvePaperContentSourceMode(itemId, primaryPaper);
+    const primaryPdf =
+      primaryPaper &&
+      isZoteroPdfAttachmentCandidate(
+        Zotero.Items.get(primaryPaper.contextItemId),
+      );
+    const agentReadsPdf =
+      primaryPdf &&
+      getCurrentRuntimeMode() === "agent" &&
+      !isRuntimeConversationSystem() &&
+      !isWebChatMode();
+    const readLabel =
+      currentMode === "mineru"
+        ? "MinerU"
+        : agentReadsPdf
+          ? "按需读取"
+          : t("Text");
+    const showModes =
+      !!primaryPdf &&
+      !isWebChatMode() &&
+      !getSelectedProfile()?.paperRegistry &&
+      resolveCurrentPdfSupport() === "native";
+    if (mode) {
+      mode.textContent =
+        !primaryPaper || showModes
+          ? ""
+          : currentMode === "pdf"
+            ? "PDF"
+            : agentReadsPdf && currentMode === "text"
+              ? "PDF 按需"
+              : readLabel;
+    }
+    if (choices) {
+      choices.replaceChildren();
+      choices.hidden = !showModes;
+      if (primaryPaper && showModes) {
+        const original = currentMode === "pdf";
+        const fallback =
+          currentMode === "mineru" ||
+          (original && isPaperContextMineru(primaryPaper))
+            ? "mineru"
+            : "text";
+        const read = fallback === "mineru" ? "MinerU" : readLabel;
+        const addChoice = (
+          value: PaperContentSourceMode,
+          text: string,
+          hint: string,
+        ) => {
+          const button = createElement(
+            choices.ownerDocument,
+            "button",
+            "llm-pdf-choice",
+            {
+              type: "button",
+              textContent: text,
+              title: hint,
+            },
+          );
+          button.dataset.mode = value;
+          button.setAttribute("aria-pressed", String(value === currentMode));
+          button.addEventListener("click", () => {
+            if (!item || item.id !== itemId || value === currentMode) return;
+            if (sourceControl) sourceControl.open = false;
+            setPaperContentSourceOverride(itemId, primaryPaper, value);
+            updatePaperPreviewPreservingScroll();
+            flushPanelStateRefreshNow();
+            choices
+              .querySelector<HTMLButtonElement>(`[data-mode="${value}"]`)
+              ?.focus({ preventScroll: true });
+            if (status) setStatus(status, hint, "ready");
+          });
+          choices.append(button);
+        };
+        addChoice(
+          fallback,
+          read,
+          fallback === "mineru"
+            ? "使用 MinerU 解析结果"
+            : agentReadsPdf
+              ? "Agent 可按需读取 PDF 页面，不附带整份文件"
+              : "使用提取的文本",
+        );
+        addChoice(
+          "pdf",
+          "PDF 原件",
+          "发送问题时将整份 PDF 附给当前模型。批注 Agent 只读取相关页面。",
+        );
+      }
+    }
     if (sourceControl) {
       sourceControl.hidden = !hasAnyContext;
       if (!hasAnyContext) sourceControl.open = false;
@@ -5847,10 +5932,7 @@ export function setupHandlers(
             paperRegistry: entry.paperRegistry,
           });
           if (shouldDowngrade) {
-            const papers = getManualPaperContextsForItem(
-              item.id,
-              resolveAutoLoadedPaperContext(),
-            );
+            const papers = getAllEffectivePaperContexts(item);
             let didDowngrade = false;
             for (const pc of papers) {
               if (resolvePaperContentSourceMode(item.id, pc) === "pdf") {
@@ -5864,7 +5946,6 @@ export function setupHandlers(
               }
             }
             if (didDowngrade) {
-              updatePaperPreviewPreservingScroll();
               if (status) {
                 setStatus(
                   status,
@@ -5876,6 +5957,8 @@ export function setupHandlers(
               }
             }
           }
+
+          updatePaperPreviewPreservingScroll();
 
           // [webchat] Entering webchat mode → fresh session, then apply webchat UI AFTER re-render
           if (entry.authMode === "webchat" && !wasWebChat) {
@@ -7775,13 +7858,8 @@ export function setupHandlers(
         currentItem.id,
         currentItem.id === item?.id ? resolveAutoLoadedPaperContext() : null,
       );
-      // The original plugin agent keeps text/MinerU behavior; Claude Code can
-      // explicitly receive raw PDF paths.
-      const isAgent = getCurrentRuntimeMode() === "agent";
-      const pdfModePapers =
-        isAgent && !isClaudeConversationSystem()
-          ? []
-          : getEffectivePdfModePaperContexts(currentItem, allPaperContexts);
+      // Inline edits must honor the same explicit PDF choice as a normal turn.
+      const pdfModePapers = getEffectivePdfModePaperContexts(currentItem, allPaperContexts);
       const pdfModeKeys = new Set(
         pdfModePapers.map((p) => `${p.itemId}:${p.contextItemId}`),
       );
@@ -8073,6 +8151,7 @@ export function setupHandlers(
       const nextMode: ChatRuntimeMode =
         getCurrentRuntimeMode() === "agent" ? "chat" : "agent";
       setCurrentRuntimeMode(nextMode);
+      updatePaperPreviewPreservingScroll();
       // Only an explicit toggle updates the sticky default, so implicit
       // switches (/compact, skill selection) stay scoped to this conversation.
       setLastUsedRuntimeMode(nextMode);

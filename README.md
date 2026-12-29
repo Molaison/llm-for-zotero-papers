@@ -2,7 +2,14 @@
 
 这是 [yilewang/llm-for-zotero](https://github.com/yilewang/llm-for-zotero) 的 CPR / ChatGPT Web papers 定制版，保留原 AGPL-3.0 许可证和上游署名。
 
-## 3.14.8-papers.3 · 从 PDF 便签提问
+## 3.14.8-papers.4 · 选择论文来源
+
+使用本地 Magpie（`http://127.0.0.1:3425/v1`，Responses API，多模态模型）打开 Zotero 中的 PDF 后，侧栏输入框上方可直接选择论文来源。
+
+- **按需读取** 为默认选项。Agent 可根据问题读取论文的相关页面。
+- **PDF 原件** 会在发送普通问题时将整份 PDF 交给当前模型服务。切回按需读取即可停止随问题附带原件。批注 Agent 仍只读取相关页面。
+
+## 从 PDF 便签提问
 
 1. 在插件的模型设置中选择 **Responses API**，使用同时支持图片和函数调用的模型。普通 Responses 配置的新论文会话默认进入 Agent。手动选过 Chat 或关闭过 Agent 的用户可从侧栏或设置切回。CPR Papers、直连网页版和 WebChat 继续沿用各自的会话与上传流程。
 2. 在 Zotero 的 PDF 便签或高亮批注的评论中写下问题。打开侧栏的 **批注 → 待发送**，勾选问题，按需预览并发送。可以不再输入提示词。批注变动后列表会刷新，问题被编辑时需要重新选择。

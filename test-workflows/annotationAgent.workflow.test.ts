@@ -31,7 +31,7 @@ describe("workflow: answer an annotation with a second PDF page", function () {
     const previous = new Map(
       keys.map((key) => [key, Zotero.Prefs.get(prefix + key, true)]),
     );
-    const apiBase = "https://annotation-test.example/v1";
+    const apiBase = "http://127.0.0.1:3425/v1";
     await api.reset();
     const fixture = await api.createPaperWithPdfFixture({
       title: "Annotation agent fixture",
@@ -89,6 +89,20 @@ describe("workflow: answer an annotation with a second PDF page", function () {
       const toggle = root.querySelector<HTMLButtonElement>(
         "#llm-annotation-toggle",
       )!;
+      const pdfChoice = () =>
+        root.querySelector<HTMLButtonElement>(
+          '#llm-pdf-modes [data-mode="pdf"]',
+        );
+      const ready = Date.now() + 5000;
+      while (!pdfChoice() && Date.now() < ready) await Zotero.Promise.delay(50);
+      assert.isOk(
+        pdfChoice(),
+        "original PDF is a visible option for local Magpie",
+      );
+      assert.equal(pdfChoice()!.getAttribute("aria-pressed"), "false");
+      assert.include(toggle.textContent, "批注");
+      pdfChoice()!.click();
+      assert.equal(pdfChoice()!.getAttribute("aria-pressed"), "true");
       toggle.click();
       const checkbox = () =>
         root.querySelector<HTMLInputElement>(".llm-annotation-row input");
@@ -160,6 +174,11 @@ describe("workflow: answer an annotation with a second PDF page", function () {
       assert.notInclude(sent[0].instructions, target.comment);
       assert.include(JSON.stringify(sent[0].input), target.comment);
       assert.include(JSON.stringify(sent[0].input), "input_image");
+      assert.notInclude(
+        JSON.stringify(sent[0].input),
+        "input_file",
+        "no PDF upload on annotation turns",
+      );
       assert.notInclude(JSON.stringify(sent[0].input), "titanium");
       const result = sent[1].input.find(
         (i: any) => i.type === "function_call_output" && i.call_id === "call_1",
@@ -188,6 +207,45 @@ describe("workflow: answer an annotation with a second PDF page", function () {
       assert.equal(note.parentID, paper.id);
       assert.include(note.getNote(), "annotation=" + question.key);
       assert.include(note.getNote(), "Titanium");
+      assert.equal(pdfChoice()?.getAttribute("aria-pressed"), "true");
+      let delivered = "";
+      toolkit.getGlobal = function (name: string) {
+        if (name !== "fetch") return original.call(this, name);
+        return async (url: string, init: RequestInit) => {
+          assert.equal(String(url), apiBase + "/responses");
+          const input = JSON.parse(String(init.body)).input;
+          const parts = input.flatMap((msg: any) => msg.content || []);
+          const files = parts.filter((part: any) => part.type === "input_file");
+          assert.lengthOf(files, 1);
+          delivered = files[0].file_data;
+          const body = {
+            status: "completed",
+            output_text: "Read the original PDF.",
+          };
+          return {
+            ok: true,
+            status: 200,
+            body: null,
+            headers: { get: () => "application/json" },
+            json: async () => body,
+            text: async () => JSON.stringify(body),
+          };
+        };
+      };
+      const sentPdf = await api.sendLiveChatTurn(
+        panel.panelId,
+        "Read this original PDF",
+        30000,
+      );
+      assert.match(
+        delivered,
+        /^data:application\/pdf;base64,JVBER/,
+        sentPdf.answerText,
+      );
+      root
+        .querySelector<HTMLButtonElement>('#llm-pdf-modes [data-mode="text"]')!
+        .click();
+      assert.equal(pdfChoice()!.getAttribute("aria-pressed"), "false");
     } finally {
       toolkit.getGlobal = original;
       for (const [key, value] of previous) {
