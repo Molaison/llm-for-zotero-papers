@@ -1,14 +1,28 @@
 import { spawn } from "node:child_process";
+import { URL, fileURLToPath } from "node:url";
 
 const command = process.platform === "win32" ? "npx.cmd" : "npx";
 const args = ["zotero-plugin", "test", "--no-watch", "--abort-on-fail"];
 const webChatLive = process.argv.includes("--webchat-live");
 const agentLive = process.argv.includes("--agent-live");
 
+// Linux headless Gecko can fill the unconsumed stderr pipe of the
+// scaffold launcher with GTK diagnostics, freezing the reader mid-test.
+const zotero = process.env.ZOTERO_PLUGIN_ZOTERO_BIN_PATH;
+const headless =
+  process.platform === "linux" && process.env.MOZ_HEADLESS === "1" && zotero;
 const child = spawn(command, args, {
   stdio: "inherit",
   env: {
     ...process.env,
+    ...(headless
+      ? {
+          LLM_FOR_ZOTERO_HEADLESS_BIN: zotero,
+          ZOTERO_PLUGIN_ZOTERO_BIN_PATH: fileURLToPath(
+            new URL("./zotero-headless.sh", import.meta.url),
+          ),
+        }
+      : {}),
     NODE_ENV: "test",
     LLM_FOR_ZOTERO_WORKFLOW_TESTS: "1",
     ...(webChatLive ? { LLM_FOR_ZOTERO_WEBCHAT_LIVE: "1" } : {}),

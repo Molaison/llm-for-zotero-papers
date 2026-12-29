@@ -2,9 +2,15 @@
 
 这是 [yilewang/llm-for-zotero](https://github.com/yilewang/llm-for-zotero) 的 CPR / ChatGPT Web papers 定制版，保留原 AGPL-3.0 许可证和上游署名。
 
-`3.9.10-papers.13` 修复窄侧栏的聊天顶部重叠：“远端记录”改为云端历史图标，悬停显示说明；按钮压缩后仍放不下时，右侧操作按钮换行，拉宽后自动恢复单行。
+## 3.14.8-papers.2 · 从 PDF 便签提问
 
-`3.9.10-papers.12` 已合入上游 main 截至 2026-10-05 的 [52c1604e](https://github.com/yilewang/llm-for-zotero/commit/52c1604e178012f62db6529c63ec9178ac0cf4e8)，包括文献库索引与检索、Paper / Library 聊天切换、任务进度和额度显示，以及启动、退出和后台请求修复。CPR papers 的固定对话、按需 PDF 上传与 fork 自动更新继续保留。
+1. 在插件的模型设置中选择 **Responses API**，使用同时支持图片和函数调用的模型。普通 Responses 配置的新论文会话默认进入 Agent。手动选过 Chat 或关闭过 Agent 的用户可从侧栏或设置切回。CPR Papers、直连网页版和 WebChat 继续沿用各自的会话与上传流程。
+2. 在 Zotero 的 PDF 便签或高亮批注的评论中写下问题。打开侧栏的 **批注 → 待发送**，勾选问题，按需预览并发送。可以不再输入提示词。批注变动后列表会刷新，问题被编辑时需要重新选择。
+3. 批注 Agent 会把勾选的问题、引文、标记页文字与图片发送给配置的服务商。需要更多证据时，它只能用 `paper_read` 读取这些问题对应的 PDF。不会自动上传整份原件。额外文件请另开一轮发送。普通 Agent 仍按用户的权限设置调用 Zotero 等工具。
+4. 插件核对完整答案、批次、每条批注和版本，在原评论末尾追加回答。批次不完整、批注已改动或请求被取消时不写回。可从 **回答记录** 查看状态并重新解析已保存的完整答案。
+5. 在 **批注 → 已回答** 中打开问题，点击 **另存为 Zotero 笔记**。笔记包含问题、引文、答案和跳回原批注的链接。独立 PDF 对应独立笔记。再次点击会打开已保存的笔记，保留手工编辑。
+
+已选择性移植上游截至 [v3.9.25](https://github.com/yilewang/llm-for-zotero/releases/tag/v3.9.25) 的相关修复。开发者可用 `npm run check:upstream` 检查新增提交，用 `npm run test:papers` 在隔离的 Zotero 测试库中验证。详见[同步记录与回归步骤](docs/upstream-sync-20261227.md)。
 
 ## 安装与当前状态
 
@@ -19,7 +25,7 @@
 
 ## 自动发布
 
-将 `package.json` 和 `package-lock.json` 的版本一并更新为新的 `3.9.10-papers.N`，提交到本仓库默认分支 `codex/papers`。`Release Papers` 会运行 papers 定向测试和完整构建/类型检查，再创建对应的 `v3.9.10-papers.N` 标签、GitHub 预发布与更新清单。也支持推送相匹配的版本标签或手动触发工作流。已经发布的版本不覆盖；修复需使用新版本号。
+将 `package.json` 和 `package-lock.json` 的版本一并更新为新的 `3.14.8-papers.N`，提交到本仓库默认分支 `codex/papers`。`Release Papers` 会运行 papers 定向测试和完整构建/类型检查，再创建对应的 `v3.14.8-papers.N` 标签、GitHub 预发布与更新清单。也支持推送相匹配的版本标签或手动触发工作流。已经发布的版本不覆盖；修复需使用新版本号。
 
 本工作流仅发布插件，不部署 CPR、QA pool、浏览器或数据库。远端历史候选仍须独立浏览器验收及明确的生产上线窗口。
 
