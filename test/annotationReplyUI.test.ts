@@ -894,6 +894,53 @@ describe("annotation research drawer presentation", function() {
     }
   });
 
+  it("shows the linked note when opening the drawer refreshes candidates during a save", async function () {
+    const batch = await prepare();
+    await completeAnnotationReplyBatch(batch.id, response(batch));
+    env.items.get(1).isEditable = () => true;
+    let finishSave!: () => void;
+    const saving = new Promise<void>(resolve => {finishSave = resolve;});
+    let opened: number | undefined;
+    Object.assign(Zotero, {
+      Libraries: {userLibraryID: 1},
+      Item: class {
+        id = 95;
+        key = "NOTEKEY1";
+        setNote(html: string) {assert.include(html, "annotation=ANN12");}
+        save() {return saving;}
+      },
+      getActiveZoteroPane: () => ({openNoteWindow(id: number) {opened = id;}}),
+    });
+    const body = host();
+    const controller = createAnnotationReplyController({
+      body: element(body),
+      getScope: async () => ({attachmentIDs: [1], conversationKey: 7}),
+    });
+    try {
+      await controller.settled();
+      const drawer = body.querySelector("#llm-annotation-replies") as Node;
+      const noteButton = () => drawer.querySelector("#llm-annotation-note") as Node;
+      // The cached row can be clicked before the opening refresh completes.
+      drawer.open = true;
+      drawer.dispatchFakeEvent("toggle");
+      drawer.findAllByClass("llm-annotation-row-focus")[0].dispatchFakeEvent("click");
+      const original = noteButton();
+      assert.equal(original.textContent, "另存为 Zotero 笔记");
+      original.click();
+      for (let i = 0; i < 100 && noteButton() === original; i++) await tick();
+      assert.notStrictEqual(noteButton(), original, "refresh replaced the source before save completed");
+      finishSave();
+      for (let i = 0; i < 100 && !opened; i++) await tick();
+      assert.equal(opened, 95);
+      const stored = await loadAnnotationReplyBatch(batch.id);
+      assert.equal(stored.linkedNotes?.[batch.targets[0].identity], "NOTEKEY1");
+      assert.equal(noteButton().textContent, "打开关联笔记");
+    } finally {
+      finishSave();
+      controller.dispose();
+    }
+  });
+
   it("cancels a reservation if the active paper changes while preparing page images", async function () {
     const compiled = ts.transpileModule(readFileSync("src/modules/contextPanel/setupHandlers/controllers/annotationReplyController.ts", "utf8"),
       {compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022}}).outputText;

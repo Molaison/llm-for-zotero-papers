@@ -223,6 +223,9 @@ export function createAnnotationReplyController(deps: {
   });
   const selection = createAnnotationDrawerSelection();
   let candidates: AnnotationReplyCandidate[] = [];
+  // Opening the drawer can replace the candidate while a note is saving.
+  // A committed link belongs to this specific annotation and answer batch.
+  const linkedNoteBatches = new Map<string, string>();
   let batches: AnnotationReplyBatch[] = [];
   let scopeKey = "";
   let attachmentIDs = new Set<number>();
@@ -422,13 +425,14 @@ export function createAnnotationReplyController(deps: {
         createElement(doc, "p", undefined, {textContent: savedReply}));
       const batchID = candidate.batchId;
       if (batchID && candidate.batchStatus === "applied") {
+        const hasNote = !!candidate.noteKey || linkedNoteBatches.get(target.identity) === batchID;
         const noteButton = button(
           "llm-annotation-note",
-          candidate.noteKey ? "打开关联笔记" : "另存为 Zotero 笔记",
+          hasNote ? "打开关联笔记" : "另存为 Zotero 笔记",
           async () => {
             const saved = await saveAnnotationReplyNote(batchID, target.identity);
             if (disposed) return;
-            candidate.noteKey = saved.noteKey;
+            linkedNoteBatches.set(target.identity, batchID);
             if (selection.focused() === target.annotationID && view === "source") renderFocus();
             const pane = Zotero.getActiveZoteroPane?.();
             if (pane?.openNoteWindow) await pane.openNoteWindow(saved.noteID);
@@ -437,7 +441,7 @@ export function createAnnotationReplyController(deps: {
             setStatus(saved.created ? "已保存关联笔记。" : "已打开关联笔记。");
           },
         );
-        noteButton.title = candidate.noteKey
+        noteButton.title = hasNote
           ? "打开原笔记，保留手动编辑"
           : "保存问题、原文和回答，并添加返回此批注的链接。独立 PDF 将保存为独立笔记。";
         answer.append(noteButton);
