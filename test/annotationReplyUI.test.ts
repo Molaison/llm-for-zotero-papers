@@ -1,3 +1,4 @@
+import * as annotationBudget from "../src/services/pdf/annotationBudget";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
@@ -685,6 +686,7 @@ describe("annotation research drawer presentation", function() {
     let renders = 0;
     runInNewContext(compiled, {exports, require: (name: string) => {
       if (name.endsWith("domHelpers")) return domHelpers;
+      if (name.endsWith("annotationBudget")) return annotationBudget;
       if (name.endsWith("annotationReplyPresentation")) return annotationPresentation;
       if (name.endsWith("annotationReplyService")) return {...annotationService,
         renderAnnotationReplyPages: async () => { renders++; return pages; }};
@@ -750,6 +752,7 @@ describe("annotation research drawer presentation", function() {
       throw new Error("Location unavailable");
     }}}, require: (name: string) => {
       if (name.endsWith("domHelpers")) return domHelpers;
+      if (name.endsWith("annotationBudget")) return annotationBudget;
       if (name.endsWith("annotationReplyPresentation")) return annotationPresentation;
       if (name.endsWith("annotationReplyService")) return {...annotationService,
         renderAnnotationReplyPages: () => new Promise(resolve => {finish = resolve;})};
@@ -949,6 +952,7 @@ describe("annotation research drawer presentation", function() {
     let reserved!: AnnotationReplyBatch;
     runInNewContext(compiled, {exports, require: (name: string) => {
       if (name.endsWith("domHelpers")) return domHelpers;
+      if (name.endsWith("annotationBudget")) return annotationBudget;
       if (name.endsWith("annotationReplyPresentation")) return annotationPresentation;
       if (name.endsWith("annotationReplyService")) return {...annotationService,
         prepareAnnotationReplyBatch: async (targets: AnnotationReplyBatch["targets"], id: number) => {
