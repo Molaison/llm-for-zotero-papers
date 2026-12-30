@@ -556,10 +556,10 @@ export function createSendFlowController(deps: SendFlowControllerDeps): {
           const labels = plan.first.map((t) => {
             const start = t.position.pageIndex + 1;
             const page = t.position.nextPageRects ? start + "–" + (start + 1) : start;
-            return t.identity + " · 第 " + page + " 页";
+            return t.identity + "，第 " + page + " 页";
           });
           if (!deps.body.ownerDocument?.defaultView?.confirm(
-            plan.summary + "。只发送下列批注？\n" + labels.join("，") +
+            plan.summary + "。只发送下列批注？\n" + labels.join("\n") +
             "\n其余保持勾选，需再次点击发送。当前输入和附件只随本次提交，固定项除外。",
           )) return;
         }

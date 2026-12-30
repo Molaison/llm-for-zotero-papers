@@ -1,6 +1,6 @@
 import { assert } from "chai";
 import { readFileSync, readdirSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 const css = readFileSync("addon/content/zoteroPane.css", "utf8").replace(
   /\/\*[\s\S]*?\*\//g,
@@ -164,7 +164,7 @@ describe("reading sidebar complete bounded style inventory", function () {
   });
   it("covers JS chrome literals and authored separators without rewriting scientific/model/user content", function () {
     for (const path of files("src/modules/contextPanel")) {
-      if (contentExceptions.has(path.split("/").at(-1)!)) continue;
+      if (contentExceptions.has(basename(path))) continue;
       const text = readFileSync(path, "utf8");
       const lines = text.split("\n");
       for (const [index, line] of lines.entries()) {

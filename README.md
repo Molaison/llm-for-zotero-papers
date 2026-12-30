@@ -2,7 +2,7 @@
 
 这是 [yilewang/llm-for-zotero](https://github.com/yilewang/llm-for-zotero) 的 CPR / ChatGPT Web papers 定制版，保留原 AGPL-3.0 许可证和上游署名。
 
-## 3.14.8-papers.7 · 选择论文来源
+## 3.14.8-papers.8 · 选择论文来源
 
 在模型设置中选择 **Magpie**（本地默认地址 `http://127.0.0.1:3425/v1`）。自动协议使用 Responses API，未启用认证的本地服务可以留空密钥。若单个模型手动指定过 Chat Completions，请把它的协议改回自动或 Responses API。打开 PDF 后，支持多模态输入的模型可在侧栏输入框上方选择论文来源。
 
