@@ -28,7 +28,8 @@ import {
   fromCprChartAttachments,
   toCprChartAttachments,
 } from "../../utils/cprRichWidgets";
-import { resolveCprPaperSessionId } from "../../utils/cprPapers";
+import { PAPERS_ANNOTATION_IMAGES } from "../../services/pdf/annotationBudget";
+import { resolveCprPaperSessionId, validateCprPaperImages } from "../../utils/cprPapers";
 import { renderCprChartWidgets } from "./cprChartRenderer";
 import { HTML_NS } from "../../utils/domHelpers";
 import {
@@ -9720,6 +9721,17 @@ export async function sendQuestion(
     const allSendImages = supportsImageInputs(effectiveRequestConfig)
       ? [...(images || []), ...(contextPlan.modelImages || [])]
       : [];
+    // Context planning can add images after the composer check. Reject local
+    // capacity errors before the ledger can mark the request as dispatched.
+    if (opts.annotationReplyBatchId && resolveConfiguredModelCapabilities({
+      entryId: effectiveRequestConfig.modelEntryId,
+      model: effectiveRequestConfig.model,
+      apiBase: effectiveRequestConfig.apiBase,
+    }).paperRegistry) {
+      if (allSendImages.length > PAPERS_ANNOTATION_IMAGES)
+        throw new Error("含上下文图片超过 Papers 批注上限，未发送。");
+      validateCprPaperImages(allSendImages);
+    }
     const requestParams = {
       prompt: question,
       context: combinedContext,

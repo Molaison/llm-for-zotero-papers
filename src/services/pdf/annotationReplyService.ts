@@ -1,3 +1,4 @@
+import { MAX_ANNOTATION_PAGES } from "./annotationBudget";
 import type { AnnotationReplyTarget, AnnotationReplyBatch, AnnotationReplyPage } from "../../shared/types";
 import {
   getAnnotationReplyClaims, getAnnotationReplyClaimsByIdentity, loadAnnotationReplyBatch, loadAnnotationReplyBatches,
@@ -161,7 +162,7 @@ function groupAnnotationPages(targets: AnnotationReplyTarget[]) {
       if (!rects) continue;
       const pageIndex = position.pageIndex + offset;
       if (!pages.has(pageIndex)) {
-        if (++count > 9) throw new Error("本批最多 9 页图（为首次 PDF 留一个附件位）；请按页缩小选择。不会静默丢图。");
+        if (++count > MAX_ANNOTATION_PAGES) throw new Error("本批最多 9 页图（为首次 PDF 留一个附件位）；请按页缩小选择。不会静默丢图。");
         pages.set(pageIndex, []);
       }
       pages.get(pageIndex)!.push({identity, rects, marker: "Q" + (i+1), comment});
@@ -214,16 +215,30 @@ export async function renderAnnotationReplyPages(targets: AnnotationReplyTarget[
 }
 
 export async function prepareAnnotationReplyBatch(targets: AnnotationReplyTarget[], conversationKey: number,
-  preparedPages?: AnnotationReplyPage[]): Promise<AnnotationReplyBatch> {
+  preparedPages?: AnnotationReplyPage[],
+  validateImages?: (pages: AnnotationReplyPage[]) => void): Promise<AnnotationReplyBatch> {
   if (!targets.length || new Set(targets.map(t => t.identity)).size !== targets.length) throw new Error("请选择不重复的文字批注。");
   const pages = preparedPages || await renderAnnotationReplyPages(targets);
-  if (preparedPages) {
+  if (preparedPages || validateImages) {
     const expected = groupAnnotationPages(targets);
-    if (pages.some(p => !p.dataURL || !expected.get(p.attachmentID)?.delete(p.pageIndex))
-      || [...expected.values()].some(group => group.size)) {
+    for (const page of pages) {
+      const group = expected.get(page.attachmentID);
+      const labels = group?.get(page.pageIndex);
+      if (!page.dataURL || !labels || !group?.delete(page.pageIndex)) {
+        throw new Error("预览页与所选批注不匹配，请刷新后重新预览。");
+      }
+      // New sends require every detail in label order. Historical page-only
+      // records can still be inspected and reparsed without sending.
+      if (validateImages && (page.details?.length !== labels.length ||
+        page.details.some((d, i) => !d.dataURL || d.marker !== labels[i].marker))) {
+        throw new Error("高清局部图与批注编号不匹配，未发送。");
+      }
+    }
+    if ([...expected.values()].some(group => group.size)) {
       throw new Error("预览页与所选批注不匹配，请刷新后重新预览。");
     }
   }
+  validateImages?.(pages);
   for (const target of targets) {
     const {item} = await currentTarget(target);
     if (item.isEditable?.() === false || item.annotationIsExternal) throw new Error("批注只读，无法写回。");

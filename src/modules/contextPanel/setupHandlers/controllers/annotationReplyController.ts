@@ -1,3 +1,4 @@
+import { planAnnotationBatch } from "../../../../services/pdf/annotationBudget";
 import { createElement } from "../../../../utils/domHelpers";
 import type {
   AnnotationReplyBatch,
@@ -101,6 +102,7 @@ export function createAnnotationReplyController(deps: {
   body: Element;
   getScope: () => Promise<{ attachmentIDs: number[]; conversationKey: number }>;
   onRepliesChanged?: () => void;
+  imageBudget?: () => { limit: number; screenshots: number };
 }) {
   const doc = deps.body.ownerDocument;
   deps.body.querySelector("#llm-annotation-replies")?.remove();
@@ -240,8 +242,8 @@ export function createAnnotationReplyController(deps: {
   let disposed = false;
   let previewButton: HTMLButtonElement;
   const busyButtons = new Set<HTMLButtonElement>();
-  const selectionKey = () =>
-    JSON.stringify(selection.targets().map((t) => [t.identity, t.version]));
+  const selectionKey = (targets = selection.targets()) =>
+    JSON.stringify(targets.map((t) => [t.identity, t.version]));
   let statusVersion = 0;
   const setStatus = (message: string, kind: "info" | "busy" | "error" = "info") => {
     status.textContent = message;
@@ -258,6 +260,12 @@ export function createAnnotationReplyController(deps: {
       ? "渲染所选批注的实际 PDF 页面；不会发送"
       : "先勾选至少一条可发送的批注或便签";
   };
+  const updateBudget = () => {
+    const targets = selection.targets();
+    if (!targets.length) { chosen.textContent = ""; return; }
+    const budget = deps.imageBudget?.() ?? { limit: 50, screenshots: 0 };
+    chosen.textContent = planAnnotationBatch(targets, budget.limit, budget.screenshots).summary;
+  };
   const updateSelection = () => {
     const targets = selection.targets();
     selectionSummary.textContent = targets.length
@@ -270,14 +278,7 @@ export function createAnnotationReplyController(deps: {
     trigger.title = selectionSummary.title || "批注";
     trigger.setAttribute("aria-label", targets.length ? `批注，${annotationSelectionSummary(targets)}` : "批注");
     updatePreviewAvailability();
-    const chosen = deps.body.querySelector<HTMLElement>("#llm-annotation-chosen");
-    if (chosen) {
-      const regions = targets.flatMap(t => [
-        t.attachmentID + ":" + t.position.pageIndex,
-        ...(t.position.nextPageRects ? [t.attachmentID + ":" + (t.position.pageIndex+1)] : []),
-      ]);
-      chosen.textContent = targets.length ? `已选 ${targets.length} 条，${new Set(regions).size} 页概览 + ${regions.length} 张局部图` : "";
-    }
+    updateBudget();
     for (const node of Array.from(
       list.querySelectorAll(".llm-annotation-row"),
     )) {
@@ -913,12 +914,18 @@ export function createAnnotationReplyController(deps: {
     },
     hasSelection: () => selection.targets().length > 0,
     selectionKey,
-    prepare: async (key: number): Promise<AnnotationReplyBatch | undefined> => {
-      const targets = selection.targets();
+    targets: selection.targets,
+    updateBudget,
+    prepare: async (
+      key: number,
+      targets = selection.targets(),
+      validate?: (pages: AnnotationReplyPage[]) => void,
+    ): Promise<AnnotationReplyBatch | undefined> => {
       const requested = selectionKey();
       const verifySelection = async () => {
         const scope = await deps.getScope();
-        if (disposed || !targets.length || requested !== selectionKey()) {
+        if (disposed || !targets.length || requested !== selectionKey() ||
+          targets.some(t => !selection.has(t))) {
           throw new Error("批注选择已变化，请检查后重新发送。");
         }
         if (scope.conversationKey !== key || conversationKey !== key ||
@@ -929,10 +936,13 @@ export function createAnnotationReplyController(deps: {
         }
       };
       await verifySelection();
+      // Q numbers and painted labels belong to the exact ordered subset.
+      const subsetKey = selectionKey(targets);
       const batch = await prepareAnnotationReplyBatch(
         targets,
         key,
-        preparedKey === requested ? pages : undefined,
+        preparedKey === subsetKey ? pages : undefined,
+        validate,
       );
       try {
         // Rendering several background PDFs can take long enough for the user
@@ -943,8 +953,7 @@ export function createAnnotationReplyController(deps: {
         throw error;
       }
       revision++;
-      selection.clear();
-      updateSelection();
+      // Keep only still-eligible, unsent revisions checked.
       candidates = candidates.map((c) =>
         targets.some(
           (t) =>
@@ -959,6 +968,7 @@ export function createAnnotationReplyController(deps: {
             }
           : c,
       );
+      selection.reconcile(candidates, false);
       batches = [batch, ...batches];
       pages = undefined;
       renderList();

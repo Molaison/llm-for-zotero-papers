@@ -1,6 +1,8 @@
 import { buildAnnotationReplyContext } from "../../../../agent/context/annotationReply";
 import { isChatOnlyProfile } from "../../modeBehavior";
-import type { AnnotationReplyBatch } from "../../../../shared/types";
+import type { AnnotationReplyBatch, AnnotationReplyPage, AnnotationReplyTarget } from "../../../../shared/types";
+import { annotationImages, PAPERS_ANNOTATION_IMAGES, planAnnotationBatch } from "../../../../services/pdf/annotationBudget";
+import { validateCprPaperImages } from "../../../../utils/cprPapers";
 import {
   annotationReplyPrompt,
   ANNOTATION_BATCH_MARKER,
@@ -94,8 +96,11 @@ type SendFlowControllerDeps = {
   annotationReplies?: {
     hasSelection: () => boolean;
     selectionKey: () => string;
+    targets: () => AnnotationReplyTarget[];
     prepare: (
       conversationKey: number,
+      targets: AnnotationReplyTarget[],
+      validate: (pages: AnnotationReplyPage[]) => void,
     ) => Promise<AnnotationReplyBatch | undefined>;
     settled: () => Promise<void>;
   };
@@ -298,6 +303,11 @@ export function createSendFlowController(deps: SendFlowControllerDeps): {
       return;
     }
 
+    // Queued text never authorizes another annotation request.
+    if (options?.preserveInputDraft && deps.annotationReplies?.hasSelection()) {
+      options.restoreQueuedInput();
+      return;
+    }
     const textContextConversationKey = deps.getConversationKey(item);
     const capturedDraft = deps.inputBox.value;
     const draftText = capturedDraft.trim();
@@ -529,6 +539,32 @@ export function createSendFlowController(deps: SendFlowControllerDeps): {
       )
         ? 0
         : selectedImages.length;
+      const limit = earlyProfile?.paperRegistry ? PAPERS_ANNOTATION_IMAGES : MAX_SELECTED_IMAGES;
+      let plannedTargets: AnnotationReplyTarget[] = [];
+      if (hasAnnotationReplies) {
+        if (panel.annotationSelectionKey !== deps.annotationReplies?.selectionKey()) {
+          deps.setStatusMessage?.("批注选择已变化，请检查后重新发送。", "error");
+          return;
+        }
+        const targets = deps.annotationReplies!.targets();
+        const plan = planAnnotationBatch(targets, limit, selectedImageCountForBudget);
+        if (!plan.first.length) {
+          deps.setStatusMessage?.(plan.summary + "。未发送。", "error");
+          return;
+        }
+        if (plan.first.length < targets.length) {
+          const labels = plan.first.map((t) => {
+            const start = t.position.pageIndex + 1;
+            const page = t.position.nextPageRects ? start + "–" + (start + 1) : start;
+            return t.identity + " · 第 " + page + " 页";
+          });
+          if (!deps.body.ownerDocument?.defaultView?.confirm(
+            plan.summary + "。只发送下列批注？\n" + labels.join("，") +
+            "\n其余保持勾选，需再次点击发送。当前输入和附件只随本次提交，固定项除外。",
+          )) return;
+        }
+        plannedTargets = plan.first;
+      }
       const pdfInputs = await resolvePdfModeModelInputs({
         deps: {
           setInputDisabled: (disabled) => {
@@ -865,16 +901,19 @@ export function createSendFlowController(deps: SendFlowControllerDeps): {
         return;
       }
 
-      deps.retainPinnedImageState(item.id);
-      if (selectedFiles.length) {
-        deps.retainPinnedFileState(item.id);
-        deps.updateFilePreviewPreservingScroll();
-      }
-      deps.updateImagePreviewPreservingScroll();
-      if (primarySelectedText) {
-        deps.retainPinnedTextState(textContextConversationKey);
-        deps.updateSelectedTextPreviewPreservingScroll();
-      }
+      const consumeAttachments = () => {
+        deps.retainPinnedImageState(item.id);
+        if (selectedFiles.length) {
+          deps.retainPinnedFileState(item.id);
+          deps.updateFilePreviewPreservingScroll();
+        }
+        deps.updateImagePreviewPreservingScroll();
+        if (primarySelectedText) {
+          deps.retainPinnedTextState(textContextConversationKey);
+          deps.updateSelectedTextPreviewPreservingScroll();
+        }
+      };
+      if (!hasAnnotationReplies) consumeAttachments();
 
       // [webchat] Determine whether to send PDF and/or force a new chat
       // (isWebChat already computed early from earlyProfile)
@@ -921,14 +960,17 @@ export function createSendFlowController(deps: SendFlowControllerDeps): {
         }
         annotationBatch = await deps.annotationReplies!.prepare(
           textContextConversationKey,
+          plannedTargets,
+          (pages) => {
+            const actual = [...images, ...annotationImages(pages)];
+            if (actual.length > limit) throw new Error("图片数量超限，未发送。");
+            if (selectedProfile?.paperRegistry) validateCprPaperImages(actual);
+          },
         );
         if (!requestIsActive()) return;
         if (!annotationBatch) throw new Error("批注选择已变化，请重新选择。");
-        for (const page of annotationBatch.pages) {
-          images.push(page.dataURL);
-          for (const detail of page.details ?? []) images.push(detail.dataURL);
-        }
-        if (images.length > 9 && selectedProfile?.paperRegistry === true) {
+        images.push(...annotationImages(annotationBatch.pages));
+        if (images.length > PAPERS_ANNOTATION_IMAGES && selectedProfile?.paperRegistry === true) {
           throw new Error(
             "Papers 批注批次最多 9 张图片（为首次 PDF 留一个附件位）；请缩小选择。没有发送模型。",
           );
@@ -936,6 +978,7 @@ export function createSendFlowController(deps: SendFlowControllerDeps): {
         if (images.length > MAX_SELECTED_IMAGES) {
           throw new Error("图片数量超限，请减少截图或批注页后重试。");
         }
+        consumeAttachments();
         if (!annotationAgent)
           questionForSend += "\n\n" + annotationReplyPrompt(annotationBatch);
       }

@@ -1,3 +1,4 @@
+import { PAPERS_ANNOTATION_IMAGES } from "../../services/pdf/annotationBudget";
 import { createAnnotationReplyController } from "./setupHandlers/controllers/annotationReplyController";
 import { appLogger } from "../../core/logging";
 import { copyNoteEditingSelectedTextContext } from "./noteEditing/selectionController";
@@ -4945,6 +4946,7 @@ export function setupHandlers(
   };
 
   // Helper to update image preview UI
+  let refreshAnnotationBudget: (() => void) | undefined;
   const updateImagePreview = () => {
     if (
       !item ||
@@ -4967,6 +4969,7 @@ export function setupHandlers(
       clearSelectedImageState(item.id);
       selectedImages = [];
     }
+    refreshAnnotationBudget?.();
     prunePinnedImageKeys(pinnedImageKeys, item.id, selectedImages);
     if (selectedImages.length) {
       const imageCount = selectedImages.length;
@@ -7582,6 +7585,10 @@ export function setupHandlers(
 
   const annotationReplies = createAnnotationReplyController({
     body,
+    imageBudget: () => ({
+      limit: getSelectedProfile()?.paperRegistry ? PAPERS_ANNOTATION_IMAGES : MAX_SELECTED_IMAGES,
+      screenshots: item ? selectedImageCache.get(item.id)?.length ?? 0 : 0,
+    }),
     onRepliesChanged: refreshChatPreservingScroll,
     getScope: async () => {
       const source = await resolveAutoLoadedContextSourceAsync();
@@ -7599,6 +7606,7 @@ export function setupHandlers(
       };
     },
   });
+  refreshAnnotationBudget = annotationReplies.updateBudget;
   panelLifecycle.add(annotationReplies.dispose);
 
   // One lock lifecycle for the send flow and for a library chat that a sidebar

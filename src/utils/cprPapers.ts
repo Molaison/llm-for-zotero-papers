@@ -483,6 +483,23 @@ export async function fetchCprPaperHistory(params: {
   );
 }
 
+export function validateCprPaperImages(images: string[]) {
+  const imageBytes = images.map((image) => {
+    if (!/^data:image\/(?:png|jpeg|webp);base64,/.test(image))
+      throw new Error("Papers 图片必须使用 inline data URL；没有发送模型。");
+    return Math.floor((image.slice(image.indexOf(",") + 1).length * 3) / 4);
+  });
+  if (
+    imageBytes.length > 10 ||
+    imageBytes.some((size) => size > 20 * 1024 * 1024) ||
+    imageBytes.reduce((a, b) => a + b, 0) > 50 * 1024 * 1024
+  ) {
+    throw new Error(
+      "Papers 图片限制为最多 10 张、每张 20MB、合计 50MB；请缩小本批。没有发送模型。",
+    );
+  }
+}
+
 /** Resolve the server's permanent paper binding before reading or uploading a PDF. */
 export async function prepareCprPaperRequest(params: {
   itemId?: number;
@@ -501,20 +518,7 @@ export async function prepareCprPaperRequest(params: {
   readBytes: (path: string) => Promise<Uint8Array>;
   fetchFn: typeof fetch;
 }) {
-  const imageBytes = (params.images || []).map((image) => {
-    if (!/^data:image\/(?:png|jpeg|webp);base64,/.test(image))
-      throw new Error("Papers 图片必须使用 inline data URL；没有发送模型。");
-    return Math.floor((image.slice(image.indexOf(",") + 1).length * 3) / 4);
-  });
-  if (
-    imageBytes.length > 10 ||
-    imageBytes.some((size) => size > 20 * 1024 * 1024) ||
-    imageBytes.reduce((a, b) => a + b, 0) > 50 * 1024 * 1024
-  ) {
-    throw new Error(
-      "Papers 图片限制为最多 10 张、每张 20MB、合计 50MB；请缩小本批。没有发送模型。",
-    );
-  }
+  validateCprPaperImages(params.images || []);
   const model = params.model?.trim();
   if (!model) throw new Error("论文请求缺少模型；没有发送请求。");
   // Resolved before any identity lookup or upload: an unsupported level must

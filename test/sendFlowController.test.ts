@@ -1,3 +1,5 @@
+import type { AnnotationReplyTarget } from "../src/shared/types";
+import { planAnnotationBatch } from "../src/services/pdf/annotationBudget";
 import { installAnnotationReplyTestDB } from "./helpers/annotationReplyDb";
 import { loadAnnotationReplyBatch } from "../src/utils/annotationReplyStore";
 import {
@@ -74,6 +76,62 @@ describe("sendFlowController", function () {
     setUserSkills([]);
   });
 
+  it("budgets by attachment and page, counting both halves of a single question", function () {
+    const target = (pageIndex: number, attachmentID = 1, cross = false) => ({
+      attachmentID,
+      position: { pageIndex, rects: [[0, 0, 1, 1]], ...(cross ? { nextPageRects: [[0, 0, 1, 1]] } : {}) },
+    }) as AnnotationReplyTarget;
+    const five = Array.from({ length: 5 }, (_, i) => target(i));
+    assert.deepEqual(planAnnotationBatch(five, 9, 0).first, five.slice(0, 4));
+    assert.equal(planAnnotationBatch(five, 9, 0).total, 10);
+    assert.equal(planAnnotationBatch(five, 9, 2).first.length, 3);
+    assert.equal(planAnnotationBatch(five, 50, 0).first.length, 5);
+    assert.equal(planAnnotationBatch([target(0), target(0, 2)], 9, 0).total, 4);
+    const cross = [target(0, 1, true), target(1)];
+    assert.equal(planAnnotationBatch(cross, 9, 0).total, 5);
+    assert.isEmpty(planAnnotationBatch(cross, 9, 6).first);
+    const dense = Array.from({ length: 9 }, () => target(0));
+    assert.deepEqual(planAnnotationBatch(dense, 9, 0).first, dense.slice(0, 8));
+    const mixed = [...five, target(0)];
+    assert.deepEqual(planAnnotationBatch(mixed, 9, 0).first, [...five.slice(0, 4), mixed[5]]);
+  });
+
+  it("keeps the draft, screenshots and selection when a split is declined", async function () {
+    const env = installAnnotationReplyTestDB();
+    try {
+      env.attachment(1);
+      for (let i = 0; i < 5; i++) {
+        const a = env.annotation(i + 10, 1, "Question");
+        a.annotationPosition = JSON.stringify({ pageIndex: i, rects: [[0, 0, 1, 1]] });
+      }
+      const targets = (await listAnnotationReplyCandidates([1])).map(c => c.target!);
+      let prompt = "";
+      const h = createBaseDeps({
+        body: { ownerDocument: { defaultView: { confirm: (s: string) => { prompt = s; return false; } } } },
+        getSelectedProfile: () => ({ model: "mock", paperRegistry: true }),
+        annotationReplies: {
+          hasSelection: () => true, selectionKey: () => "fixed", targets: () => targets,
+          prepare: () => assert.fail("must not reserve"), settled: async () => {},
+        },
+      });
+      await h.controller.doSend();
+      assert.include(prompt, "11/9");
+      assert.include(prompt, targets[3].identity);
+      assert.notInclude(prompt, targets[4].identity);
+      assert.equal(h.getCounts().retainImageCalled, 0);
+      assert.equal(h.getCounts().sendCalled, 0);
+      assert.equal(h.inputBox.value, "ask question");
+      let restored = false;
+      await h.controller.doSend({
+        preserveInputDraft: true, overrideText: "queued",
+        restoreQueuedInput: () => { restored = true; },
+      });
+      assert.isTrue(restored);
+    } finally {
+      env.restore();
+    }
+  });
+
   it("sends selected annotation PNG and versioned prompt through the actual compose contract", async function () {
     const env = installAnnotationReplyTestDB();
     try {
@@ -95,6 +153,7 @@ describe("sendFlowController", function () {
         annotationReplies: {
           hasSelection: () => true,
           selectionKey: () => targets[0].version,
+          targets: () => targets,
           prepare: async () => batch,
           settled: async () => {},
         },
@@ -152,6 +211,7 @@ describe("sendFlowController", function () {
         annotationReplies: {
           hasSelection: () => true,
           selectionKey: () => target.version,
+          targets: () => [target],
           prepare: async () => batch,
           settled: async () => {},
         },
@@ -206,6 +266,7 @@ describe("sendFlowController", function () {
       annotationReplies: {
         hasSelection: () => true,
         selectionKey: () => selection,
+        targets: () => [],
         prepare: () => assert.fail("the replacement must not be reserved"),
         settled: async () => {},
       },
@@ -232,6 +293,7 @@ describe("sendFlowController", function () {
       annotationReplies: {
         hasSelection: () => true,
         selectionKey: () => "first",
+        targets: () => [],
         prepare: () => assert.fail("no annotation reservation"),
         settled: async () => {},
       },
@@ -266,6 +328,7 @@ describe("sendFlowController", function () {
           annotationReplies: {
             hasSelection: () => true,
             selectionKey: () => target.version,
+            targets: () => [target],
             prepare: async () => batch,
             settled: async () => {},
           },
@@ -314,6 +377,7 @@ describe("sendFlowController", function () {
       annotationReplies: {
         hasSelection: () => true,
         selectionKey: () => "version",
+        targets: () => [],
         prepare: async () => {
           prepared++;
         },
