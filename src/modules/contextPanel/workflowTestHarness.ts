@@ -8056,8 +8056,10 @@ async function dragWorkflowPdfSelection(selected: {
     throw new Error("The PDF view window or the selection rects are missing");
   const first = rects[0];
   const last = rects[rects.length - 1];
-  const start = { x: first.left + 1, y: first.top + first.height / 2 };
-  const end = { x: last.right - 1, y: last.top + last.height / 2 };
+  // Use the actual glyph boundaries. A fixed 1px inset can land past
+  // the midpoint of both outer glyphs in a scaled-down headless reader.
+  const start = { x: Math.floor(first.left), y: first.top + first.height / 2 };
+  const end = { x: Math.ceil(last.right), y: last.top + last.height / 2 };
   selected.doc.defaultView?.getSelection?.()?.removeAllRanges();
   const fire = (
     type: string,
@@ -8807,18 +8809,7 @@ async function openNativeReaderInlineAsk(input: {
       }
     })();
     await Zotero.Promise.delay(300);
-    // Native PDF hit-testing uses glyph centres, while DOM ranges use
-    // font-dependent advances. Drag across the adjacent word separators
-    // when available so both outer glyphs are selected on headless Linux.
-    const dragRange = selected.range.cloneRange();
-    const node = dragRange.startContainer;
-    if (node === dragRange.endContainer && node.nodeType === 3) {
-      const text = node.nodeValue || "";
-      const { startOffset, endOffset } = dragRange;
-      if (text[startOffset - 1] === " ") dragRange.setStart(node, startOffset - 1);
-      if (text[endOffset] === " ") dragRange.setEnd(node, endOffset + 1);
-    }
-    await dragWorkflowPdfSelection({ doc: selected.doc, range: dragRange });
+    await dragWorkflowPdfSelection(selected);
     const startedAt = Date.now();
     while (!result && Date.now() - startedAt < 5000)
       await Zotero.Promise.delay(25);
@@ -8852,6 +8843,8 @@ async function openNativeReaderInlineAsk(input: {
     const ranges = unwrap(unwrap(view)?._selectionRanges);
     const domText =
       selectionDoc.defaultView?.getSelection?.()?.toString() || "";
+    const nativeText = ranges?.length === 1 ? unwrap(ranges[0])?.text : null;
+    if (typeof nativeText === "string") pressed.nativeSelectionText = nativeText.trim();
     pressed.selectionKept = Boolean(
       domText.trim() || (ranges?.length && !unwrap(ranges[0])?.collapsed),
     );

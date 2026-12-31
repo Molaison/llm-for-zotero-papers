@@ -144,7 +144,9 @@ describe("workflow: Add Text lifecycle", function () {
       panelId: panel.panelId,
       attachmentItemId: fixture.pdfAttachmentId,
       pageIndex: 0,
-      selectedText,
+      // Drag a phrase containing the entire marker. The reader hit-tests
+      // edge glyphs differently with the substitute fonts on Linux CI.
+      selectedText: `reports ${selectedText} as`,
     });
     const m = JSON.stringify(opened);
     assert.isUndefined(opened.error, m);
@@ -165,6 +167,9 @@ describe("workflow: Add Text lifecycle", function () {
     assert.isFalse(opened.popupOpenLater, `popup while box open; ${m}`);
     assert.lengthOf(opened.chipTexts!, 1, m);
     assert.include(opened.chipTexts![0], selectedText, m);
+    if (opened.nativeSelectionText) {
+      assert.equal(opened.chipTexts![0], opened.nativeSelectionText, m);
+    }
     assert.isTrue(opened.cardClosed, m);
     assert.isFalse(opened.popupOpenAfterCardClose, `popup after close; ${m}`);
   });

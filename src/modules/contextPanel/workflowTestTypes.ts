@@ -468,6 +468,7 @@ export type WorkflowTestNativeInlineAskOpen = {
   cardClosed?: boolean;
   /** `.selection-popup` is in the document 400 ms after the card closed. */
   popupOpenAfterCardClose?: boolean;
+  nativeSelectionText?: string;
   /** Add Text only: the panel's selected-text chips after the box opened. */
   chipTexts?: string[];
 };
