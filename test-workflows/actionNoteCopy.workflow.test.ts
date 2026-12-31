@@ -38,10 +38,18 @@ describe("workflow: native source-note copy", function () {
         blob: new win.Blob([pixels], { type: "image/png" }),
         parentItemID: source.id,
       });
-      // Zotero 10 can fill in intrinsic dimensions asynchronously. Seed the
-      // actual pixel size so a background save cannot change the snapshot.
+      // Use the editor's native serialization, including the embedded PNG's
+      // intrinsic size. Otherwise Zotero can normalize the fixture between
+      // the snapshot and the exact comparison below.
       source.setNote(
-        `<p><strong>Original provenance</strong></p><p><strong>Model response:</strong> original-model</p><div><h1>Original note</h1><p>The paper&#039;s preserved paragraph: &amp;lt;literal&amp;gt; and variable_name.</p><img data-attachment-key="${image.key}" alt="Fixture figure" width="1" height="1"></div><hr><p>Written by LLM-for-Zotero.</p>`,
+        `<div data-schema-version="9"><p><strong>Original provenance</strong></p>
+<p><strong>Model response:</strong> original-model</p>
+<h1>Original note</h1>
+<p>The paper's preserved paragraph: &amp;lt;literal&amp;gt; and variable_name.</p>
+<p><img alt="Fixture figure" width="1" height="1" data-attachment-key="${image.key}"></p>
+<hr>
+<p>Written by LLM-for-Zotero.</p>
+</div>`,
       );
       await source.saveTx();
       await source.reload(undefined as never, true);
