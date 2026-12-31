@@ -8056,8 +8056,10 @@ async function dragWorkflowPdfSelection(selected: {
     throw new Error("The PDF view window or the selection rects are missing");
   const first = rects[0];
   const last = rects[rects.length - 1];
-  const start = { x: first.left + 1, y: first.top + first.height / 2 };
-  const end = { x: last.right - 1, y: last.top + last.height / 2 };
+  // Use the actual glyph boundaries. A fixed 1px inset can land past
+  // the midpoint of both outer glyphs in a scaled-down headless reader.
+  const start = { x: Math.floor(first.left), y: first.top + first.height / 2 };
+  const end = { x: Math.ceil(last.right), y: last.top + last.height / 2 };
   selected.doc.defaultView?.getSelection?.()?.removeAllRanges();
   const fire = (
     type: string,

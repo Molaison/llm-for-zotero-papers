@@ -1041,3 +1041,28 @@
   border-radius: 50%;
   flex: none;
 }
+
+.llm-paper-effort {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding-inline-start: 6px;
+  color: var(--bui-ink-2);
+  font-size: var(--llm-text-small);
+  white-space: nowrap;
+}
+.llm-paper-effort-select {
+  box-sizing: border-box;
+  min-height: 28px;
+  max-width: 14ch;
+  padding: 2px 4px;
+  color: var(--bui-ink);
+  background: var(--bui-inset);
+  border: 1px solid var(--bui-line);
+  border-radius: var(--bui-radius-control);
+  font: inherit;
+  cursor: pointer;
+}
+.llm-paper-effort-select:focus-visible {
+  outline: 2px solid var(--llm-indigo8);
+}

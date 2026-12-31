@@ -1,3 +1,4 @@
+import { magpieCatalogEffort, magpieSavedEffort } from "./magpie";
 import {
   getAnthropicReasoningProfileForModel,
   getDeepseekReasoningProfileForModel,
@@ -697,13 +698,13 @@ export function getModelCapabilities(
   const entry = findRegistryEntry(activeRegistry, provider, model);
   const live = getLiveModel(identity);
   const mergedLimits = mergeLimits(entry, live);
-  const mergedReasoning = mergeReasoning(
-    provider,
-    model,
-    entry,
-    live,
-    identity.protocol,
-  );
+  const savedEffort =
+    !live?.reasoning && live?.reasoningSupported !== false
+      ? magpieSavedEffort(identity)
+      : undefined;
+  const mergedReasoning = savedEffort
+    ? { reasoning: savedEffort, source: "legacy" as const }
+    : mergeReasoning(provider, model, entry, live, identity.protocol);
   const source: CapabilitySource = live
     ? "live"
     : entry
@@ -1077,7 +1078,10 @@ function getCatalogEndpoint(identity: ModelCatalogIdentity): string | null {
   }
 }
 
-function parseDiscoveredModels(value: unknown): DiscoveredModel[] {
+function parseDiscoveredModels(
+  value: unknown,
+  apiBase?: string,
+): DiscoveredModel[] {
   const rawModels =
     value &&
     typeof value === "object" &&
@@ -1161,6 +1165,9 @@ function parseDiscoveredModels(value: unknown): DiscoveredModel[] {
       row.supportsReasoning ??
       row.reasoning_supported ??
       row.reasoningSupported;
+    const reasoning = validateReasoning(row.reasoning)
+      ? cloneValue(row.reasoning)
+      : magpieCatalogEffort(apiBase, row);
     models.push({
       id,
       ...(displayName ? { displayName } : {}),
@@ -1173,9 +1180,7 @@ function parseDiscoveredModels(value: unknown): DiscoveredModel[] {
       ...(typeof reasoningSupported === "boolean"
         ? { reasoningSupported }
         : {}),
-      ...(validateReasoning(row.reasoning)
-        ? { reasoning: cloneValue(row.reasoning) }
-        : {}),
+      ...(reasoning ? { reasoning } : {}),
       source: "live",
     });
   }
@@ -1371,7 +1376,7 @@ async function fetchModelCatalog(
         "Invalid JSON response from models endpoint.",
       );
     }
-    const parsedModels = parseDiscoveredModels(payload);
+    const parsedModels = parseDiscoveredModels(payload, identity.apiBase);
     const models = discoveryAdapter
       ? discoveryAdapter.filterAndSortModels(parsedModels)
       : parsedModels;

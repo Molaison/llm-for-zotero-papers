@@ -1,3 +1,8 @@
+import { isMagpieBase } from "../../../utils/providerPresets";
+import {
+  isEffortAuto,
+  type EffortControl,
+} from "../setupHandlers/controllers/modelEffortSlider";
 import { t } from "../../../utils/i18n";
 import { createElement } from "../../../utils/domHelpers";
 
@@ -84,4 +89,59 @@ export function mountPaperControls(
       sourceToggle.focus();
     }
   });
+}
+
+/** Both the picker slider and the paper shortcut write through EffortControl. */
+export function syncPaperEffort(
+  body: Element,
+  apiBase: string | undefined,
+  control: EffortControl | null,
+  refresh: () => void,
+) {
+  const bar = body.querySelector<HTMLElement>("#llm-paper-bar");
+  if (!bar) return;
+  let label = bar.querySelector<HTMLLabelElement>(".llm-paper-effort");
+  if (!isMagpieBase(apiBase) || !control?.levels.length) {
+    label?.remove();
+    return;
+  }
+  if (!label) {
+    label = createElement(bar.ownerDocument, "label", "llm-paper-effort", {
+      textContent: t("Thinking effort"),
+    });
+    const select = createElement(
+      bar.ownerDocument,
+      "select",
+      "llm-paper-effort-select",
+      { id: "llm-paper-effort" },
+    );
+    select.setAttribute("aria-label", t("Thinking effort"));
+    label.append(select);
+    bar.append(label);
+  }
+  const select = label.querySelector("select")!;
+  const choices = control.auto
+    ? [control.auto, ...control.levels]
+    : control.levels;
+  const signature = JSON.stringify(choices);
+  if (select.dataset.choices !== signature) {
+    select.replaceChildren(
+      ...choices.map(({ value, label }) =>
+        createElement(bar.ownerDocument, "option", undefined, {
+          value,
+          textContent: value === "auto" ? t("Auto") : label,
+        }),
+      ),
+    );
+    select.dataset.choices = signature;
+  }
+  select.value =
+    isEffortAuto(control) && control.auto
+      ? control.auto.value
+      : control.current;
+  select.onchange = () => {
+    if (!choices.some((c) => c.value === select.value)) return;
+    control.select(select.value);
+    refresh();
+  };
 }

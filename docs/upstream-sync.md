@@ -9,7 +9,7 @@
 | 论文来源、历史按钮 | `src/modules/contextPanel/papers/` 和 `addon/content/papers.css` | buildUI 挂载、setupHandlers 的来源选择与会话切换、窄面板 |
 | 批注与便签 | `src/services/pdf/annotation*.ts`、`annotationReplyController.ts`、`src/utils/annotationReplyStore.ts` | 页码、局部图与问题编号顺序、写回前版本校验、关联笔记去重 |
 | 批注 Agent | `src/agent/context/annotation*.ts` 和 `src/agent/model/strictResponses.ts` | messageBuilder 的独立提示、只读工具限制、完整结束事件 |
-| Magpie | `src/utils/providerPresets.ts`、`src/agent/model/openaiResponses.ts`、`src/utils/llmClient.ts` | 回环地址、显式协议覆盖、无密钥请求、原件内联 |
+| Magpie | `src/modelCapabilities/magpie.ts`、`src/utils/providerPresets.ts`、`src/agent/model/openaiResponses.ts`、`src/utils/llmClient.ts` | 回环地址、显式协议覆盖、无密钥请求、原件内联、实际 reasoning.effort 与档位同步 |
 | CPR 和 Web | `src/utils/papers/transport.ts`、`src/utils/cpr*.ts`、`src/webchat/` | 远端会话身份、上传去重、失败时防重传 |
 | 历史恢复 | `src/utils/papers/historySnapshots.ts`、`src/utils/conversationRestorePoint.ts` | chatStore 注入的事务操作、附件引用、删除和并发写保护 |
 

@@ -1,3 +1,4 @@
+import {syncPaperEffort} from "./papers/reader";
 import {restoreRetryFocus} from "./answerMoreMenu";
 import { createPaperHistoryActions } from "./papers/historyActions";
 import { PAPERS_ANNOTATION_IMAGES } from "../../services/pdf/annotationBudget";
@@ -6084,6 +6085,7 @@ export function setupHandlers(
     // One button shows the model and its effort; the action row's layout
     // draws them (actionLayoutController.ts).
     const control = getEffortControl();
+    syncPaperEffort(body, selectedEntry?.apiBase, control, () => syncModelFromPrefs());
     const effort = control ? effortLabel(control) : "";
     const effortLevel =
       control && effort && !isEffortAuto(control)
