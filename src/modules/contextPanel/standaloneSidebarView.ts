@@ -1,4 +1,9 @@
 import { HTML_NS } from "../../utils/domHelpers";
+import {
+  getStandaloneSidebarSortMenuLabel,
+  STANDALONE_SIDEBAR_SORT_ORDERS,
+  type StandaloneSidebarSortOrder,
+} from "./standaloneSidebarSort";
 
 export type StandaloneSidebarState = "expanded" | "collapsed";
 
@@ -7,6 +12,7 @@ export type StandaloneSidebarView = {
   panel: HTMLDivElement;
   header: HTMLDivElement;
   primaryNavigation: HTMLElement;
+  headerControls: HTMLDivElement;
   /**
    * Reserved box the platform draws its native window controls into once the
    * document opts out of the native title bar. Empty and hidden otherwise.
@@ -18,20 +24,44 @@ export type StandaloneSidebarView = {
    * not rendered. Null keeps both in the header.
    */
   collapsedChromeHost: HTMLElement | null;
+  /**
+   * A follower window's top row: it holds the window controls for good, and
+   * the collapse toggle is never shown. Null for the standalone window.
+   */
+  followerChromeHost: HTMLElement | null;
   newChatButton: HTMLButtonElement;
   newChatLabel: HTMLSpanElement;
   searchButton: HTMLButtonElement;
   skillsButton: HTMLButtonElement;
   skillsLabel: HTMLSpanElement;
+  /** Opens Preferences at the Memory card; its end says whether memory is on. */
+  memoryButton: HTMLButtonElement;
+  memoryStatus: HTMLSpanElement;
   refreshButton: HTMLButtonElement;
+  /** "Pinned papers": its label and rows; hidden while nothing is pinned. */
+  pinnedRegion: HTMLDivElement;
+  pinnedList: HTMLDivElement;
+  pinnedClear: HTMLButtonElement;
+  /** "Pinned" label row: click (or Enter) folds the section. */
+  pinnedHeader: HTMLDivElement;
   historyRegion: HTMLDivElement;
-  historyLabel: HTMLSpanElement;
+  /**
+   * The sort menu that each agent section's sort button opens; floats over
+   * the panel while open and acts on that one section.
+   */
+  historySortMenu: HTMLDivElement;
+  historySortItems: Map<StandaloneSidebarSortOrder, HTMLButtonElement>;
+  historyShowDatesItem: HTMLButtonElement;
   undo: HTMLDivElement;
   undoText: HTMLSpanElement;
   undoButton: HTMLButtonElement;
   list: HTMLDivElement;
   preferencesRegion: HTMLDivElement;
   footerDivider: HTMLDivElement;
+  /** Preferences row plus the plugin update control at its right end. */
+  footerRow: HTMLDivElement;
+  /** Empty box at the right end of the footer row; the update control fills it. */
+  updateSlot: HTMLDivElement;
   preferencesButton: HTMLButtonElement;
   preferencesLabel: HTMLSpanElement;
   resizeHandle: HTMLDivElement;
@@ -104,11 +134,14 @@ export function createStandaloneSidebarView(
     "llm-standalone-nav-toggle",
   );
   toggleButton.type = "button";
-  toggleButton.dataset.sidebarAction = "toggle-sidebar";
   toggleButton.setAttribute("aria-controls", panel.id);
-  toggleButton.setAttribute("aria-expanded", "true");
-  toggleButton.setAttribute("aria-label", translate("Collapse sidebar"));
-  header.append(windowButtons, toggleButton);
+  const headerControls = createHtmlElement(
+    doc,
+    "div",
+    "llm-standalone-sidebar-header-controls",
+  );
+  headerControls.append(windowButtons, toggleButton);
+  header.append(headerControls);
 
   const primaryNavigation = createHtmlElement(
     doc,
@@ -136,6 +169,20 @@ export function createStandaloneSidebarView(
     "llm-standalone-nav-icon-skills",
   );
 
+  const memory = createNavRow(
+    doc,
+    "memory",
+    translate("Memory"),
+    "llm-standalone-nav-icon-memory",
+  );
+  const memoryStatus = createHtmlElement(
+    doc,
+    "span",
+    "llm-standalone-nav-status",
+  );
+  memoryStatus.setAttribute("aria-hidden", "true");
+  memory.button.append(memoryStatus);
+
   const refreshButton = createHtmlElement(
     doc,
     "button",
@@ -153,7 +200,57 @@ export function createStandaloneSidebarView(
     "llm-standalone-primary-action-group",
   );
   searchNavigationRow.append(search.button, refreshButton);
-  primaryNavigation.append(newChat.button, searchNavigationRow, skills.button);
+  primaryNavigation.append(
+    newChat.button,
+    searchNavigationRow,
+    skills.button,
+    memory.button,
+  );
+
+  const pinnedRegion = createHtmlElement(
+    doc,
+    "div",
+    "llm-standalone-pinned-region",
+  );
+  pinnedRegion.setAttribute("aria-label", translate("Pinned papers"));
+  // Same label style as the agent sections in the list below.
+  const pinnedHeader = createHtmlElement(
+    doc,
+    "div",
+    "llm-standalone-conv-group llm-standalone-pinned-label",
+  );
+  pinnedHeader.tabIndex = 0;
+  pinnedHeader.setAttribute("role", "button");
+  pinnedHeader.setAttribute("aria-expanded", "true");
+  const pinnedLabel = createHtmlElement(
+    doc,
+    "span",
+    "llm-standalone-conv-group-name llm-standalone-pinned-label-text",
+  );
+  pinnedLabel.textContent = translate("Pinned");
+  const pinnedChevron = createHtmlElement(
+    doc,
+    "span",
+    "llm-standalone-conv-group-chevron",
+  );
+  pinnedChevron.setAttribute("aria-hidden", "true");
+  const pinnedClear = createHtmlElement(
+    doc,
+    "button",
+    "llm-standalone-pinned-clear",
+  );
+  pinnedClear.type = "button";
+  pinnedClear.textContent = translate("Clear");
+  pinnedClear.title = translate("Unpin all papers");
+  pinnedClear.setAttribute("aria-label", translate("Unpin all papers"));
+  pinnedClear.hidden = true;
+  pinnedHeader.append(pinnedLabel, pinnedChevron, pinnedClear);
+  const pinnedList = createHtmlElement(
+    doc,
+    "div",
+    "llm-standalone-pinned-list",
+  );
+  pinnedRegion.append(pinnedHeader, pinnedList);
 
   const historyRegion = createHtmlElement(
     doc,
@@ -161,23 +258,55 @@ export function createStandaloneSidebarView(
     "llm-standalone-history-region",
   );
   historyRegion.id = "llm-standalone-history-region";
-  historyRegion.setAttribute("role", "region");
-  historyRegion.setAttribute("aria-label", translate("History"));
-  const historyLabel = createHtmlElement(
+
+  const historySortMenu = createHtmlElement(
     doc,
-    "span",
-    "llm-standalone-sidebar-section-label",
+    "div",
+    "llm-standalone-history-sort-menu",
   );
-  historyLabel.textContent = translate("History");
-  historyLabel.style.display = "block";
-  historyLabel.style.padding = "10px 18px 4px";
-  historyLabel.style.color = "var(--llm-slate11)";
-  historyLabel.style.fontSize = "var(--llm-text-small)";
-  historyLabel.style.fontWeight = "600";
-  historyLabel.style.letterSpacing = "0.04em";
-  historyLabel.style.textTransform = "uppercase";
-  historyLabel.style.userSelect = "none";
-  historyLabel.setAttribute("aria-hidden", "true");
+  historySortMenu.setAttribute("role", "menu");
+  historySortMenu.setAttribute("aria-label", translate("Sort conversations"));
+  historySortMenu.hidden = true;
+  const sortMenuTitle = createHtmlElement(
+    doc,
+    "div",
+    "llm-standalone-history-sort-menu-title",
+  );
+  sortMenuTitle.textContent = translate("Sort by");
+  historySortMenu.append(sortMenuTitle);
+  const createSortMenuItem = (role: string, text: string) => {
+    const item = createHtmlElement(
+      doc,
+      "button",
+      "llm-standalone-history-sort-item",
+    );
+    item.type = "button";
+    item.setAttribute("role", role);
+    item.setAttribute("aria-checked", "false");
+    item.textContent = text;
+    historySortMenu.append(item);
+    return item;
+  };
+  const historySortItems = new Map<
+    StandaloneSidebarSortOrder,
+    HTMLButtonElement
+  >();
+  for (const order of STANDALONE_SIDEBAR_SORT_ORDERS) {
+    const item = createSortMenuItem(
+      "menuitemradio",
+      translate(getStandaloneSidebarSortMenuLabel(order)),
+    );
+    item.dataset.sortOrder = order;
+    historySortItems.set(order, item);
+  }
+  historySortMenu.append(
+    createHtmlElement(doc, "div", "llm-standalone-history-sort-separator"),
+  );
+  const historyShowDatesItem = createSortMenuItem(
+    "menuitemcheckbox",
+    translate("Show dates"),
+  );
+  historyShowDatesItem.dataset.sortToggle = "dates";
   const undo = createHtmlElement(
     doc,
     "div",
@@ -193,7 +322,7 @@ export function createStandaloneSidebarView(
 
   const list = createHtmlElement(doc, "div", "llm-standalone-sidebar-list");
   list.id = "llm-standalone-sidebar-list";
-  historyRegion.append(historyLabel, undo, list);
+  historyRegion.append(undo, list);
 
   const preferencesRegion = createHtmlElement(
     doc,
@@ -211,9 +340,23 @@ export function createStandaloneSidebarView(
     translate("Preferences"),
     "llm-standalone-nav-icon-preferences",
   );
-  preferencesRegion.append(footerDivider, preferences.button);
+  const footerRow = createHtmlElement(doc, "div", "llm-standalone-footer-row");
+  const updateSlot = createHtmlElement(
+    doc,
+    "div",
+    "llm-standalone-update-slot",
+  );
+  footerRow.append(preferences.button, updateSlot);
+  preferencesRegion.append(footerDivider, footerRow);
 
-  panel.append(header, primaryNavigation, historyRegion, preferencesRegion);
+  panel.append(
+    header,
+    primaryNavigation,
+    pinnedRegion,
+    historyRegion,
+    preferencesRegion,
+    historySortMenu,
+  );
 
   const resizeHandle = createHtmlElement(
     doc,
@@ -221,7 +364,10 @@ export function createStandaloneSidebarView(
     "llm-standalone-sidebar-resizer",
   );
   resizeHandle.tabIndex = 0;
-  resizeHandle.title = translate("Drag to resize chat sidebar");
+  resizeHandle.title = translate(
+    "Drag to resize. Drag farther left to hide chat history.",
+  );
+  resizeHandle.setAttribute("aria-controls", panel.id);
   resizeHandle.setAttribute("role", "separator");
   resizeHandle.setAttribute("aria-orientation", "vertical");
   resizeHandle.setAttribute("aria-label", translate("Resize chat sidebar"));
@@ -231,24 +377,36 @@ export function createStandaloneSidebarView(
     root,
     panel,
     header,
+    headerControls,
     primaryNavigation,
     windowButtons,
     toggleButton,
     collapsedChromeHost: null,
+    followerChromeHost: null,
     newChatButton: newChat.button,
     newChatLabel: newChat.label,
     searchButton: search.button,
     skillsButton: skills.button,
     skillsLabel: skills.label,
+    memoryButton: memory.button,
+    memoryStatus,
     refreshButton,
+    pinnedRegion,
+    pinnedList,
+    pinnedClear,
+    pinnedHeader,
     historyRegion,
-    historyLabel,
+    historySortMenu,
+    historySortItems,
+    historyShowDatesItem,
     undo,
     undoText,
     undoButton,
     list,
     preferencesRegion,
     footerDivider,
+    footerRow,
+    updateSlot,
     preferencesButton: preferences.button,
     preferencesLabel: preferences.label,
     resizeHandle,
@@ -258,22 +416,36 @@ export function createStandaloneSidebarView(
   return view;
 }
 
+/** Shows "On" or "Off" at the end of the Memory row. */
+export function setStandaloneSidebarMemoryEnabled(
+  view: StandaloneSidebarView,
+  enabled: boolean,
+): void {
+  const state = view.translate(enabled ? "On" : "Off");
+  view.memoryStatus.dataset.state = enabled ? "on" : "off";
+  view.memoryStatus.textContent = state;
+  const label = `${view.translate("Memory")} (${state})`;
+  view.memoryButton.title = label;
+  view.memoryButton.setAttribute("aria-label", label);
+}
+
 export function setStandaloneSidebarState(
   view: StandaloneSidebarView,
   state: StandaloneSidebarState,
 ): void {
   const expanded = state === "expanded";
+  const focused = view.root.ownerDocument.activeElement;
+  const focusToggle =
+    focused === view.toggleButton || (!expanded && view.root.contains(focused));
   view.root.dataset.sidebarState = state;
   view.toggleButton.title = view.translate(
     expanded ? "Collapse sidebar" : "Expand sidebar",
   );
   view.toggleButton.setAttribute("aria-label", view.toggleButton.title);
-  view.toggleButton.setAttribute("aria-expanded", String(expanded));
-  view.toggleButton.dataset.sidebarState = state;
-  view.historyLabel.hidden = !expanded;
   placeWindowChrome(view, expanded);
   // A flyout belongs to one collapsed moment; any state change ends it.
   setStandaloneSidebarFlyoutOpen(view, false);
+  if (focusToggle) view.toggleButton.focus({ preventScroll: true });
 }
 
 /**
@@ -289,14 +461,25 @@ export function setStandaloneSidebarCollapsedChromeHost(
   placeWindowChrome(view, view.root.dataset.sidebarState !== "collapsed");
 }
 
+/**
+ * A follower window has no sidebar: its window controls move into `host`
+ * (its top row) and stay there whatever state the rail is in.
+ */
+export function setStandaloneFollowerChromeHost(
+  view: StandaloneSidebarView,
+  host: HTMLElement,
+): void {
+  view.followerChromeHost = host;
+  placeWindowChrome(view, view.root.dataset.sidebarState !== "collapsed");
+}
+
 /** Hover reveal of the collapsed sidebar, independent of the pinned state. */
 export function setStandaloneSidebarFlyoutOpen(
   view: StandaloneSidebarView,
   open: boolean,
 ): void {
   view.root.dataset.sidebarFlyout = open ? "open" : "closed";
-  view.historyLabel.hidden =
-    view.root.dataset.sidebarState === "collapsed" && !open;
+  view.panel.inert = view.root.dataset.sidebarState === "collapsed" && !open;
   view.toggleButton.setAttribute(
     "aria-expanded",
     String(view.root.dataset.sidebarState === "expanded" || open),
@@ -307,10 +490,13 @@ function placeWindowChrome(
   view: StandaloneSidebarView,
   expanded: boolean,
 ): void {
-  const host = !expanded && view.collapsedChromeHost;
-  if (!host) {
-    view.header.append(view.windowButtons, view.toggleButton);
+  if (view.followerChromeHost) {
+    view.followerChromeHost.prepend(view.windowButtons);
     return;
   }
-  host.prepend(view.windowButtons, view.toggleButton);
+  const host = expanded ? null : view.collapsedChromeHost;
+  const controls = host ?? view.headerControls;
+  if (view.toggleButton.parentElement !== controls) {
+    controls.prepend(view.windowButtons, view.toggleButton);
+  }
 }

@@ -1,5 +1,6 @@
 import { config } from "../../../package.json";
 import { HTML_NS } from "../../utils/domHelpers";
+import { pluginStylesheetHref } from "../../utils/pluginReload";
 import { installStandaloneWindowTitlebar } from "./standaloneWindowTitlebar";
 
 const WINDOW_FEATURES =
@@ -39,7 +40,10 @@ type StandaloneDocumentWindowOptions = {
 
 const openDocumentWindows = new Map<string, Window>();
 
-function installSourceTheme(sourceDoc: Document, targetDoc: Document): void {
+export function installSourceTheme(
+  sourceDoc: Document,
+  targetDoc: Document,
+): void {
   const sourceWin = sourceDoc.defaultView;
   if (!sourceWin) return;
   const computed = sourceWin.getComputedStyle(sourceDoc.documentElement);
@@ -59,7 +63,7 @@ function installAddonStylesheet(targetDoc: Document): void {
   const css = targetDoc.createElementNS(HTML_NS, "link") as HTMLLinkElement;
   css.rel = "stylesheet";
   css.type = "text/css";
-  css.href = `chrome://${config.addonRef}/content/zoteroPane.css`;
+  css.href = pluginStylesheetHref("zoteroPane.css");
   targetDoc.documentElement?.appendChild(css);
 }
 
@@ -149,39 +153,33 @@ export function openStandaloneDocumentWindow(
       installStandaloneWindowTitlebar(doc, doc.documentElement);
       setDocumentFontScale(1);
       options.render(doc, root, newWin);
-      newWin.addEventListener(
-        "keydown",
-        (event: KeyboardEvent) => {
-          if (event.metaKey || event.ctrlKey) {
-            if (event.key === "+" || event.key === "=") {
-              event.preventDefault();
-              setDocumentFontScale(
-                documentFontScale + DOCUMENT_FONT_SCALE_STEP,
-              );
-              return;
-            }
-            if (event.key === "-" || event.key === "_") {
-              event.preventDefault();
-              setDocumentFontScale(
-                documentFontScale - DOCUMENT_FONT_SCALE_STEP,
-              );
-              return;
-            }
-            if (event.key === "0") {
-              event.preventDefault();
-              setDocumentFontScale(1);
-              return;
-            }
+      // A passage or another open control gets the first Escape.
+      newWin.addEventListener("keydown", (event: KeyboardEvent) => {
+        if (event.defaultPrevented) return;
+        if (event.metaKey || event.ctrlKey) {
+          if (event.key === "+" || event.key === "=") {
+            event.preventDefault();
+            setDocumentFontScale(documentFontScale + DOCUMENT_FONT_SCALE_STEP);
+            return;
           }
-          const closeShortcut =
-            event.key === "Escape" ||
-            ((event.metaKey || event.ctrlKey) && event.key === "w");
-          if (!closeShortcut) return;
-          event.preventDefault();
-          newWin.close();
-        },
-        true,
-      );
+          if (event.key === "-" || event.key === "_") {
+            event.preventDefault();
+            setDocumentFontScale(documentFontScale - DOCUMENT_FONT_SCALE_STEP);
+            return;
+          }
+          if (event.key === "0") {
+            event.preventDefault();
+            setDocumentFontScale(1);
+            return;
+          }
+        }
+        const closeShortcut =
+          event.key === "Escape" ||
+          ((event.metaKey || event.ctrlKey) && event.key === "w");
+        if (!closeShortcut) return;
+        event.preventDefault();
+        newWin.close();
+      });
       initialized = true;
       newWin.focus();
     } catch (error) {

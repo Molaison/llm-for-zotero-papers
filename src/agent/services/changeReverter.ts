@@ -1,4 +1,5 @@
-import { canonicalNoteHtml, noteHtmlMatches } from "../../utils/noteHtml";
+import { noteHtmlMatches } from "../../utils/noteHtml";
+import { readNativeNoteHtml } from "../../services/notePersistence";
 import type {
   LibraryMutationOperation,
   LibraryMutationState,
@@ -10,7 +11,7 @@ import {
   claimJournalAction,
   claimJournalStep,
   finalizeRevertedJournalAction,
-  listJournalActions,
+  inJournalTransaction,
   updateJournalAction,
   updateJournalStep,
   type JournalActionWithSteps,
@@ -20,7 +21,6 @@ import {
   readRecoveryText,
   readRecoveryBytes,
   sha256Bytes,
-  sha256Text,
   type RecoveryPayload,
 } from "../store/journalRecoveryBlobStore";
 import { withActiveJournalAction } from "./externalMutationCoordinator";
@@ -56,10 +56,8 @@ function postImageReader(
       service.captureOperationState(operation, context, result),
   };
 }
-export { isMutationOperation } from "./recordedPostImage";
 import {
   atomizeMutationOperationFromHandler,
-  isRegisteredLibraryMutationOperation,
   mutationPostconditionIsSatisfied,
 } from "./libraryMutation/handlerOperations";
 import { canonicalJson } from "./libraryMutation/canonicalJson";
@@ -77,6 +75,8 @@ type NoteHtmlInverse = {
   noteId: number;
   html?: string;
   payload?: RecoveryPayload;
+  /** The pictures stored with the note before a change that added some. */
+  imageKeys?: string[];
 };
 
 type FileInverse = {
@@ -366,6 +366,51 @@ function atomizeLibraryOperations(
   return operations.flatMap(atomizeMutationOperationFromHandler);
 }
 
+/**
+ * The operations to replay for a step's library inverse.
+ *
+ * Journal rows written before metadata edits recorded only the fields they
+ * set carry a metadata inverse naming every field of the item type.
+ * Undo compares what that would restore with the edit's post-image, which
+ * holds only the fields the edit set, so such a row could never match. Trim
+ * it to the keys of the forward patch (the creators only when the patch set
+ * them), which is the inverse a current row holds.
+ */
+function replayableInverseOperations(
+  step: JournalStep,
+  operations: LibraryMutationOperation[],
+): LibraryMutationOperation[] {
+  const forward = parseJson(step.forwardJson) as {
+    type?: unknown;
+    itemId?: unknown;
+    metadata?: unknown;
+  } | null;
+  if (
+    forward?.type !== "update_metadata" ||
+    !forward.metadata ||
+    typeof forward.metadata !== "object"
+  )
+    return operations;
+  const patched = new Set(Object.keys(forward.metadata));
+  return operations.map((operation) => {
+    if (
+      operation.type !== "update_metadata" ||
+      !operation.metadata ||
+      (forward.itemId !== undefined && operation.itemId !== forward.itemId)
+    )
+      return operation;
+    const kept = Object.entries(operation.metadata).filter(([field]) =>
+      patched.has(field),
+    );
+    return kept.length === Object.keys(operation.metadata).length
+      ? operation
+      : {
+          ...operation,
+          metadata: Object.fromEntries(kept) as typeof operation.metadata,
+        };
+  });
+}
+
 type MutationStateSection = (typeof MUTATION_STATE_SECTIONS)[number];
 type MutationStateRow = Record<string, unknown>;
 
@@ -553,7 +598,9 @@ async function conflictForLibraryInverse(params: {
   service: LibraryMutationService;
   context: AgentToolContext;
 }): Promise<RevertConflict | null> {
-  for (const operation of atomizeLibraryOperations(params.inverse.operations)) {
+  for (const operation of atomizeLibraryOperations(
+    replayableInverseOperations(params.step, params.inverse.operations),
+  )) {
     const classification = await classifyLibraryInverseOperation({
       operation,
       step: params.step,
@@ -586,18 +633,23 @@ async function executeLibraryInverseWithProgress(params: {
   context: AgentToolContext;
   now: () => number;
 }): Promise<RevertedStepVerification> {
-  let remaining = atomizeLibraryOperations(params.inverse.operations);
+  let remaining = atomizeLibraryOperations(
+    replayableInverseOperations(params.step, params.inverse.operations),
+  );
   const checkpoint = async (): Promise<void> => {
-    await updateJournalStep({
-      stepId: params.step.stepId,
-      status: "reverting",
-      inverse: {
-        version: params.inverse.version,
-        kind: "library_operations",
-        operations: remaining,
-      },
-      now: params.now(),
-    });
+    // Own transaction; see the note above revertActions.
+    await inJournalTransaction(() =>
+      updateJournalStep({
+        stepId: params.step.stepId,
+        status: "reverting",
+        inverse: {
+          version: params.inverse.version,
+          kind: "library_operations",
+          operations: remaining,
+        },
+        now: params.now(),
+      }),
+    );
   };
   // Persist the atomic replay plan before the first independently committed
   // target. A restart can therefore resume from the exact remaining suffix.
@@ -643,18 +695,6 @@ async function executeLibraryInverseWithProgress(params: {
     await checkpoint();
   }
   return "matched";
-}
-
-async function readFile(path: string): Promise<string | null> {
-  const io = (globalThis as { IOUtils?: any }).IOUtils;
-  try {
-    if (!(await io?.exists?.(path))) return null;
-    if (typeof io.readUTF8 === "function") return await io.readUTF8(path);
-    const bytes = await io.read(path);
-    return new TextDecoder().decode(bytes);
-  } catch {
-    return null;
-  }
 }
 
 async function writeFileBytes(path: string, bytes: Uint8Array): Promise<void> {
@@ -1263,8 +1303,7 @@ async function nonLibraryInverseIsSatisfied(params: {
   if (materialized.kind === "note_html") {
     const item = service.getGateway().getItem(materialized.noteId);
     if (!item) return false;
-    await item.reload(["note"], true);
-    return noteHtmlMatches(item.getNote(), materialized.html);
+    return noteHtmlMatches(await readNativeNoteHtml(item), materialized.html);
   }
   if (materialized.kind === "file_delete") {
     return (await readFileBytes(materialized.path)) === null;
@@ -1641,12 +1680,15 @@ async function executeScriptSnapshotsWithProgress(params: {
   const plan = await buildScriptReplayPlan(params.inverse, params.step);
   let progress = validatedScriptReplayProgress(params.inverse, plan);
   const checkpoint = async (): Promise<void> => {
-    await updateJournalStep({
-      stepId: params.step.stepId,
-      status: "reverting",
-      inverse: { ...params.inverse, progress },
-      now: params.now(),
-    });
+    // Own transaction; see the note above revertActions.
+    await inJournalTransaction(() =>
+      updateJournalStep({
+        stepId: params.step.stepId,
+        status: "reverting",
+        inverse: { ...params.inverse, progress },
+        now: params.now(),
+      }),
+    );
   };
   await checkpoint();
   while (progress.phase !== "done") {
@@ -1820,6 +1862,19 @@ export async function analyzeJournalActions(params: {
   return conflicts;
 }
 
+// Journal writes in revertActions and its progress helpers run in a
+// transaction of their own (inJournalTransaction). A plain write issued while
+// another flow holds a Zotero transaction joins it and is lost when that flow
+// rolls back, which would leave a step "reverting" after it was undone.
+// Wrapping never nests: executeTransaction waits for any open transaction,
+// including this flow's, so a nested one would stall 30 s and time out. Every
+// wrapped write runs after this flow called claimJournalAction and
+// claimJournalStep, which open their own transactions through inTransaction,
+// so a flow that held a transaction would already have stalled there. The
+// callers are the undo tools, which the tool invocation controller runs
+// outside any transaction. The native Zotero calls between checkpoints
+// (executeOperation, executeScriptReplayUnit) have been awaited to completion
+// before each write.
 export async function revertActions(params: {
   actions: JournalActionWithSteps[];
   zoteroGateway: ZoteroGateway;
@@ -1989,12 +2044,15 @@ export async function revertActions(params: {
               entryId: action.actionId,
               reason: claimedConflict.reason,
             });
-            await updateJournalStep({
-              stepId: step.stepId,
-              status: "revert_failed",
-              error: claimedConflict.reason,
-              now: now(),
-            }).catch(() => undefined);
+            // Own transaction; see the note above revertActions.
+            await inJournalTransaction(() =>
+              updateJournalStep({
+                stepId: step.stepId,
+                status: "revert_failed",
+                error: claimedConflict.reason,
+                now: now(),
+              }),
+            ).catch(() => undefined);
             continue;
           }
           let reread: {
@@ -2058,19 +2116,42 @@ export async function revertActions(params: {
             }.`;
             actionFailed = true;
             skipped.push({ entryId: action.actionId, reason });
-            await updateJournalStep({
-              stepId: step.stepId,
-              status: "revert_failed",
-              error: reason,
-              now: now(),
-            }).catch(() => undefined);
+            // Own transaction; see the note above revertActions.
+            await inJournalTransaction(() =>
+              updateJournalStep({
+                stepId: step.stepId,
+                status: "revert_failed",
+                error: reason,
+                now: now(),
+              }),
+            ).catch(() => undefined);
             continue;
           }
-          await updateJournalStep({
-            stepId: step.stepId,
-            status: "reverted",
-            now: now(),
-          });
+          if (inverse.kind === "note_html" && inverse.imageKeys) {
+            // The note itself is back, so a picture that cannot be removed is
+            // something left over, not a failed undo.
+            await service
+              .getGateway()
+              .removeAddedNoteImages({
+                noteId: inverse.noteId,
+                keptKeys: inverse.imageKeys,
+              })
+              .catch((error: unknown) => {
+                actionResidualReasons.add(
+                  `A picture this change added is still stored with the note: ${
+                    error instanceof Error ? error.message : String(error)
+                  }`,
+                );
+              });
+          }
+          // Own transaction; see the note above revertActions.
+          await inJournalTransaction(() =>
+            updateJournalStep({
+              stepId: step.stepId,
+              status: "reverted",
+              now: now(),
+            }),
+          );
         } catch (error) {
           actionFailed = true;
           const reason = error instanceof Error ? error.message : String(error);
@@ -2078,21 +2159,27 @@ export async function revertActions(params: {
             conflicts.push(error.conflict);
           }
           skipped.push({ entryId: action.actionId, reason });
-          await updateJournalStep({
-            stepId: step.stepId,
-            status: "revert_failed",
-            error: reason,
-            now: now(),
-          }).catch(() => undefined);
+          // Own transaction; see the note above revertActions.
+          await inJournalTransaction(() =>
+            updateJournalStep({
+              stepId: step.stepId,
+              status: "revert_failed",
+              error: reason,
+              now: now(),
+            }),
+          ).catch(() => undefined);
         }
       }
       if (actionFailed) {
-        await updateJournalAction({
-          actionId: action.actionId,
-          status: "revert_failed",
-          error: "One or more steps could not be reverted",
-          now: now(),
-        });
+        // Own transaction; see the note above revertActions.
+        await inJournalTransaction(() =>
+          updateJournalAction({
+            actionId: action.actionId,
+            status: "revert_failed",
+            error: "One or more steps could not be reverted",
+            now: now(),
+          }),
+        );
         return;
       }
       try {
@@ -2109,12 +2196,15 @@ export async function revertActions(params: {
         actionFailed = true;
         const reason = error instanceof Error ? error.message : String(error);
         skipped.push({ entryId: action.actionId, reason });
-        await updateJournalAction({
-          actionId: action.actionId,
-          status: "revert_failed",
-          error: reason,
-          now: now(),
-        }).catch(() => undefined);
+        // Own transaction; see the note above revertActions.
+        await inJournalTransaction(() =>
+          updateJournalAction({
+            actionId: action.actionId,
+            status: "revert_failed",
+            error: reason,
+            now: now(),
+          }),
+        ).catch(() => undefined);
       }
     });
     if (!actionFailed) {
@@ -2174,17 +2264,4 @@ export async function verifyJournalStepPostcondition(params: {
       params.context,
     ),
   });
-}
-
-export async function revertRun(params: {
-  runId: string;
-  zoteroGateway: ZoteroGateway;
-  context: AgentToolContext;
-  now?: () => number;
-}): Promise<RevertOutcome> {
-  const actions = await listJournalActions({
-    runId: params.runId,
-    limit: 10000,
-  });
-  return revertActions({ ...params, actions });
 }

@@ -12,8 +12,11 @@ import {
 } from "../../services/retrieval/retrievalQueryPlan";
 import {
   extractCjkKeywordProbes,
+  findFirstIndexTermMatch,
   isCjkDominantText,
   stripTerminalPunctuation,
+  toRetrievalIndexTerm,
+  tokenizeRetrievalText,
 } from "../../services/retrieval/retrievalTokenizer";
 import type {
   PaperContextCandidate,
@@ -54,11 +57,19 @@ import {
   buildQuoteCitation,
   mergeQuoteCitations,
 } from "../../services/quotes/quoteCitations";
+import {
+  flattenText,
+  hasHeadingLine,
+  windowBodyRanges,
+  type TextRange,
+} from "../../services/quotes/sentenceSplit";
 import type {
+  EditableArticleCreator,
   EditableArticleMetadataSnapshot,
   LibraryItemTarget,
   ZoteroGateway,
 } from "./zoteroGateway";
+import { groupPaperWorks } from "./paperWorkIdentity";
 import type { PdfService } from "./pdfService";
 import type { ModelProfileOverride } from "../../modelCapabilities";
 import { libraryIndexService } from "../../services/libraryIndexService";
@@ -80,19 +91,11 @@ import {
   INDEX_PLANNER_SOFT_DEADLINE_MS,
   MAX_UNINDEXED_FALLBACK_PAPERS,
 } from "../../services/libraryTextIndex/constants";
-import {
-  callEmbeddings,
-  resolveSemanticSearchState,
-} from "../../utils/llmClient";
+import { collapseWhitespace } from "../../core/values";
 
 export type LibraryRetrieveDepth = "pool" | "metadata" | "evidence" | "verify";
 export type LibraryRetrieveIntent = "enumerate" | "verify" | "summarize";
-export type LibraryRetrieveMethod =
-  | "metadata"
-  | "abstract"
-  | "exact"
-  | "fts"
-  | "semantic";
+export type LibraryRetrieveMethod = "metadata" | "abstract" | "exact" | "fts";
 
 export type LibraryRetrieveScopeInput = {
   libraryID?: number;
@@ -146,25 +149,18 @@ export type LibraryRetrieveSourceKind =
   | "note"
   | "attachment";
 
-export type LibraryRetrieveMatchMethod =
-  | "metadata"
-  | "exact"
-  | "fts"
-  | "bm25"
-  | "semantic";
+export type LibraryRetrieveMatchMethod = "metadata" | "exact" | "fts" | "bm25";
 
 export type LibraryRetrieveMatchBasis =
   | "metadata"
   | "abstract"
   | "indexed_text"
-  | "chunk_text"
-  | "semantic";
+  | "chunk_text";
 
 export type LibraryRetrievePaperMatchStatus =
   | "strong"
   | "possible"
   | "weak"
-  | "semantic_only"
   | "mentions_only"
   | "not_enough_evidence";
 
@@ -180,6 +176,19 @@ export type LibraryRetrievePaperMatch = {
   confidence: "high" | "medium" | "low";
   whyMatched: string;
   matchedQueryVariants?: string[];
+  /**
+   * Why the paper shows no passage. `not_returned_budget`: its text was
+   * available but the snippet cap was full before it was read, so its
+   * returned snippet count says nothing about its content.
+   * `no_pdf_attachment`: it has no full text to read, and no abstract
+   * passage matched (paper_read's word for the same state).
+   */
+  passageStatus?: "not_returned_budget" | "no_pdf_attachment";
+  /**
+   * Set only when another shortlisted item is a version of the same work
+   * (a preprint and its journal version, say); rows are marked, not merged.
+   */
+  workGroupId?: string;
 };
 
 export type LibraryRetrieveFrontier = {
@@ -234,6 +243,12 @@ export type LibraryRetrieveSnippet = {
   charEnd?: number;
   quoteCitationId?: string;
   snippet: string;
+  /**
+   * The text the snippet's window was cut from, so its quote can skip
+   * headings and cut formulas. Internal: removed before the result leaves
+   * the service.
+   */
+  quoteSource?: string;
   surroundingText?: string;
   score: number;
   whyMatched: string;
@@ -281,6 +296,11 @@ export type LibraryRetrieveResult = {
       fullTextSearched: number;
       snippetsReturned: number;
       evidencePapers: number;
+      /**
+       * Distinct works among the evidence papers: versions of one work
+       * (same workGroupId) count once. Caps still count items.
+       */
+      evidenceWorks: number;
       deepReadPapers: number;
     };
   };
@@ -335,16 +355,66 @@ function buildSnippetQuoteCitation(
     return undefined;
   }
   const citationLabel = snippet.sourceLabel || snippet.citationLabel;
-  return buildQuoteCitation({
-    quoteText: snippet.snippet,
-    citationLabel,
-    sourceMatchKind: snippet.matchMethod === "exact" ? "exact" : "trusted",
-    sourceMatchSource: "context-text",
-    sourceSectionLabel: snippet.sectionLabel,
-    sourceChunkKind: snippet.chunkKind,
-    contextItemId,
-    itemId,
-  });
+  for (const quoteText of snippetQuoteTexts(
+    snippet.snippet,
+    snippet.quoteSource ?? snippet.snippet,
+  )) {
+    const citation = buildQuoteCitation({
+      quoteText,
+      citationLabel,
+      sourceMatchKind: snippet.matchMethod === "exact" ? "exact" : "trusted",
+      sourceMatchSource: "context-text",
+      sourceSectionLabel: snippet.sectionLabel,
+      sourceChunkKind: snippet.chunkKind,
+      contextItemId,
+      itemId,
+    });
+    if (citation) return citation;
+  }
+  return undefined;
+}
+
+const SNIPPET_ELLIPSIS = "...";
+
+/**
+ * The texts a snippet's quote may be cut from, in text order; each is a
+ * substring of the snippet. `source` is the text its window was cut from.
+ * The quote is the window's body text (the shared window rule: never a
+ * heading, never a cut formula); a window that keeps all of it quotes the
+ * snippet itself.
+ */
+function snippetQuoteTexts(snippet: string, source: string): string[] {
+  const flatSource = flattenText(source);
+  const window = locateSnippetWindow(snippet, flatSource);
+  if (!window) return hasHeadingLine(source) ? [] : [snippet];
+  return windowBodyRanges(source, window).map((range) =>
+    range.start === window.start && range.end === window.end
+      ? snippet
+      : flatSource.slice(range.start, range.end).trim(),
+  );
+}
+
+/** Where the snippet's text, without its "..." cut marks, sits in the
+ * flattened source. */
+function locateSnippetWindow(
+  snippet: string,
+  flatSource: string,
+): TextRange | undefined {
+  const flat = flattenText(snippet);
+  const cutHead = flat.startsWith(SNIPPET_ELLIPSIS);
+  const cutTail = flat.endsWith(SNIPPET_ELLIPSIS);
+  const bodies = [flat];
+  if (cutHead) bodies.push(flat.slice(SNIPPET_ELLIPSIS.length));
+  if (cutTail) bodies.push(flat.slice(0, -SNIPPET_ELLIPSIS.length));
+  if (cutHead && cutTail) {
+    bodies.push(flat.slice(SNIPPET_ELLIPSIS.length, -SNIPPET_ELLIPSIS.length));
+  }
+  for (const candidate of bodies) {
+    const body = candidate.trim();
+    const start = body ? flatSource.indexOf(body) : -1;
+    if (start >= 0) return { start, end: start + body.length };
+  }
+  return undefined;
 }
 
 function attachQuoteCitationsToSnippets(
@@ -357,8 +427,13 @@ function attachQuoteCitationsToSnippets(
   if (!options.includeQuoteAnchors) {
     return {
       snippets: snippets.map((snippet) => {
-        const { quoteCitationId: _quoteCitationId, ...rest } = snippet;
+        const {
+          quoteCitationId: _quoteCitationId,
+          quoteSource: _quoteSource,
+          ...rest
+        } = snippet;
         void _quoteCitationId;
+        void _quoteSource;
         return rest;
       }),
       quoteCitations: [],
@@ -367,10 +442,12 @@ function attachQuoteCitationsToSnippets(
   const quoteCitations: QuoteCitation[] = [];
   const pairedSnippets = snippets.map((snippet) => {
     const citation = buildSnippetQuoteCitation(snippet);
-    if (!citation) return snippet;
+    const { quoteSource: _quoteSource, ...rest } = snippet;
+    void _quoteSource;
+    if (!citation) return rest;
     quoteCitations.push(citation);
     return {
-      ...snippet,
+      ...rest,
       quoteCitationId: citation.id,
     };
   });
@@ -448,21 +525,6 @@ type IndexedTextScanResult = {
 
 type CandidateBuilder = typeof buildPaperRetrievalCandidates;
 
-/** Embeds retrieval queries; injectable so tests need no provider. */
-export type LibraryQueryEmbedder = {
-  /** Whether semantic search is on (an explicit user "off" always wins). */
-  isEnabled: () => boolean;
-  embed: (text: string, signal?: AbortSignal) => Promise<number[] | undefined>;
-};
-
-const defaultQueryEmbedder: LibraryQueryEmbedder = {
-  isEnabled: () => resolveSemanticSearchState().enabled,
-  embed: async (text, signal) => (await callEmbeddings([text], { signal }))[0],
-};
-
-/** Embeds a query text at most once per retrieve. */
-type QueryEmbeddingMemo = (text: string) => Promise<number[]>;
-
 const QUICKSEARCH_CONCURRENCY = 4;
 
 /**
@@ -507,7 +569,6 @@ const DEFAULT_METHODS: LibraryRetrieveMethod[] = [
   "abstract",
   "exact",
   "fts",
-  "semantic",
 ];
 
 export const QUICKSEARCH_MAX_PROBES = 8;
@@ -703,16 +764,18 @@ function normalizeInput(
     input.depth === "evidence"
       ? input.depth
       : "evidence";
-  const methods =
-    Array.isArray(input.methods) && input.methods.length
-      ? Array.from(
-          new Set(
-            input.methods.filter((method): method is LibraryRetrieveMethod =>
-              DEFAULT_METHODS.includes(method as LibraryRetrieveMethod),
-            ),
+  const requestedMethods = Array.isArray(input.methods)
+    ? Array.from(
+        new Set(
+          input.methods.filter((method): method is LibraryRetrieveMethod =>
+            DEFAULT_METHODS.includes(method as LibraryRetrieveMethod),
           ),
-        )
-      : DEFAULT_METHODS;
+        ),
+      )
+    : [];
+  // A list naming no method this tool knows searches with the defaults
+  // rather than with nothing.
+  const methods = requestedMethods.length ? requestedMethods : DEFAULT_METHODS;
   const intent = normalizeIntent(input.intent, depth, input.query);
   const collectionLikeScope = hasCollectionLikeScope(input, request);
   const comprehensiveIntent =
@@ -774,12 +837,8 @@ function normalizeInput(
   };
 }
 
-function normalizeText(value: unknown): string {
-  return `${value ?? ""}`.replace(/\s+/g, " ").trim();
-}
-
 function normalizeForSearch(value: unknown): string {
-  return normalizeText(value).toLowerCase();
+  return collapseWhitespace(value).toLowerCase();
 }
 
 function creatorLabel(creator: {
@@ -788,8 +847,11 @@ function creatorLabel(creator: {
   lastName?: string;
 }): string {
   return (
-    normalizeText(creator.name) ||
-    [normalizeText(creator.firstName), normalizeText(creator.lastName)]
+    collapseWhitespace(creator.name) ||
+    [
+      collapseWhitespace(creator.firstName),
+      collapseWhitespace(creator.lastName),
+    ]
       .filter(Boolean)
       .join(" ")
       .trim()
@@ -942,7 +1004,9 @@ function snippetTextAround(
 /**
  * An index chunk's snippet: a window around the earliest occurrence of any
  * matched term (a chunk head would cut passages deep in the chunk), or the
- * chunk head when no term occurs, as for zero-score leading chunks.
+ * chunk head when no term occurs, as for zero-score leading chunks. A term
+ * occurs as a substring or, as BM25 counted it, as a word with the same
+ * index term ("error" for the query term "errors").
  */
 function indexSnippetText(text: string, terms: string[]): string {
   const lower = text.toLowerCase();
@@ -957,15 +1021,41 @@ function indexSnippetText(text: string, terms: string[]): string {
       end = at + needle.length;
     }
   }
+  const stemmed = findFirstIndexTermMatch(text, terms);
+  if (stemmed && (start < 0 || stemmed.start < start)) {
+    start = stemmed.start;
+    end = stemmed.end;
+  }
   return start >= 0
     ? snippetTextAround(text, start, end)
     : truncateText(text, 900);
 }
 
 function truncateText(text: string, maxChars: number): string {
-  const normalized = normalizeText(text);
+  const normalized = collapseWhitespace(text);
   if (normalized.length <= maxChars) return normalized;
   return `${normalized.slice(0, Math.max(0, maxChars - 3)).trim()}...`;
+}
+
+/**
+ * Index of `term` in `lower` as a whole word: not preceded or followed by a
+ * letter or digit (Unicode-aware). Terms with Han, Kana, or Hangul characters
+ * use plain indexOf, because CJK text has no word boundaries.
+ */
+function indexOfWholeTerm(lower: string, term: string): number {
+  if (!term) return -1;
+  if (
+    /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(
+      term,
+    )
+  )
+    return lower.indexOf(term);
+  const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  // A term ending in a letter may take an English plural ending (s or es).
+  const plural = /\p{L}$/u.test(term) ? "(?:s|es)?" : "";
+  return lower.search(
+    new RegExp(`(?<![\\p{L}\\p{N}])${escaped}${plural}(?![\\p{L}\\p{N}])`, "u"),
+  );
 }
 
 function findExactMatch(
@@ -982,7 +1072,7 @@ function findExactMatch(
   const lower = text.toLowerCase();
   const queryLower = query.toLowerCase();
   if (queryLower.length > 2) {
-    const phraseIndex = lower.indexOf(queryLower);
+    const phraseIndex = indexOfWholeTerm(lower, queryLower);
     if (phraseIndex >= 0) {
       return {
         start: phraseIndex,
@@ -994,7 +1084,7 @@ function findExactMatch(
     }
   }
   const hits = terms
-    .map((term) => ({ term, index: lower.indexOf(term) }))
+    .map((term) => ({ term, index: indexOfWholeTerm(lower, term) }))
     .filter((entry) => entry.index >= 0);
   if (!hits.length) return null;
   const requireAllTerms = terms.length <= 4;
@@ -1025,21 +1115,6 @@ function findExactMatchForQueryPlan(
     if (match) return match;
   }
   return null;
-}
-
-function matchMethodFromCandidate(
-  candidate: PaperContextCandidate,
-  semanticAllowed: boolean,
-): LibraryRetrieveMatchMethod {
-  if (
-    semanticAllowed &&
-    Number.isFinite(candidate.embeddingScore) &&
-    candidate.embeddingScore > 0 &&
-    candidate.embeddingScore >= candidate.bm25Score
-  ) {
-    return "semantic";
-  }
-  return "bm25";
 }
 
 function snippetChunkKey(snippet: LibraryRetrieveSnippet): string | null {
@@ -1162,8 +1237,8 @@ function snippetBasisForRecord(
   for (const snippet of snippets) {
     // A leading passage was served because nothing in the paper matched.
     if (snippet.leadingPassage) continue;
-    if (snippet.matchMethod === "semantic") {
-      basis.add("semantic");
+    if (snippet.sourceKind === "abstract") {
+      basis.add("abstract");
     } else {
       basis.add("chunk_text");
     }
@@ -1180,10 +1255,6 @@ function paperMatchStatus(params: {
   const hasMetadata = basis.has("metadata") || basis.has("abstract");
   const hasIndexed = basis.has("indexed_text");
   const hasChunk = basis.has("chunk_text");
-  const hasSemantic = basis.has("semantic");
-  if (hasSemantic && !hasMetadata && !hasIndexed && !hasChunk) {
-    return "semantic_only";
-  }
   if (hasChunk && (hasMetadata || hasIndexed || snippetCount > 1)) {
     return "strong";
   }
@@ -1191,7 +1262,6 @@ function paperMatchStatus(params: {
   if (hasIndexed && !hasChunk && !hasMetadata) return "mentions_only";
   if (hasChunk || hasIndexed || record.metadataScore >= 7) return "possible";
   if (record.metadataScore > 0) return "weak";
-  if (hasSemantic) return "semantic_only";
   return "not_enough_evidence";
 }
 
@@ -1203,10 +1273,173 @@ function paperMatchConfidence(
   return "low";
 }
 
+/**
+ * Snippet slots per paper, in rank order: one for every full-text paper
+ * while the cap lasts, then one for each of the `abstractPapers` abstract-only
+ * papers, then the full-text papers topped up in rank order to each paper's
+ * own count. An abstract passage so never takes a full-text paper's first
+ * slot, but comes before any full-text paper's second.
+ */
+function allocateSnippetSlots(
+  available: readonly number[],
+  maxTotal: number,
+  abstractPapers = 0,
+): { slots: number[]; abstractSlots: number } {
+  const slots = available.map(() => 0);
+  let left = Math.max(0, maxTotal);
+  for (let index = 0; index < available.length && left > 0; index += 1) {
+    if (available[index] <= 0) continue;
+    slots[index] = 1;
+    left -= 1;
+  }
+  const abstractSlots = Math.min(left, Math.max(0, abstractPapers));
+  left -= abstractSlots;
+  for (let index = 0; index < available.length && left > 0; index += 1) {
+    const extra = Math.min(left, available[index] - slots[index]);
+    if (extra <= 0) continue;
+    slots[index] += extra;
+    left -= extra;
+  }
+  return { slots, abstractSlots };
+}
+
+/**
+ * The passage a paper without full text gets from its abstract: in verify
+ * mode only when the abstract holds an exact match (the same test a body
+ * chunk passes), otherwise when the abstract holds at least two distinct query terms as whole
+ * tokens (one, if the plan has only one). It has no
+ * attachment, so it carries no quote anchor and is never body evidence.
+ */
+function buildAbstractSnippet(
+  record: ResourceRecord,
+  input: NormalizedLibraryRetrieveInput,
+): LibraryRetrieveSnippet | null {
+  const abstractText = record.abstractText;
+  if (record.paperContext || !abstractText) return null;
+  const lower = abstractText.toLowerCase();
+  // The exact match decides only in verify mode; elsewhere the whole-token
+  // rule below applies.
+  const exact = input.requireExact
+    ? findExactMatchForQueryPlan(abstractText, input.queryPlan)
+    : null;
+  let match: {
+    start: number;
+    end: number;
+    score: number;
+    reason: string;
+    matchedQueryVariant?: string;
+  } | null = exact;
+  if (!match && !input.requireExact) {
+    const planTerms = Array.from(
+      new Set(
+        input.queryPlan.lexicalTerms
+          .map((term) => term.toLowerCase())
+          .filter(Boolean),
+      ),
+    );
+    const abstractTokens = new Set(
+      tokenizeRetrievalText(abstractText, { filterStopwords: false }),
+    );
+    const hits = planTerms
+      .filter((term) => {
+        const termTokens = tokenizeRetrievalText(term, {
+          filterStopwords: false,
+        });
+        return (
+          termTokens.length > 0 &&
+          termTokens.every((token) => abstractTokens.has(token))
+        );
+      })
+      .map((term) => ({ term, index: indexOfWholeTerm(lower, term) }))
+      .filter((hit) => hit.index >= 0)
+      .sort((left, right) => left.index - right.index);
+    // One generic term is weak: ask for two distinct terms when the plan has two.
+    const needed = Math.min(2, planTerms.length);
+    if (hits.length > 0 && hits.length >= needed) {
+      match = {
+        start: hits[0].index,
+        end: hits[0].index + hits[0].term.length,
+        score: hits.length,
+        reason: `Abstract keyword match: ${hits
+          .slice(0, 5)
+          .map((hit) => hit.term)
+          .join(", ")}`,
+      };
+    }
+  }
+  if (!match) return null;
+  // Labels only: a no-PDF record has no attachment, so the reference names
+  // the parent item and no contextItemId reaches the passage.
+  const labelRef: PaperContextRef = {
+    itemId: record.target.itemId,
+    contextItemId: 0,
+    title: record.target.title,
+    firstCreator: record.target.firstCreator,
+    year: record.target.year,
+  };
+  const itemId = String(record.target.itemId);
+  return {
+    snippetId: `lr_${itemId}_abstract`,
+    itemId,
+    title: record.target.title,
+    citationLabel: formatPaperCitationLabel(labelRef),
+    sourceLabel: formatPaperSourceLabel(labelRef),
+    sourceKind: "abstract",
+    matchMethod: "metadata",
+    sectionLabel: "Abstract",
+    chunkKind: "abstract",
+    snippet:
+      abstractText.length <= 900
+        ? abstractText
+        : snippetTextAround(abstractText, match.start, match.end),
+    surroundingText: truncateText(abstractText, 1200),
+    score: Number((record.score + match.score).toFixed(3)),
+    whyMatched: `Abstract only (no PDF attachment): ${match.reason}`,
+    ...(match.matchedQueryVariant
+      ? { matchedQueryVariant: match.matchedQueryVariant }
+      : {}),
+  };
+}
+
+function lastNameOf(creator: EditableArticleCreator | undefined): string {
+  if (!creator) return "";
+  const lastName = collapseWhitespace(creator.lastName);
+  if (lastName) return lastName;
+  return collapseWhitespace(creator.name).split(" ").pop() || "";
+}
+
+/** Work group ids for the shortlisted records that share a work. */
+function workGroupsFor(
+  records: readonly ResourceRecord[],
+): Map<number, string> {
+  return groupPaperWorks(
+    records.map((record) => {
+      const creators = record.metadata?.creators || [];
+      const fields = record.metadata?.fields;
+      return {
+        itemId: record.target.itemId,
+        title: record.target.title,
+        firstCreatorLastName: lastNameOf(
+          creators.find((creator) => creator.creatorType === "author") ||
+            creators[0],
+        ),
+        year: record.target.year || fields?.date,
+        doi: fields?.DOI,
+        url: fields?.url,
+        extra: fields?.extra,
+      };
+    }),
+  );
+}
+
 function buildPaperMatches(params: {
   records: ResourceRecord[];
   snippets: LibraryRetrieveSnippet[];
   maxMatches: number;
+  /** Item ids of papers the snippet cap left without a passage. */
+  budgetCutItemIds?: ReadonlySet<string>;
+  /** Work group ids of the records that share a work with another record. */
+  workGroups?: ReadonlyMap<number, string>;
 }): LibraryRetrievePaperMatch[] {
   const snippetsByItem = new Map<string, LibraryRetrieveSnippet[]>();
   for (const snippet of params.snippets) {
@@ -1240,6 +1473,15 @@ function buildPaperMatches(params: {
       record.metadataScore > 0 ||
       record.quicksearchMatched;
     if (!hasEvidence) continue;
+    const budgetCut =
+      !snippets.length &&
+      Boolean(params.budgetCutItemIds?.has(String(record.target.itemId)));
+    const passageStatus: LibraryRetrievePaperMatch["passageStatus"] = budgetCut
+      ? "not_returned_budget"
+      : !snippets.length && !record.paperContext
+        ? "no_pdf_attachment"
+        : undefined;
+    const workGroupId = params.workGroups?.get(record.target.itemId);
     matches.push({
       itemId: String(record.target.itemId),
       title: record.target.title,
@@ -1250,8 +1492,8 @@ function buildPaperMatches(params: {
       matchedQueryVariants: matchedQueryVariants.size
         ? Array.from(matchedQueryVariants)
         : undefined,
-      whyMatched:
-        record.why.length || snippets.length
+      whyMatched: [
+        record.why.length || snippets.length || budgetCut
           ? [
               ...record.why.slice(0, 3),
               ...snippets.slice(0, 2).map((snippet) => snippet.whyMatched),
@@ -1259,6 +1501,14 @@ function buildPaperMatches(params: {
               .filter(Boolean)
               .join("; ")
           : "Shortlisted but no direct evidence was found at this retrieval depth",
+        budgetCut
+          ? "Not returned because the passage budget was full; this is not evidence of absence"
+          : "",
+      ]
+        .filter(Boolean)
+        .join("; "),
+      ...(passageStatus ? { passageStatus } : {}),
+      ...(workGroupId ? { workGroupId } : {}),
     });
   }
   return matches
@@ -1267,8 +1517,7 @@ function buildPaperMatches(params: {
         strong: 5,
         possible: 4,
         weak: 3,
-        mentions_only: 2,
-        semantic_only: 1,
+        mentions_only: 1,
         not_enough_evidence: 0,
       };
       const delta = rank[right.matchStatus] - rank[left.matchStatus];
@@ -1291,13 +1540,9 @@ function buildFrontier(params: {
   const unresolved = params.paperMatches.filter(
     (match) =>
       match.basis.length > 0 &&
-      [
-        "possible",
-        "weak",
-        "mentions_only",
-        "semantic_only",
-        "not_enough_evidence",
-      ].includes(match.matchStatus),
+      ["possible", "weak", "mentions_only", "not_enough_evidence"].includes(
+        match.matchStatus,
+      ),
   );
   const needsSnippetExpansion = unresolved
     .filter((match) => match.returnedSnippetCount === 0)
@@ -1370,6 +1615,8 @@ function buildReadStrategyDiagnostics(params: {
   candidateRecords: ResourceRecord[];
   snippets: LibraryRetrieveSnippet[];
   frontier: LibraryRetrieveFrontier;
+  /** Item ids of papers the snippet cap left without a passage. */
+  budgetCutItemIds?: ReadonlySet<string>;
 }): LibraryChatReadStrategyDiagnostics {
   const plannedRecords = params.candidateRecords;
   const snippetItemIds = new Set(
@@ -1386,6 +1633,12 @@ function buildReadStrategyDiagnostics(params: {
   const unreadableReasons: string[] = [];
   for (const record of plannedRecords) {
     const itemId = String(record.target.itemId);
+    if (params.budgetCutItemIds?.has(itemId)) {
+      unreadableReasons.push(
+        `${itemId}: not returned because the passage budget was full`,
+      );
+      continue;
+    }
     if (!record.paperContext) {
       unreadableReasons.push(`${itemId}: no full-text attachment available`);
       continue;
@@ -1459,13 +1712,9 @@ function buildAnswerContract(params: {
     params.snippetCapHit ||
     params.snippetPapersExpanded <
       params.paperMatches.filter((match) =>
-        [
-          "strong",
-          "possible",
-          "weak",
-          "mentions_only",
-          "semantic_only",
-        ].includes(match.matchStatus),
+        ["strong", "possible", "weak", "mentions_only"].includes(
+          match.matchStatus,
+        ),
       ).length
       ? "sampled"
       : "expanded";
@@ -1492,14 +1741,7 @@ function buildAnswerContract(params: {
     unsafeClaims.push("Do not claim all full-text-only matches were found.");
   } else {
     unsafeClaims.push(
-      "Do not make full-text presence or absence claims from this result.",
-    );
-  }
-  if (
-    params.paperMatches.some((match) => match.matchStatus === "semantic_only")
-  ) {
-    unsafeClaims.push(
-      "Do not count semantic-only matches as verified without metadata, abstract, indexed-text, or chunk-text support.",
+      "Do not make full-text presence or absence claims from this result; a title or author lookup with library_search can show that a paper is absent from the library.",
     );
   }
   if (snippetCoverage === "sampled") {
@@ -1548,49 +1790,8 @@ export class LibraryRetrieveService {
     private readonly probeReformulator: typeof generateRetrievalProbeReformulation = generateRetrievalProbeReformulation,
     private readonly triage: typeof triageCandidatesWithModel = triageCandidatesWithModel,
     private readonly textIndex: LibraryTextIndexFacade = libraryTextIndex,
-    private readonly queryEmbedder: LibraryQueryEmbedder = defaultQueryEmbedder,
     private readonly options: LibraryRetrieveServiceOptions = {},
   ) {}
-
-  /**
-   * One query embedding per distinct semantic query text for the whole
-   * retrieve, instead of one per paper inside the candidate builder. Returns
-   * undefined when semantic retrieval is off, so no embedding is ever spent.
-   * A failed or empty embedding resolves to `[]`, which the builder reads as
-   * "rank without embeddings" — the same outcome as its own per-paper failure,
-   * without retrying the provider for every paper.
-   */
-  private createQueryEmbeddingMemo(
-    input: NormalizedLibraryRetrieveInput,
-    signal?: AbortSignal,
-  ): QueryEmbeddingMemo | undefined {
-    if (!input.methods.includes("semantic")) return undefined;
-    let enabled = false;
-    try {
-      enabled = this.queryEmbedder.isEnabled();
-    } catch {
-      enabled = false;
-    }
-    if (!enabled) return undefined;
-    const memo = new Map<string, Promise<number[]>>();
-    return (text) => {
-      let pending = memo.get(text);
-      if (!pending) {
-        pending = this.queryEmbedder
-          .embed(text, signal)
-          .then((vector) => (Array.isArray(vector) ? vector : []))
-          .catch((error) => {
-            appLogger.warn(
-              "Query embedding failed; ranking without embeddings:",
-              error,
-            );
-            return [];
-          });
-        memo.set(text, pending);
-      }
-      return pending;
-    };
-  }
 
   /**
    * Runs the query planner. While the index serves this retrieve (index on,
@@ -1718,9 +1919,6 @@ export class LibraryRetrieveService {
       explicitPaperScope: Boolean(scope.explicitItemIds.length),
     });
     input = applyReadStrategyBudgets(input, readStrategyBase, scope);
-    // Later input rebuilds (probe rounds) keep `methods`, so one memo serves
-    // every paper; it is keyed by the exact text the builder would embed.
-    const embedQuery = this.createQueryEmbeddingMemo(input, params.signal);
     warnings.push(...scope.warnings);
     const metadataComplete = scope.totalItems <= scope.items.length;
     if (scope.totalItems > scope.items.length) {
@@ -1978,7 +2176,13 @@ export class LibraryRetrieveService {
       if (right.score !== left.score) return right.score - left.score;
       if (left.paperContext && !right.paperContext) return -1;
       if (!left.paperContext && right.paperContext) return 1;
-      return left.target.title.localeCompare(right.target.title);
+      // Neutral, deterministic ties: raw lexical strength, then library id.
+      // Never the title: alphabetical order is not relevance and would favor
+      // some papers on every tied query.
+      if (right.bm25Score !== left.bm25Score) {
+        return right.bm25Score - left.bm25Score;
+      }
+      return left.target.itemId - right.target.itemId;
     });
 
     const matchedRecords = sorted.filter(recordMatchedQuery);
@@ -2160,6 +2364,7 @@ export class LibraryRetrieveService {
     }
 
     const snippets: LibraryRetrieveSnippet[] = [];
+    const budgetCutItemIds = new Set<string>();
     let snippetPapersExpanded = 0;
     let evidencePapers = 0;
     let fallbackRead = 0;
@@ -2183,10 +2388,19 @@ export class LibraryRetrieveService {
         Boolean(indexResult) &&
         input.depth === "evidence" &&
         !input.requireExact;
+      // Every paper read keeps at least one snippet, so reading stops once
+      // as many papers returned one as the cap allows; the rest are cut by
+      // the budget, not by their content.
+      const readPapers: Array<{
+        record: ResourceRecord;
+        paperSnippets: LibraryRetrieveSnippet[];
+      }> = [];
       for (const record of fullTextRecords) {
-        if (snippets.length >= input.maxTotalSnippets) break;
-        const remaining = input.maxTotalSnippets - snippets.length;
-        const maxSnippets = Math.min(input.perPaperTopK, remaining);
+        if (readPapers.length >= input.maxTotalSnippets) {
+          budgetCutItemIds.add(String(record.target.itemId));
+          continue;
+        }
+        const maxSnippets = input.perPaperTopK;
         let paperSnippets: LibraryRetrieveSnippet[];
         if (useIndexSnippets && record.indexed && record.paperContext) {
           const queryOverride =
@@ -2242,7 +2456,6 @@ export class LibraryRetrieveService {
                   triagePerPaperQueries?.[String(record.target.itemId)],
                 apiBase: params.apiBase,
                 apiKey: params.apiKey,
-                embedQuery,
                 methodsUsed,
                 warnings,
               }),
@@ -2252,13 +2465,44 @@ export class LibraryRetrieveService {
         if (!record.queryState.has("content_loaded")) continue;
         snippetPapersExpanded += 1;
         record.resourceState.add("text_indexed");
-        if (paperSnippets.length) {
-          record.queryState.add("snippet_returned");
-          evidencePapers += 1;
-          snippets.push(...paperSnippets);
-        }
+        if (paperSnippets.length) readPapers.push({ record, paperSnippets });
       }
-      if (input.requireExact && snippets.length === 0) {
+      // Papers without full text answer from their abstract: one passage
+      // each, in rank order, outside the full-text paper count.
+      const abstractPapers = input.methods.includes("abstract")
+        ? candidateRecords.flatMap((record) => {
+            const snippet = buildAbstractSnippet(record, input);
+            return snippet ? [{ record, snippet }] : [];
+          })
+        : [];
+      const { slots, abstractSlots } = allocateSnippetSlots(
+        readPapers.map((paper) => paper.paperSnippets.length),
+        input.maxTotalSnippets,
+        abstractPapers.length,
+      );
+      abstractPapers.forEach(({ record, snippet }, index) => {
+        if (index >= abstractSlots) {
+          budgetCutItemIds.add(String(record.target.itemId));
+          return;
+        }
+        record.queryState.add("snippet_returned");
+        if (snippet.matchedQueryVariant)
+          record.matchedQueryVariants.add(snippet.matchedQueryVariant);
+        snippets.push(snippet);
+      });
+      readPapers.forEach(({ record, paperSnippets }, index) => {
+        // Invariant: reading stopped at maxTotalSnippets papers and each read
+        // paper holds at least one snippet, so every one gets a first slot
+        // (allocateSnippetSlots) and `kept` is never empty.
+        const kept = paperSnippets.slice(0, slots[index]);
+        record.queryState.add("snippet_returned");
+        evidencePapers += 1;
+        snippets.push(...kept);
+      });
+      if (
+        input.requireExact &&
+        !snippets.some((snippet) => snippet.sourceKind !== "abstract")
+      ) {
         warnings.push(
           "Verify mode found no exact passage snippets in the searched full-text candidates.",
         );
@@ -2319,10 +2563,18 @@ export class LibraryRetrieveService {
       ),
     );
     evidencePapers = snippetPaperKeys.size;
+    const workGroups = workGroupsFor(candidateRecords);
+    const evidenceWorks = new Set(
+      dedupedSnippets.map(
+        (snippet) => workGroups.get(Number(snippet.itemId)) || snippet.itemId,
+      ),
+    ).size;
     const paperMatches = buildPaperMatches({
       records: candidateRecords,
       snippets: dedupedSnippets,
       maxMatches: input.maxCandidatePapers,
+      budgetCutItemIds,
+      workGroups,
     });
     const snippetCapHit = dedupedSnippets.length >= input.maxTotalSnippets;
     const frontier = buildFrontier({
@@ -2339,6 +2591,7 @@ export class LibraryRetrieveService {
       candidateRecords,
       snippets: dedupedSnippets,
       frontier,
+      budgetCutItemIds,
     });
     const answerContract = buildAnswerContract({
       input,
@@ -2421,6 +2674,7 @@ export class LibraryRetrieveService {
           fullTextSearched: snippetPapersExpanded,
           snippetsReturned: dedupedSnippets.length,
           evidencePapers,
+          evidenceWorks,
           deepReadPapers: readStrategy.papersBodyRead,
         },
       },
@@ -2607,6 +2861,7 @@ export class LibraryRetrieveService {
           hit.text,
           hit.matchedTerms.length ? hit.matchedTerms : params.fallbackTerms,
         ),
+        quoteSource: hit.text,
         surroundingText: truncateText(hit.text, 1200),
         score: Number(
           (params.record.score + hit.evidenceScore * 10).toFixed(3),
@@ -2640,11 +2895,19 @@ export class LibraryRetrieveService {
         records.length,
         avgChunkLength || 1,
       );
-      const hits = queryPlan.lexicalTerms.filter((term) => stats.tf[term]);
+      // The corpus is keyed by index terms; one hit per index term, shown
+      // by its first surface term ("errors" and "error" are one hit).
+      const hitsByIndexTerm = new Map<string, string>();
+      for (const term of queryPlan.lexicalTerms) {
+        const indexTerm = toRetrievalIndexTerm(term);
+        if (stats.tf[indexTerm] && !hitsByIndexTerm.has(indexTerm))
+          hitsByIndexTerm.set(indexTerm, term);
+      }
+      const hits = [...hitsByIndexTerm.values()];
       record.bm25TermHits = hits.length;
       const distinctiveCeiling = Math.max(1, Math.floor(records.length / 2));
-      record.bm25DistinctiveHits = hits.filter(
-        (term) => (docFreq[term] || 0) <= distinctiveCeiling,
+      record.bm25DistinctiveHits = [...hitsByIndexTerm.keys()].filter(
+        (indexTerm) => (docFreq[indexTerm] || 0) <= distinctiveCeiling,
       ).length;
       if (recordBm25Matched(record)) {
         // The "abstract " prefix keeps recordHasAbstractMatch attributing
@@ -2662,8 +2925,8 @@ export class LibraryRetrieveService {
     for (const target of scope.items.slice(0, 20)) {
       if (withAbstract.length >= 3) break;
       const indexed = snapshot?.itemById.get(target.itemId);
-      const abstract = normalizeText(indexed?.abstractNote).slice(0, 240);
-      const sample = [normalizeText(target.title), abstract]
+      const abstract = collapseWhitespace(indexed?.abstractNote).slice(0, 240);
+      const sample = [collapseWhitespace(target.title), abstract]
         .filter(Boolean)
         .join("\n");
       if (!sample) continue;
@@ -2718,13 +2981,13 @@ export class LibraryRetrieveService {
     const includeAutomatic = explicitScope.includeAutomaticTags === true;
     const seenExplicitTags = new Set<string>();
     for (const name of explicitScope.tagNames || []) {
-      const normalizedName = normalizeText(name).toLowerCase();
+      const normalizedName = collapseWhitespace(name).toLowerCase();
       if (!normalizedName || seenExplicitTags.has(`tag:${normalizedName}`)) {
         continue;
       }
       seenExplicitTags.add(`tag:${normalizedName}`);
       explicitTagContexts.push({
-        name: normalizeText(name),
+        name: collapseWhitespace(name),
         normalizedName,
         libraryID,
         includeAutomatic,
@@ -2858,8 +3121,8 @@ export class LibraryRetrieveService {
         this.zoteroGateway.getItem(target.itemId),
       );
       const abstractText =
-        normalizeText(metadata?.fields.abstractNote) ||
-        normalizeText(
+        collapseWhitespace(metadata?.fields.abstractNote) ||
+        collapseWhitespace(
           (metadata?.fields as Record<string, string> | undefined)
             ?.abstractNote,
         );
@@ -3006,8 +3269,6 @@ export class LibraryRetrieveService {
     queryOverride?: string;
     apiBase?: string;
     apiKey?: string;
-    /** Shared query embedding for this retrieve; absent when semantic is off. */
-    embedQuery?: QueryEmbeddingMemo;
     methodsUsed: Set<LibraryRetrieveMethod>;
     warnings: string[];
   }): Promise<LibraryRetrieveSnippet[]> {
@@ -3066,15 +3327,6 @@ export class LibraryRetrieveService {
         params.input,
         params.queryOverride,
       );
-      // The builder embeds `semanticQuery || question`; embed that same text.
-      const semanticText = paperQueryPlan.semanticQuery || retrievalQuestion;
-      const precomputedQueryEmbedding =
-        params.embedQuery && semanticText.trim()
-          ? await params.embedQuery(semanticText)
-          : undefined;
-      const sharedEmbedding = precomputedQueryEmbedding
-        ? { precomputedQueryEmbedding }
-        : {};
       const candidates = await this.candidateBuilder(
         paperContext,
         pdfContext,
@@ -3082,16 +3334,12 @@ export class LibraryRetrieveService {
         {
           apiBase: params.apiBase,
           apiKey: params.apiKey,
-          disableEmbeddings: !params.input.methods.includes("semantic"),
           queryPlan: paperQueryPlan,
-          ...sharedEmbedding,
         },
         {
           topK: candidateTopK,
           mode: "evidence",
-          disableEmbeddings: !params.input.methods.includes("semantic"),
           queryPlan: paperQueryPlan,
-          ...sharedEmbedding,
         },
       ).then((rows) =>
         params.preferBodyEvidence
@@ -3111,11 +3359,7 @@ export class LibraryRetrieveService {
       );
       const admitCandidate = (candidate: PaperContextCandidate): boolean => {
         if (snippets.length >= params.maxSnippets) return false;
-        const matchMethod = matchMethodFromCandidate(
-          candidate,
-          params.input.methods.includes("semantic"),
-        );
-        if (matchMethod === "semantic") params.methodsUsed.add("semantic");
+        const matchMethod = "bm25";
         const key = candidateChunkKey(candidate);
         if (seenChunks.has(key)) return false;
         seenChunks.add(key);
@@ -3139,6 +3383,7 @@ export class LibraryRetrieveService {
           ),
           chunkKind: candidate.chunkKind,
           snippet: truncateText(candidate.chunkText, 900),
+          quoteSource: candidate.chunkText,
           surroundingText: truncateText(candidate.chunkText, 1200),
           score: Number(
             (params.record.score + candidate.evidenceScore * 10).toFixed(3),
@@ -3152,9 +3397,7 @@ export class LibraryRetrieveService {
               }
             : {
                 whyMatched:
-                  matchMethod === "semantic"
-                    ? "Semantic retrieval ranked this passage highly"
-                    : "Full-text BM25 retrieval ranked this passage highly",
+                  "Full-text BM25 retrieval ranked this passage highly",
               }),
         });
         return true;
@@ -3205,12 +3448,13 @@ export class LibraryRetrieveService {
   }): LibraryRetrieveSnippet[] {
     const snippets: LibraryRetrieveSnippet[] = [];
     const chunkMeta = params.pdfContext.chunkMeta || [];
+    // Walk every chunk (bounded by the paper's chunk count, ~77 on average):
+    // stopping at the first maxSnippets matches would keep the earliest, not
+    // the strongest, ones.
     for (let index = 0; index < params.pdfContext.chunks.length; index += 1) {
-      if (snippets.length >= params.maxSnippets) break;
       const chunk = params.pdfContext.chunks[index] || "";
       const match = findExactMatchForQueryPlan(chunk, params.queryPlan);
       if (!match) continue;
-      params.record.matchedQueryVariants.add(match.matchedQueryVariant);
       const meta = chunkMeta[index];
       snippets.push({
         snippetId: `lr_${params.paperContext.itemId}_${params.paperContext.contextItemId}_${index}_exact`,
@@ -3231,13 +3475,21 @@ export class LibraryRetrieveService {
         charStart: match.start,
         charEnd: match.end,
         snippet: snippetTextAround(chunk, match.start, match.end),
+        quoteSource: chunk,
         surroundingText: truncateText(chunk, 1200),
         score: Number((params.record.score + match.score).toFixed(3)),
         whyMatched: match.reason,
         matchedQueryVariant: match.matchedQueryVariant,
       });
     }
-    return snippets.sort((left, right) => right.score - left.score);
+    // Stable sort: equal scores keep document order (earlier chunk first).
+    const top = snippets
+      .sort((left, right) => right.score - left.score)
+      .slice(0, Math.max(0, params.maxSnippets));
+    for (const snippet of top) {
+      params.record.matchedQueryVariants.add(snippet.matchedQueryVariant!);
+    }
+    return top;
   }
 
   private dedupeAndRankSnippets(

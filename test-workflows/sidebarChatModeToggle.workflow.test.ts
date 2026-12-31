@@ -11,6 +11,10 @@
  * history menu does: each mode returns to the conversation it last showed.
  */
 import { assert } from "chai";
+import {
+  checkChatPagePush,
+  checkSelectedTabInsets,
+} from "./helpers/chatModePagePush";
 import { getReaderContextPanelForTab } from "../src/modules/contextPanel/readerPopupPanelRouting";
 import type {
   WorkflowTestApi,
@@ -18,7 +22,6 @@ import type {
   WorkflowTestFixture,
   WorkflowTestNoteFixture,
 } from "../src/modules/contextPanel/workflowTestTypes";
-import { sendMouseEvent } from "./helpers/pointerEvent";
 
 type Tab = "paper" | "library";
 
@@ -29,13 +32,29 @@ const LAYOUT_PREF = `${PREF_PREFIX}.sidebarLayout`;
 const HEADER_BUTTONS = [
   "#llm-history-new",
   "#llm-history-toggle",
-  "#llm-codex-system-toggle",
-  "#llm-claude-system-toggle",
   "#llm-popout",
   "#llm-settings",
   "#llm-export",
   "#llm-clear",
 ];
+
+/** The buttons the Stacked row folds into More when the pane is narrow. */
+const FOLDABLE_BUTTONS = ["#llm-settings", "#llm-export", "#llm-clear"];
+
+/** The buttons only the Stacked row's tight stage folds into More. */
+const TIGHT_FOLDED_BUTTONS = ["#llm-task-progress-toggle", "#llm-popout"];
+
+/** True when the Stacked row has folded this button away into More. */
+function foldedAway(section: HTMLElement, selector: string): boolean {
+  const fit = section.querySelector<HTMLElement>(".llm-header-nav-row")?.dataset
+    .fit;
+  return Boolean(
+    fit &&
+    (((fit === "menu" || fit === "tight") &&
+      FOLDABLE_BUTTONS.includes(selector)) ||
+      (fit === "tight" && TIGHT_FOLDED_BUTTONS.includes(selector))),
+  );
+}
 
 function getWorkflowTestApi(): WorkflowTestApi {
   const api = (Zotero as any).LLMForZotero?.api?.workflowTest;
@@ -260,7 +279,7 @@ describe("workflow: sidebar chat mode toggle", function () {
 
     /** A native mouse move: real hover, :hover and pointer events. */
     function movePointer(x: number, y: number) {
-      sendMouseEvent(win, "mousemove", x, y, 0, 0, 0);
+      win.windowUtils.sendMouseEvent("mousemove", x, y, 0, 0, 0);
     }
 
     function hover(element: Element) {
@@ -273,8 +292,8 @@ describe("workflow: sidebar chat mode toggle", function () {
       const rect = element.getBoundingClientRect();
       const x = rect.left + rect.width / 2;
       const y = rect.top + rect.height / 2;
-      sendMouseEvent(win, "mousedown", x, y, 0, 1, 0);
-      sendMouseEvent(win, "mouseup", x, y, 0, 1, 0);
+      win.windowUtils.sendMouseEvent("mousedown", x, y, 0, 1, 0);
+      win.windowUtils.sendMouseEvent("mouseup", x, y, 0, 1, 0);
     }
 
     /** Rest the pointer on the chat, well clear of the chip's column. */
@@ -353,8 +372,21 @@ describe("workflow: sidebar chat mode toggle", function () {
       const libraryTab = toggleRow!.querySelector<HTMLElement>(
         "#llm-library-chat-tab",
       )!;
-      assert.equal(paperTab.textContent!.trim(), "Paper chat");
-      assert.equal(libraryTab.textContent!.trim(), "Library chat");
+      const paperActive = paperTab.getAttribute("aria-pressed") === "true";
+      assert.equal(
+        paperTab.textContent!.trim(),
+        paperActive ? "Paper chat" : "Paper",
+      );
+      assert.equal(
+        libraryTab.textContent!.trim(),
+        paperActive ? "Library" : "Library chat",
+      );
+      assert.equal(paperTab.getAttribute("aria-label"), "Paper chat");
+      assert.equal(libraryTab.getAttribute("aria-label"), "Library chat");
+      assert.equal(
+        toggleRow!.querySelector(".llm-chat-mode-thumb")?.parentElement,
+        paperActive ? paperTab : libraryTab,
+      );
       const tabsRect = toggleRow!
         .querySelector(".llm-header-mode-tabs")!
         .getBoundingClientRect();
@@ -364,23 +396,14 @@ describe("workflow: sidebar chat mode toggle", function () {
         1,
         "the toggle is centered",
       );
-      assert.closeTo(
-        paperTab.getBoundingClientRect().width,
-        libraryTab.getBoundingClientRect().width,
-        12,
-        "the two tabs are balanced",
-      );
       for (const tab of [paperTab, libraryTab]) {
         assert.isAtLeast(tab.getBoundingClientRect().width, 63.5);
       }
 
-      // New chat, history, divider, Codex, Claude; then the panel actions.
+      // New chat and history; then the panel actions.
       const order = [
         "#llm-history-new",
         "#llm-history-toggle",
-        ".llm-header-runtime-divider",
-        "#llm-codex-system-toggle",
-        "#llm-claude-system-toggle",
         "#llm-popout",
         "#llm-settings",
         "#llm-export",
@@ -402,21 +425,7 @@ describe("workflow: sidebar chat mode toggle", function () {
           `${order[index].selector} follows ${order[index - 1].selector}`,
         );
       }
-      assert.isAtLeast(
-        order[2].rect.left,
-        order[1].rect.right,
-        "the divider clears the history button",
-      );
-      assert.isAtLeast(
-        order[3].rect.left,
-        order[2].rect.right,
-        "the runtime systems clear the divider",
-      );
-      const divider = order[2].rect;
-      assert.closeTo(divider.width, 1, 0.5, "the divider is a thin rule");
-      assert.closeTo(divider.height, 16, 0.5);
       for (const { selector, rect } of order) {
-        if (selector === ".llm-header-runtime-divider") continue;
         assert.closeTo(
           rect.top + rect.height / 2,
           order[0].rect.top + order[0].rect.height / 2,
@@ -456,23 +465,20 @@ describe("workflow: sidebar chat mode toggle", function () {
       const chipRect = capsule.getBoundingClientRect();
       assert.isAbove(chipRect.width, 0, "Stacked shows the chip");
       assert.closeTo(chipRect.height, 22, 0.5);
-      assert.equal(
-        section
-          .querySelector(".llm-header-runtime-divider")!
-          .getBoundingClientRect().width,
-        0,
-        "the chip takes the divider's place",
-      );
+      const capsuleRect = section
+        .querySelector(".llm-header-runtime-controls")!
+        .getBoundingClientRect();
+      assert.closeTo(capsuleRect.height, 26, 0.5, "the capsule is 26px high");
       const order = [
         "#llm-history-new",
         "#llm-history-toggle",
         "#llm-mode-capsule",
-        "#llm-codex-system-toggle",
-        "#llm-claude-system-toggle",
-        "#llm-popout",
-        "#llm-settings",
-        "#llm-export",
-        "#llm-clear",
+        // The tight stage folds Open in window into More too.
+        ...(navRow.dataset.fit === "tight" ? [] : ["#llm-popout"]),
+        // Narrow panes fold these three into More.
+        ...(navRow.dataset.fit === "menu" || navRow.dataset.fit === "tight"
+          ? ["#llm-header-more"]
+          : FOLDABLE_BUTTONS),
       ].map((selector) => {
         const element = navRow.querySelector<HTMLElement>(selector);
         assert.isOk(element, `${selector} sits in the one header row`);
@@ -494,15 +500,17 @@ describe("workflow: sidebar chat mode toggle", function () {
           `${order[index].selector} shares the row's line`,
         );
       }
-      // 4px between history and the chip, and between the chip and Codex.
-      const [, history, chip, codex] = order.map((entry) => entry.rect);
-      assert.closeTo(chip.left - history.right, 4, 0.6, "history to chip");
-      const compression = Number(
-        navRow.style.getPropertyValue("--llm-runtime-compression") || 0,
+      // The chip sits inside the capsule after 2px of padding. The capsule
+      // sits exactly 10px (8px below full) after history.
+      const [, history, chip] = order.map((entry) => entry.rect);
+      const leastGap = navRow.dataset.fit === "full" ? 10 : 8;
+      assert.closeTo(
+        capsuleRect.left - history.right,
+        leastGap,
+        0.6,
+        "history to capsule",
       );
-      if (compression === 0) {
-        assert.closeTo(codex.left - chip.right, 4, 0.6, "chip to Codex");
-      }
+      assert.closeTo(chip.left - capsuleRect.left, 2, 0.6, "capsule padding");
       for (const selector of HEADER_BUTTONS) {
         const rect = section.querySelector(selector)!.getBoundingClientRect();
         assert.isFalse(
@@ -539,6 +547,7 @@ describe("workflow: sidebar chat mode toggle", function () {
         .getBoundingClientRect();
       assert.isAbove(track.bottom, navRow.bottom, "it reaches over the chat");
       for (const selector of HEADER_BUTTONS) {
+        if (foldedAway(section, selector)) continue;
         const rect = section.querySelector(selector)!.getBoundingClientRect();
         assert.isAbove(rect.width, 0, `${selector} is visible`);
         assert.isFalse(
@@ -621,22 +630,28 @@ describe("workflow: sidebar chat mode toggle", function () {
         "the header divider spans the whole panel",
       );
 
-      clickTab(root, "#llm-library-chat-tab");
+      await checkChatPagePush(root, "left", () =>
+        clickTab(root, "#llm-library-chat-tab"),
+      );
       await until(
         () => root.dataset.conversationKind === "global",
         "Library chat opens",
       );
       assertActiveTab(root, "library");
+      await checkSelectedTabInsets(root.querySelector("#llm-chat-mode-tabs")!);
       // The hidden chip follows too, ready for a switch to Stacked.
       assertChipShows(section, "library");
       assertToggleAndActionRows(section);
 
-      clickTab(root, "#llm-paper-chat-tab");
+      await checkChatPagePush(root, "right", () =>
+        clickTab(root, "#llm-paper-chat-tab"),
+      );
       await until(
         () => root.dataset.conversationKind === "paper",
         "Paper chat returns",
       );
       assertActiveTab(root, "paper");
+      await checkSelectedTabInsets(root.querySelector("#llm-chat-mode-tabs")!);
       assertChipShows(section, "paper");
     });
 
@@ -749,7 +764,7 @@ describe("workflow: sidebar chat mode toggle", function () {
         return { top: row.top - chip.top, left: row.left - chip.left };
       };
       const libraryRow = rowOffset();
-      clickOn(library);
+      await checkChatPagePush(root, "left", () => clickOn(library));
       await until(
         () => root.dataset.conversationKind === "global",
         "Library chat opens from the chip",
@@ -793,7 +808,9 @@ describe("workflow: sidebar chat mode toggle", function () {
       await until(() => capsule.dataset.expanded === "true", "hover reopens");
       await settleMotion();
       assertOpenSwitch(section, ["library", "paper"]);
-      clickOn(optionOf(section, "paper"));
+      await checkChatPagePush(root, "right", () =>
+        clickOn(optionOf(section, "paper")),
+      );
       await until(
         () => root.dataset.conversationKind === "paper",
         "Paper chat returns from the chip",
@@ -1191,22 +1208,19 @@ describe("workflow: sidebar chat mode toggle", function () {
       return width;
     }
 
-    it("keeps a note session's chip static", async function () {
+    it("an open note's chip switches like a paper's", async function () {
       note = await api.createItemNoteFixture({
         title: "Sidebar Chip Note Parent",
         pdfTitle: "Sidebar Chip Note PDF",
-        noteHtml: "<p>A note for the static chip.</p>",
+        noteHtml: "<p>A note for the mode chip.</p>",
       });
       const width = await normalChipWidth(note.parentItemId);
       const panel = await api.renderPanelForItem(note.noteItemId);
       const root = getPanelRoot(panel.panelId);
-      const before = await api.getDiagnostics(panel.panelId);
-      assertStatic(root, "Note chat");
+      assert.equal(chipOf(root).dataset.static, "false");
       assertFits(root, width);
-      await Zotero.Promise.delay(300);
-      const after = await api.getDiagnostics(panel.panelId);
-      assert.equal(after.conversationKey, before.conversationKey);
-      assert.equal(after.conversationKind, before.conversationKind);
+      const library = await api.togglePanelConversationMode(panel.panelId);
+      assert.equal(library.conversationKind, "global");
     });
 
     it("keeps the WebChat chip static, showing its site and connection dot", async function () {

@@ -1,3 +1,8 @@
+import { t } from "../../../../utils/i18n";
+import {
+  usesExternalTurnHost,
+  type RuntimeConversationSystem,
+} from "../../../../core/conversations/conversationSystems";
 import { scheduleChatContentScroll } from "../../chatScrollSnapshots";
 import type { AgentSkill } from "../../../../agent/skills/skillLoader";
 import { getAgentApi, initAgentSubsystem } from "../../../../agent";
@@ -33,10 +38,6 @@ import {
   isPagedLibraryActionForMode,
   buildCommandDefaultInput,
 } from "./actionCommandParams";
-export {
-  isPagedLibraryActionForMode,
-  shouldExecuteAgentActionImmediatelyFromSlash,
-} from "./actionCommandParams";
 import {
   activateCommandRowState,
   clearCommandRowState,
@@ -45,19 +46,17 @@ import {
   createActionCommandLifecycle,
   type ActionCommandLifecycle,
 } from "./actionCommandLifecycle";
-export {
-  attachActionCompletionEscapeDismissal,
-  getPagedReviewTransitionText,
-  isPagedReviewNavigationResolution,
-  renderActionCompletionCard,
-  renderActionTransitionCard,
-} from "./actionCommandLifecycle";
 import { runAgentActionWithLifecycle } from "./actionExecutionRunner";
 import {
   renderAgentActionsInSlashMenu as renderAgentActionsSlashSection,
   renderSkillsInSlashMenu as renderSkillsSlashSection,
   type ActionCommandSlashMenuContext,
 } from "./actionCommandSlashMenu";
+import {
+  SIDE_QUESTION_COMMAND,
+  SIDE_QUESTION_SLASH_ITEM_ID,
+  syncSideChatSlashItem,
+} from "../../sideChatSlashItem";
 
 type StatusLevel = "ready" | "warning" | "error";
 type ActionPickerItem = {
@@ -96,9 +95,9 @@ type ActionCommandControllerDeps = {
   getActiveActionToken: () => ActiveActionToken | null;
   persistDraftInputForCurrentConversation: () => void;
   shouldRenderDynamicSlashMenu: () => boolean;
-  shouldRenderSkillSlashMenu: () => boolean;
   isWebChatMode: () => boolean;
-  isClaudeConversationSystem: () => boolean;
+  /** The panel's runtime, or null for the plugin's own systems. */
+  getRuntimeConversationSystem: () => RuntimeConversationSystem | null;
   getCurrentRuntimeMode: () => string;
   setCurrentRuntimeMode: (mode: "chat" | "agent") => void;
   getCurrentLibraryID: () => number;
@@ -117,7 +116,6 @@ type ActionCommandControllerDeps = {
   getDoSend: () => (() => Promise<void>) | null;
   closeRetryModelMenu: () => void;
   closeModelMenu: () => void;
-  closeReasoningMenu: () => void;
   closeHistoryNewMenu: () => void;
   closeHistoryMenu: () => void;
   closeResponseMenu: () => void;
@@ -167,42 +165,12 @@ export function createActionCommandController(
   let actionPickerItems: ActionPickerItem[] = [];
   let actionPickerActiveIndex = 0;
   let forcedSkillId: string | null = null;
-  let forcedSkillBadge: HTMLElement | null = null;
   let activeCommandAction: ActionPickerItem | null = null;
-  let activeCommandBadge: HTMLElement | null = null;
+  // The "/btw" chip: the next send asks its question in a new side chat.
 
   const setStatus = (message: string, level: StatusLevel) => {
     deps.setStatusMessage?.(message, level);
   };
-
-  const isPlainObject = (value: unknown): value is Record<string, unknown> =>
-    Boolean(value && typeof value === "object" && !Array.isArray(value));
-
-  const getActionSchemaProperties = (
-    action: Pick<ActionPickerItem, "inputSchema">,
-  ): Record<string, unknown> => {
-    const schema = action.inputSchema;
-    if (!isPlainObject(schema) || !isPlainObject(schema.properties)) return {};
-    return schema.properties;
-  };
-
-  const getActionScopeEnum = (
-    action: Pick<ActionPickerItem, "inputSchema">,
-  ): string[] => {
-    const scope = getActionSchemaProperties(action).scope;
-    if (!isPlainObject(scope) || !Array.isArray(scope.enum)) return [];
-    return scope.enum.filter(
-      (entry): entry is string => typeof entry === "string",
-    );
-  };
-
-  const actionSupportsCollectionScope = (action: ActionPickerItem): boolean =>
-    Boolean(action.paperScopeProfile?.allowedScopes.includes("collection")) ||
-    (Boolean(getActionSchemaProperties(action).collectionId) &&
-      getActionScopeEnum(action).includes("collection"));
-
-  const actionSupportsTagScope = (action: ActionPickerItem): boolean =>
-    Boolean(action.paperScopeProfile?.allowedScopes.includes("tag"));
 
   const consumeActiveActionToken = (): boolean => {
     const token = deps.getActiveActionToken();
@@ -237,6 +205,8 @@ export function createActionCommandController(
         (element as HTMLElement).style.display = visible ? "" : "none";
       },
     );
+    // The side chat item shows only while a provider is registered.
+    if (visible) syncSideChatSlashItem(body, slashMenu);
   };
 
   const getVisibleSlashItems = (): HTMLButtonElement[] => {
@@ -285,6 +255,9 @@ export function createActionCommandController(
     slashMenuActiveIndex = 0;
     setFloatingMenuOpen(slashMenu, SLASH_MENU_OPEN_CLASS, true);
     updateSlashMenuSelection();
+    // The menu's arrow, Enter and Tab keys are the composer's, so the
+    // keyboard goes there however the menu was opened (the + button too).
+    inputBox.focus({ preventScroll: true });
   };
 
   const closeSlashMenu = () => {
@@ -359,7 +332,7 @@ export function createActionCommandController(
           textContent: action.name,
         }),
         createElement(ownerDoc, "div", "llm-action-picker-description", {
-          textContent: action.description,
+          textContent: t(action.description),
         }),
       );
       option.addEventListener("mousedown", (event: Event) => {
@@ -387,7 +360,7 @@ export function createActionCommandController(
     if (trigger === "$") {
       clearAgentSlashItems();
       setBaseSlashItemsVisible(false);
-      if (deps.shouldRenderSkillSlashMenu()) {
+      if (deps.shouldRenderDynamicSlashMenu()) {
         renderSkillsInSlashMenu(query);
       } else {
         clearSkillSlashItems();
@@ -401,11 +374,7 @@ export function createActionCommandController(
       return;
     }
     renderAgentActionsInSlashMenu(query);
-    if (deps.shouldRenderSkillSlashMenu()) {
-      renderSkillsInSlashMenu(query);
-    } else {
-      clearSkillSlashItems();
-    }
+    renderSkillsInSlashMenu(query);
   };
 
   const scheduleActionPickerTrigger = () => {
@@ -428,7 +397,7 @@ export function createActionCommandController(
       closeSlashMenu();
       return;
     }
-    if (token.trigger === "$" && !deps.shouldRenderSkillSlashMenu()) {
+    if (token.trigger === "$" && !deps.shouldRenderDynamicSlashMenu()) {
       closeSlashMenu();
       return;
     }
@@ -439,7 +408,6 @@ export function createActionCommandController(
     if (!isFloatingMenuOpen(slashMenu)) {
       deps.closeRetryModelMenu();
       deps.closeModelMenu();
-      deps.closeReasoningMenu();
       deps.closeHistoryNewMenu();
       deps.closeHistoryMenu();
       deps.closeResponseMenu();
@@ -448,8 +416,27 @@ export function createActionCommandController(
       openSlashMenuWithSelection();
     } else {
       slashMenuActiveIndex = 0;
-      updateSlashMenuSelection();
     }
+    preferSideQuestionItemForQuery(token.query, token.trigger);
+    updateSlashMenuSelection();
+  };
+
+  /**
+   * The base items are not filtered by the typed query, so "/bt" or "/btw"
+   * selects the "/btw" item when it shows: Enter then picks it. A lone "/b"
+   * may start another command and keeps the first item.
+   */
+  const preferSideQuestionItemForQuery = (
+    query: string,
+    trigger: ActionMenuTrigger,
+  ) => {
+    const typed = query.toLowerCase().trim();
+    if (trigger !== "/" || typed.length < 2) return;
+    if (!SIDE_QUESTION_COMMAND.slice(1).startsWith(typed)) return;
+    const index = getVisibleSlashItems().findIndex(
+      (element) => element.id === SIDE_QUESTION_SLASH_ITEM_ID,
+    );
+    if (index >= 0) slashMenuActiveIndex = index;
   };
 
   const syncHasActionCardAttr = () => {
@@ -785,15 +772,15 @@ export function createActionCommandController(
     });
   };
 
+  // The command row holds one chip (a skill or a command), so clearing the
+  // row clears whichever it holds.
   const clearForcedSkill = (): void => {
     forcedSkillId = null;
-    forcedSkillBadge = null;
     clearCommandRowState({ body, inputBox });
   };
 
   const clearCommandChip = (): void => {
     activeCommandAction = null;
-    activeCommandBadge = null;
     clearCommandRowState({ body, inputBox });
   };
 
@@ -801,12 +788,6 @@ export function createActionCommandController(
     const EventCtor =
       (inputBox.ownerDocument?.defaultView as any)?.Event ?? Event;
     inputBox.dispatchEvent(new EventCtor("input", { bubbles: true }));
-  };
-
-  const clearSubmittedActionDraft = (): void => {
-    inputBox.value = "";
-    dispatchComposerInput();
-    deps.persistDraftInputForCurrentConversation();
   };
 
   const handleSkillSelection = (skill: AgentSkill): void => {
@@ -822,7 +803,7 @@ export function createActionCommandController(
     ) {
       deps.setCurrentRuntimeMode("agent");
     }
-    forcedSkillBadge = activateCommandRowState({
+    activateCommandRowState({
       body,
       inputBox,
       label: `/${skill.id}`,
@@ -835,7 +816,7 @@ export function createActionCommandController(
     clearForcedSkill();
     clearCommandChip();
     activeCommandAction = action;
-    activeCommandBadge = activateCommandRowState({
+    activateCommandRowState({
       body,
       inputBox,
       label: `/${action.name}`,
@@ -909,7 +890,19 @@ export function createActionCommandController(
     actionName: string,
     params: string,
   ): Promise<void> => {
-    if (deps.isClaudeConversationSystem() || params.trim()) {
+    // The panel's own setting command, for every runtime (sendFlowController).
+    if (actionName === "autocompact") {
+      inputBox.value = params.trim()
+        ? `/autocompact ${params.trim()}`
+        : "/autocompact";
+      await deps.getDoSend()?.();
+      return;
+    }
+    // A runtime on the external turn host takes the command as its own.
+    if (
+      usesExternalTurnHost(deps.getRuntimeConversationSystem()) ||
+      params.trim()
+    ) {
       deps.setCurrentRuntimeMode("agent");
       inputBox.value = params.trim()
         ? `/${actionName} ${params.trim()}`
@@ -989,7 +982,7 @@ export function createActionCommandController(
     slashMenu,
     getItem: deps.getItem,
     getSelectedProfile: deps.getSelectedProfile,
-    isClaudeConversationSystem: deps.isClaudeConversationSystem,
+    getRuntimeConversationSystem: deps.getRuntimeConversationSystem,
     clearAgentSlashItems,
     clearSkillSlashItems,
     consumeActiveActionToken,

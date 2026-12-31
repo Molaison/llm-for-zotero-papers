@@ -5,16 +5,14 @@
  * focused tool can reuse target resolution, caching, and multimodal
  * helpers without duplicating code.
  */
-import type { PaperContextRef } from "../../../shared/types";
+import type { ChatAttachment, PaperContextRef } from "../../../shared/types";
 import { readAttachmentBytes } from "../../../services/attachmentStorage";
-import type {
-  AgentModelContentPart,
-  AgentRuntimeRequest,
-  AgentToolDefinition,
-} from "../../types";
-import { findScopedPaper } from "../../services/pdfService";
+import type { AgentModelContentPart, AgentRuntimeRequest } from "../../types";
 import type { ZoteroGateway } from "../../services/zoteroGateway";
-import { getTurnPaperScopeFromRequest } from "../../context/requestTurnPaperScope";
+import {
+  getTurnPaperScopeFromRequest,
+  getTurnPapers,
+} from "../../context/requestTurnPaperScope";
 import { getActiveTurnPaper } from "../../context/turnPaperScope";
 import {
   normalizePositiveInt,
@@ -141,18 +139,6 @@ export function normalizeTarget(value: unknown): PdfTarget | undefined {
     : undefined;
 }
 
-export function normalizeTargets(
-  value: unknown,
-  maxCount: number,
-): PdfTarget[] | undefined {
-  if (!Array.isArray(value)) return undefined;
-  const targets = value
-    .map((entry) => normalizeTarget(entry))
-    .filter((entry): entry is PdfTarget => Boolean(entry))
-    .slice(0, maxCount);
-  return targets.length ? targets : undefined;
-}
-
 function invalidTargetSyntax(
   code: Exclude<
     ExplicitTargetErrorCode,
@@ -195,12 +181,6 @@ function selectorIssues(
   const identifiesUpload =
     mode === "visual" &&
     (isNonEmptyString(value.attachmentId) || isNonEmptyString(value.name));
-  if (
-    identifiesUpload &&
-    (value.itemId !== undefined || value.contextItemId !== undefined)
-  ) {
-    issues.push(`${path} must identify either an upload or a Zotero item.`);
-  }
   if (
     (value.itemId !== undefined || !identifiesUpload) &&
     !isPositiveInteger(value.itemId)
@@ -309,7 +289,7 @@ export function normalizeExplicitTargetSyntax(params: {
   if (params.mode !== "visual" && hasVisualSelectorFields(params.target)) {
     return invalidTargetSyntax(
       "selector_not_supported_for_mode",
-      "attachmentId and name selectors are supported only for visual or capture reads.",
+      "attachmentId and name selectors are supported only for visual or capture reads. To name a paper's PDF attachment, give target {itemId, contextItemId}.",
     );
   }
   const issues = selectorIssues(params.target, "target", params.mode);
@@ -363,7 +343,6 @@ function unresolvedTargetMessage(target: PdfTarget): string {
 function resolveTarget(
   target: PdfTarget,
   zoteroGateway: ZoteroGateway,
-  request: AgentRuntimeRequest,
 ): PaperContextRef | null {
   const paperContext = target.paperContext;
   if (paperContext && target.itemId && target.itemId !== paperContext.itemId) {
@@ -383,17 +362,7 @@ function resolveTarget(
     );
   }
   const itemId = target.itemId || paperContext?.itemId;
-  const scoped = itemId
-    ? findScopedPaper(
-        getTurnPaperScopeFromRequest(request),
-        itemId,
-        target.contextItemId || paperContext?.contextItemId,
-      )
-    : undefined;
-  const contextItemId =
-    target.contextItemId ||
-    paperContext?.contextItemId ||
-    scoped?.contextItemId;
+  const contextItemId = target.contextItemId || paperContext?.contextItemId;
   if (itemId || contextItemId) {
     const resolved = zoteroGateway.resolvePaperContextTarget({
       itemId,
@@ -408,9 +377,6 @@ function resolveTarget(
         "conflicting_paper_identity",
         "The explicit paper target resolved to a different Zotero paper.",
       );
-    }
-    if (resolved && scoped?.contentSourceMode) {
-      return { ...resolved, contentSourceMode: scoped.contentSourceMode };
     }
     return resolved;
   }
@@ -468,27 +434,33 @@ export function resolveDefaultTargets(
   zoteroGateway: ZoteroGateway,
   maxCount: number,
 ): PaperContextRef[] {
+  // A target that names one of the turn's papers is that paper as the turn
+  // holds it: with the source the user chose for it (its MinerU Markdown, or
+  // the PDF), which the Zotero ids alone do not carry.
+  const turnPapers = getTurnPapers(context.request);
+  const asTurnPaper = (paperContext: PaperContextRef): PaperContextRef =>
+    turnPapers.find(
+      (paper) =>
+        paper.itemId === paperContext.itemId &&
+        paper.contextItemId === paperContext.contextItemId,
+    ) || paperContext;
   if (targets?.length) {
     const resolved: PaperContextRef[] = [];
     for (const explicitTarget of targets) {
-      const paperContext = resolveTarget(
-        explicitTarget,
-        zoteroGateway,
-        context.request,
-      );
+      const paperContext = resolveTarget(explicitTarget, zoteroGateway);
       if (!paperContext) {
         throw new Error(unresolvedTargetMessage(explicitTarget));
       }
-      resolved.push(paperContext);
+      resolved.push(asTurnPaper(paperContext));
     }
     return dedupePaperContextRefs(resolved).slice(0, maxCount);
   }
   if (target) {
-    const paperContext = resolveTarget(target, zoteroGateway, context.request);
+    const paperContext = resolveTarget(target, zoteroGateway);
     if (!paperContext) {
       throw new Error(unresolvedTargetMessage(target));
     }
-    return [paperContext];
+    return [asTurnPaper(paperContext)];
   }
   // An omitted selector has one precise meaning in paper chat: the active
   // paper supplied by the host. Broader scopes must be named explicitly.
@@ -498,6 +470,21 @@ export function resolveDefaultTargets(
   return dedupePaperContextRefs(activePaper ? [activePaper] : []).slice(
     0,
     maxCount,
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Attachment helpers
+// ---------------------------------------------------------------------------
+
+export function firstNonImageAttachment(
+  attachments: ChatAttachment[] | undefined,
+): ChatAttachment | null {
+  const entries = Array.isArray(attachments) ? attachments : [];
+  return (
+    entries.find(
+      (entry) => entry.category !== "image" && Boolean(entry.storedPath),
+    ) || null
   );
 }
 
@@ -542,28 +529,6 @@ const CACHE_TTL_MS = 10 * 60 * 1000;
 const preparedCache = new Map<number, PreparedPdfCache>();
 const capturedCache = new Map<number, CapturedPdfCache>();
 
-export function getCachedPrepared(
-  conversationKey: number,
-): PreparedPdfCache | null {
-  const entry = preparedCache.get(conversationKey);
-  if (!entry || Date.now() > entry.expiresAt) {
-    preparedCache.delete(conversationKey);
-    return null;
-  }
-  return entry;
-}
-
-export function getCachedCapture(
-  conversationKey: number,
-): CapturedPdfCache | null {
-  const entry = capturedCache.get(conversationKey);
-  if (!entry || Date.now() > entry.expiresAt) {
-    capturedCache.delete(conversationKey);
-    return null;
-  }
-  return entry;
-}
-
 export function setPreparedCache(
   conversationKey: number,
   pageIndexes: number[],
@@ -596,15 +561,6 @@ export function clearPdfToolCaches(conversationKey: number): void {
 // ---------------------------------------------------------------------------
 // Page selection helpers
 // ---------------------------------------------------------------------------
-
-export function samePageSet(
-  left: number[] | undefined,
-  right: number[] | undefined,
-): boolean {
-  const a = Array.from(new Set(left || [])).sort((x, y) => x - y);
-  const b = Array.from(new Set(right || [])).sort((x, y) => x - y);
-  return a.length === b.length && a.every((value, index) => value === b[index]);
-}
 
 // ---------------------------------------------------------------------------
 // Multimodal followup for capture_active_view

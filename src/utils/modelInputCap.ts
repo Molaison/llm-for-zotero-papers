@@ -6,6 +6,7 @@
  * failures before sending requests.
  */
 
+import { DOCUMENT_CONTEXT_LABEL } from "./documentContextMessages";
 import { DEFAULT_INPUT_TOKEN_CAP } from "./llmDefaults";
 import {
   normalizeInputTokenCap,
@@ -47,6 +48,11 @@ export type InputCapMessageContent = string | (TextPart | ImagePart)[];
 export type InputCapMessage = {
   role: "user" | "assistant" | "system";
   content: InputCapMessageContent;
+  /**
+   * The request's document context (paper text, retrieved snippets). It is
+   * given up after history and before the question, whichever role it has.
+   */
+  kind?: "document_context";
 };
 
 export type ContextEstimateMessageContent =
@@ -75,7 +81,7 @@ const TOOL_CALL_OVERHEAD_ESTIMATED_TOKENS = 8;
 const TOKEN_SAFETY_RATIO = 0.9;
 const MIN_CONTEXT_CHARS = 256;
 const MIN_PROMPT_CHARS = 64;
-const CONTEXT_PREFIX = "Document Context:\n";
+const CONTEXT_PREFIX = DOCUMENT_CONTEXT_LABEL;
 const CONTEXT_TRUNCATION_NOTICE =
   "[Context truncated to fit model input limit]";
 const PROMPT_TRUNCATION_NOTICE = "[Prompt truncated to fit model input limit]";
@@ -89,20 +95,32 @@ function stripTrailingNotice(text: string, notice: string): string {
   return text;
 }
 
+function safeSlicePrefix(text: string, endIndex: number): string {
+  if (endIndex <= 0) return "";
+  if (endIndex >= text.length) return text;
+  // Never split a UTF-16 surrogate pair in half.
+  const last = text.charCodeAt(endIndex - 1);
+  const next = text.charCodeAt(endIndex);
+  if (last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+    return text.slice(0, endIndex - 1);
+  }
+  return text.slice(0, endIndex);
+}
+
 function truncateWithNotice(
   text: string,
   maxChars: number,
   notice: string,
 ): string {
-  if (maxChars <= 0) return notice;
+  if (maxChars <= 0) return "";
   const source = stripTrailingNotice(text, notice);
   if (source.length <= maxChars) return source;
   const suffix = `\n\n${notice}`;
   if (maxChars <= suffix.length + 8) {
-    return source.slice(0, maxChars).trimEnd();
+    return safeSlicePrefix(source, maxChars).trimEnd();
   }
   const bodyLimit = Math.max(0, maxChars - suffix.length);
-  return `${source.slice(0, bodyLimit).trimEnd()}${suffix}`;
+  return `${safeSlicePrefix(source, bodyLimit).trimEnd()}${suffix}`;
 }
 
 function cloneMessageContent(
@@ -127,28 +145,25 @@ function cloneMessages(messages: InputCapMessage[]): InputCapMessage[] {
   return messages.map((message) => ({
     role: message.role,
     content: cloneMessageContent(message.content),
+    ...(message.kind ? { kind: message.kind } : {}),
   }));
 }
 
+function isDocumentContext(message: InputCapMessage): boolean {
+  return message.kind === "document_context";
+}
+
+/** The question being asked: the last user message that is not the document. */
 function findLastUserIndex(messages: InputCapMessage[]): number {
   for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i].role === "user") return i;
+    if (messages[i].role === "user" && !isDocumentContext(messages[i]))
+      return i;
   }
   return -1;
 }
 
 function findContextMessageIndex(messages: InputCapMessage[]): number {
-  for (let i = 0; i < messages.length; i++) {
-    const content = messages[i].content;
-    if (
-      messages[i].role === "system" &&
-      typeof content === "string" &&
-      content.startsWith(CONTEXT_PREFIX)
-    ) {
-      return i;
-    }
-  }
-  return -1;
+  return messages.findIndex(isDocumentContext);
 }
 
 function estimateToolCallTokens(
@@ -294,7 +309,10 @@ function buildFallbackMessages(
   lastUserIndex: number,
 ): InputCapMessage[] {
   const fallback = messages.filter(
-    (message, index) => message.role === "system" || index === lastUserIndex,
+    (message, index) =>
+      message.role === "system" ||
+      isDocumentContext(message) ||
+      index === lastUserIndex,
   );
   if (fallback.length) return fallback;
   return messages.length ? [messages[messages.length - 1]] : [];
@@ -326,12 +344,15 @@ export function sliceTextToTokenBudget(
   maxTokens: number,
 ): string {
   if (!text) return "";
-  const budget = Math.max(0, maxTokens);
-  if (!budget) return "";
+  if (!Number.isFinite(maxTokens)) return maxTokens > 0 ? text : "";
+  // Floor because estimateTextTokens returns a Math.ceil integer: fractional
+  // budgets (e.g. 0.5) cannot fit any 1-token prefix.
+  const budget = Math.floor(Math.max(0, maxTokens));
+  if (budget <= 0) return "";
   let weight = 0;
   for (let index = 0; index < text.length; index += 1) {
     weight += isCjkLikeCharCode(text.charCodeAt(index)) ? 0.5 : 0.25;
-    if (weight > budget) return text.slice(0, index);
+    if (weight > budget) return safeSlicePrefix(text, index);
   }
   return text;
 }
@@ -360,13 +381,28 @@ const BASE64_CHARS_PER_TOKEN = 40;
 
 function looksLikeBase64Blob(text: string): boolean {
   if (text.length < BASE64_BLOB_MIN_CHARS) return false;
-  const probeStart = text.startsWith("data:")
-    ? text.indexOf(";base64,") + ";base64,".length
-    : 0;
-  if (probeStart < 0) return false;
-  return /^[A-Za-z0-9+/=]+$/.test(
-    text.slice(probeStart, probeStart + BASE64_PROBE_CHARS),
-  );
+  let probeStart = 0;
+  if (text.startsWith("data:")) {
+    const markerIndex = text.indexOf(";base64,");
+    if (markerIndex < 0) return false;
+    probeStart = markerIndex + ";base64,".length;
+    if (text.length - probeStart < BASE64_PROBE_CHARS) return false;
+  }
+  const base64Re = /^[A-Za-z0-9+/=]+$/;
+  if (!base64Re.test(text.slice(probeStart, probeStart + BASE64_PROBE_CHARS))) {
+    return false;
+  }
+  // Also sample middle and tail so prose prefixed by 512 base64-like chars is
+  // not under-counted 10x-20x as binary media.
+  const payloadLen = text.length - probeStart;
+  if (payloadLen > BASE64_PROBE_CHARS * 2) {
+    const mid = probeStart + Math.floor((payloadLen - BASE64_PROBE_CHARS) / 2);
+    if (!base64Re.test(text.slice(mid, mid + BASE64_PROBE_CHARS))) return false;
+    if (!base64Re.test(text.slice(text.length - BASE64_PROBE_CHARS))) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -398,13 +434,37 @@ export function estimateWirePayloadTokens(value: unknown): number {
   return 0;
 }
 
+function estimateCapMessageTokens(message: InputCapMessage): number {
+  return (
+    MESSAGE_OVERHEAD_ESTIMATED_TOKENS + estimateContentTokens(message.content)
+  );
+}
+
+function sumTokens(values: number[]): number {
+  let total = 0;
+  for (const value of values) total += value;
+  return total;
+}
+
+/** Re-estimate one message in place and return the adjusted running total. */
+function replaceMessageTokens(
+  messageTokens: number[],
+  index: number,
+  message: InputCapMessage,
+  total: number,
+): number {
+  const next = estimateCapMessageTokens(message);
+  const adjusted = total - messageTokens[index] + next;
+  messageTokens[index] = next;
+  return adjusted;
+}
+
 export function estimateConversationTokens(
   messages: InputCapMessage[],
 ): number {
   let total = 0;
   for (const message of messages) {
-    total += MESSAGE_OVERHEAD_ESTIMATED_TOKENS;
-    total += estimateContentTokens(message.content);
+    total += estimateCapMessageTokens(message);
   }
   return total;
 }
@@ -426,14 +486,6 @@ export function estimateContextMessagesTokens(
     }
   }
   return total;
-}
-
-export function getModelInputTokenLimit(
-  modelName: string,
-  identity?: Omit<ModelCapabilityIdentity, "model">,
-): number {
-  return resolveModelInputTokenLimit(modelName, undefined, identity)
-    .limitTokens;
 }
 
 export type ModelInputTokenLimitSource =
@@ -543,7 +595,12 @@ export function applyModelInputTokenCap(
     Math.floor(limitTokens * TOKEN_SAFETY_RATIO),
   );
   let working = cloneMessages(messages);
-  const estimatedBeforeTokens = estimateConversationTokens(working);
+  // Per-message estimates, kept parallel to `working`. The conversation
+  // estimate is a plain sum of these, so dropping or re-trimming one message
+  // only changes its own entry: the running total stays exactly equal to
+  // estimateConversationTokens(working) without re-walking every message.
+  let messageTokens = working.map(estimateCapMessageTokens);
+  const estimatedBeforeTokens = sumTokens(messageTokens);
   let estimatedAfterTokens = estimatedBeforeTokens;
   const effects: InputCapEffects = {
     documentContextTrimmed: false,
@@ -567,20 +624,33 @@ export function applyModelInputTokenCap(
 
   let lastUserIndex = findLastUserIndex(working);
 
-  for (
-    let i = 0;
-    i < working.length && estimatedAfterTokens > softLimitTokens;
-  ) {
-    if (i === lastUserIndex || working[i].role === "system") {
-      i++;
-      continue;
+  // Single O(N) compaction pass instead of repeated splice() shifts.
+  if (estimatedAfterTokens > softLimitTokens) {
+    const keptMessages: typeof working = [];
+    const keptTokens: number[] = [];
+    let nextLastUserIndex = -1;
+    for (let i = 0; i < working.length; i += 1) {
+      const mustKeep =
+        estimatedAfterTokens <= softLimitTokens ||
+        i === lastUserIndex ||
+        working[i].role === "system" ||
+        isDocumentContext(working[i]);
+      if (mustKeep) {
+        if (i === lastUserIndex) nextLastUserIndex = keptMessages.length;
+        keptMessages.push(working[i]);
+        keptTokens.push(messageTokens[i]);
+      } else {
+        estimatedAfterTokens -= messageTokens[i];
+        effects.historyDropped = true;
+      }
     }
-    working.splice(i, 1);
-    effects.historyDropped = true;
-    if (lastUserIndex >= 0 && i < lastUserIndex) {
-      lastUserIndex -= 1;
+    if (keptMessages.length !== working.length) {
+      working.length = 0;
+      working.push(...keptMessages);
+      messageTokens.length = 0;
+      messageTokens.push(...keptTokens);
+      lastUserIndex = nextLastUserIndex;
     }
-    estimatedAfterTokens = estimateConversationTokens(working);
   }
 
   let contextTrimGuard = 0;
@@ -592,14 +662,20 @@ export function applyModelInputTokenCap(
     const changed = trimContextMessage(working[contextIndex], overflow);
     if (!changed) {
       working.splice(contextIndex, 1);
+      estimatedAfterTokens -= messageTokens.splice(contextIndex, 1)[0];
       effects.documentContextDropped = true;
       if (lastUserIndex >= 0 && contextIndex < lastUserIndex) {
         lastUserIndex -= 1;
       }
     } else {
       effects.documentContextTrimmed = true;
+      estimatedAfterTokens = replaceMessageTokens(
+        messageTokens,
+        contextIndex,
+        working[contextIndex],
+        estimatedAfterTokens,
+      );
     }
-    estimatedAfterTokens = estimateConversationTokens(working);
   }
 
   let userTrimGuard = 0;
@@ -613,7 +689,12 @@ export function applyModelInputTokenCap(
     const changed = trimUserMessage(working[lastUserIndex], overflow);
     if (!changed) break;
     effects.promptTrimmed = true;
-    estimatedAfterTokens = estimateConversationTokens(working);
+    estimatedAfterTokens = replaceMessageTokens(
+      messageTokens,
+      lastUserIndex,
+      working[lastUserIndex],
+      estimatedAfterTokens,
+    );
   }
 
   if (estimatedAfterTokens > softLimitTokens) {
@@ -622,7 +703,8 @@ export function applyModelInputTokenCap(
       effects.historyDropped = true;
     }
     working = buildFallbackMessages(working, lastUserIndex);
-    estimatedAfterTokens = estimateConversationTokens(working);
+    messageTokens = working.map(estimateCapMessageTokens);
+    estimatedAfterTokens = sumTokens(messageTokens);
     const fallbackUserIndex = findLastUserIndex(working);
     let fallbackGuard = 0;
     while (
@@ -635,7 +717,12 @@ export function applyModelInputTokenCap(
       const changed = trimUserMessage(working[fallbackUserIndex], overflow);
       if (!changed) break;
       effects.promptTrimmed = true;
-      estimatedAfterTokens = estimateConversationTokens(working);
+      estimatedAfterTokens = replaceMessageTokens(
+        messageTokens,
+        fallbackUserIndex,
+        working[fallbackUserIndex],
+        estimatedAfterTokens,
+      );
     }
   }
 

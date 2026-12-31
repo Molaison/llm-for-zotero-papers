@@ -73,7 +73,7 @@ describe("single reading workspace native viewport contract", () => {
     assert.equal(h.observed(), 0);
   });
   it("overrides native fixed button height only inside the content-sized research drawer", () => {
-    const css = readFileSync("addon/content/zoteroPane.css", "utf8");
+    const css = readFileSync("addon/content/papers.css", "utf8");
     const rule = /\.llm-annotation-drawer button\s*\{([^}]+)\}/.exec(css)?.[1];
     assert.isString(rule);
     assert.match(rule!, /height:\s*auto\s*;/);
@@ -82,7 +82,7 @@ describe("single reading workspace native viewport contract", () => {
   });
 
   it("anchors the scrollable content to the workspace-sized drawer", () => {
-    const css = readFileSync("addon/content/zoteroPane.css", "utf8");
+    const css = readFileSync("addon/content/papers.css", "utf8");
     assert.match(css, /\.llm-annotation-drawer\s*\{[^}]*position:\s*relative;/);
     assert.match(
       css,

@@ -78,6 +78,7 @@ const SEMANTIC_NUMERIC_SUFFIX_WORDS = new Set([
   "ref",
   "refs",
   "sample",
+  "sentence",
   "session",
   "stage",
   "subject",
@@ -132,6 +133,89 @@ type QuoteTextLayoutView = {
 };
 
 const quoteTextLayoutViews = new WeakMap<QuoteTextIndex, QuoteTextLayoutView>();
+const MAX_QUOTE_TEXT_INDEX_CACHE_ENTRIES = 64;
+const MAX_CACHED_QUOTE_SOURCE_LENGTH = 500_000;
+const MAX_CACHED_ALIGNMENT_QUERIES_PER_SOURCE = 64;
+const MAX_CACHED_ALIGNMENT_QUERY_LENGTH = 8_000;
+const QUOTE_SCAN_NEEDS_SANITIZE_PATTERN =
+  /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff]/;
+const NON_ASCII_PATTERN = /[^\x00-\x7f]/;
+const quoteTextIndexCache = new Map<string, QuoteTextIndex>();
+const layoutNumberTokensCache = new WeakMap<QuoteTextIndex, boolean[]>();
+const corroboratingCitationIndicesCache = new WeakMap<
+  QuoteTextIndex,
+  number[]
+>();
+type QuoteFirstCharIndex = {
+  byFirstCodeUnit: Map<number, number[]>;
+  emptyTokenIndices: number[];
+};
+const quoteFirstCharIndexCache = new WeakMap<
+  QuoteTextIndex,
+  QuoteFirstCharIndex
+>();
+const quoteAlignmentRunsCache = new WeakMap<
+  QuoteTextIndex,
+  Map<string, QuoteTextAlignmentRun[]>
+>();
+
+function getQuoteFirstCharIndex(index: QuoteTextIndex): QuoteFirstCharIndex {
+  let cached = quoteFirstCharIndexCache.get(index);
+  if (cached) return cached;
+  const byFirstCodeUnit = new Map<number, number[]>();
+  const emptyTokenIndices: number[] = [];
+  for (let i = 0; i < index.tokens.length; i += 1) {
+    const text = index.tokens[i].text;
+    if (!text.length) {
+      emptyTokenIndices.push(i);
+      continue;
+    }
+    const code = text.charCodeAt(0);
+    let bucket = byFirstCodeUnit.get(code);
+    if (!bucket) {
+      bucket = [];
+      byFirstCodeUnit.set(code, bucket);
+    }
+    bucket.push(i);
+  }
+  cached = { byFirstCodeUnit, emptyTokenIndices };
+  quoteFirstCharIndexCache.set(index, cached);
+  return cached;
+}
+
+function getLayoutNumberTokens(index: QuoteTextIndex): boolean[] {
+  let cached = layoutNumberTokensCache.get(index);
+  if (cached) return cached;
+  cached = index.tokens.map((_token, tokenIndex) =>
+    isLikelyLayoutNumberToken(index, tokenIndex),
+  );
+  layoutNumberTokensCache.set(index, cached);
+  return cached;
+}
+
+function mergeSortedIndices(a: number[], b: number[]): number[] {
+  if (!a.length) return b;
+  if (!b.length) return a;
+  const out: number[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) {
+    if (a[i] < b[j]) {
+      out.push(a[i]);
+      i += 1;
+    } else if (b[j] < a[i]) {
+      out.push(b[j]);
+      j += 1;
+    } else {
+      out.push(a[i]);
+      i += 1;
+      j += 1;
+    }
+  }
+  while (i < a.length) out.push(a[i++]);
+  while (j < b.length) out.push(b[j++]);
+  return out;
+}
 
 function mapLayoutSpan(
   view: QuoteTextLayoutView,
@@ -176,6 +260,7 @@ function isInvalidTextControlCode(code: number): boolean {
 }
 
 function sanitizeForQuoteScan(value: string): string {
+  if (!QUOTE_SCAN_NEEDS_SANITIZE_PATTERN.test(value)) return value;
   let out = "";
   for (let index = 0; index < value.length; index += 1) {
     const code = value.charCodeAt(index);
@@ -203,14 +288,22 @@ function sanitizeForQuoteScan(value: string): string {
 }
 
 function maskIgnoredSourceSyntax(value: string): string {
-  return value
-    .replace(STYLE_COMMAND_PATTERN, (match) => " ".repeat(match.length))
-    .replace(PRESENTATIONAL_HTML_TAG_PATTERN, (match) =>
+  let out = value;
+  if (out.includes("\\")) {
+    out = out.replace(STYLE_COMMAND_PATTERN, (match) =>
       " ".repeat(match.length),
     );
+  }
+  if (out.includes("<")) {
+    out = out.replace(PRESENTATIONAL_HTML_TAG_PATTERN, (match) =>
+      " ".repeat(match.length),
+    );
+  }
+  return out;
 }
 
 function normalizeQuoteToken(value: string): string {
+  if (!NON_ASCII_PATTERN.test(value)) return value.toLowerCase();
   return Array.from(value.normalize("NFKC").toLowerCase())
     .map((character) => GREEK_TOKEN_TRANSLITERATIONS[character] || character)
     .join("");
@@ -219,17 +312,19 @@ function normalizeQuoteToken(value: string): string {
 function rawTokensFromSource(value: string): QuoteTextToken[] {
   const sourceText = typeof value === "string" ? value : "";
   const scanText = maskIgnoredSourceSyntax(sanitizeForQuoteScan(sourceText));
-  return Array.from(scanText.matchAll(QUOTE_WORD_PATTERN)).map((match) => {
+  const tokens: QuoteTextToken[] = [];
+  for (const match of scanText.matchAll(QUOTE_WORD_PATTERN)) {
     const start = match.index || 0;
     const rawText = match[0] || "";
-    return {
+    tokens.push({
       text: normalizeQuoteToken(rawText),
       canonicalStart: 0,
       canonicalEnd: 0,
       sourceStart: start,
       sourceEnd: start + rawText.length,
-    };
-  });
+    });
+  }
+  return tokens;
 }
 
 function shouldMergeLineBreakHyphenation(
@@ -315,6 +410,16 @@ export function stripPdfTextItemBoundaries(value: string): string {
 
 export function buildQuoteTextIndex(value: string): QuoteTextIndex {
   const sourceText = typeof value === "string" ? value : "";
+  const canCache = sourceText.length <= MAX_CACHED_QUOTE_SOURCE_LENGTH;
+  if (canCache) {
+    const cached = quoteTextIndexCache.get(sourceText);
+    if (cached) {
+      quoteTextIndexCache.delete(sourceText);
+      quoteTextIndexCache.set(sourceText, cached);
+      return cached;
+    }
+  }
+  let built: QuoteTextIndex;
   // PDF item boundaries describe segmentation, not characters in the paper.
   // Every lexical and boundary check uses the same joined view. Keep a map
   // back to the untouched source so navigation still receives its exact span.
@@ -337,16 +442,25 @@ export function buildQuoteTextIndex(value: string): QuoteTextIndex {
       })),
     };
     quoteTextLayoutViews.set(mappedIndex, view);
-    return mappedIndex;
+    built = mappedIndex;
+  } else {
+    const tokens = assignCanonicalOffsets(
+      mergeSourceTokens(rawTokensFromSource(sourceText), sourceText),
+    );
+    built = {
+      sourceText,
+      canonicalText: tokens.map((token) => token.text).join(" "),
+      tokens,
+    };
   }
-  const tokens = assignCanonicalOffsets(
-    mergeSourceTokens(rawTokensFromSource(sourceText), sourceText),
-  );
-  return {
-    sourceText,
-    canonicalText: tokens.map((token) => token.text).join(" "),
-    tokens,
-  };
+  if (canCache) {
+    if (quoteTextIndexCache.size >= MAX_QUOTE_TEXT_INDEX_CACHE_ENTRIES) {
+      const oldestKey = quoteTextIndexCache.keys().next().value;
+      if (oldestKey !== undefined) quoteTextIndexCache.delete(oldestKey);
+    }
+    quoteTextIndexCache.set(sourceText, built);
+  }
+  return built;
 }
 
 export function normalizeQuoteTextCanonical(value: string): string {
@@ -420,6 +534,41 @@ function expandSourceSpanStart(
   return cursor;
 }
 
+/**
+ * True when `offset` lies inside a `$...$` formula on its line: an odd number
+ * of unescaped single dollars precede it. Inline math never spans a line.
+ */
+function isInsideInlineMathOnLine(sourceText: string, offset: number): boolean {
+  const lineStart = sourceText.lastIndexOf("\n", offset - 1) + 1;
+  let dollars = 0;
+  for (let index = lineStart; index < offset; index += 1) {
+    if (sourceText[index] !== "$") continue;
+    let backslashes = 0;
+    for (
+      let back = index - 1;
+      back >= lineStart && sourceText[back] === "\\";
+      back -= 1
+    ) {
+      backslashes += 1;
+    }
+    if (backslashes % 2 === 1) continue;
+    if (sourceText[index + 1] === "$") {
+      index += 1;
+      continue;
+    }
+    dollars += 1;
+  }
+  return dollars % 2 === 1;
+}
+
+/**
+ * MinerU writes a formula's closing syntax with spaces: "^ { 2 }$ .", "5 \\%$",
+ * "( x )$". A bounded run of spaces, closing braces/brackets and spacing or
+ * percent commands up to the closing dollar belongs to the formula.
+ */
+const INLINE_MATH_CLOSING_RUN_PATTERN =
+  /^(?:[ \t\u0003]|[}\])]|\\[%,;:! ]){1,24}?\$/u;
+
 function expandSourceSpanEnd(sourceText: string, sourceEnd: number): number {
   let cursor = sourceEnd;
   while (cursor < sourceText.length) {
@@ -433,8 +582,30 @@ function expandSourceSpanEnd(sourceText: string, sourceEnd: number): number {
     const closingSyntax = sourceText
       .slice(cursor)
       .match(/^(?:<\/(?:sup|sub|span|b|em|i|strong)>|\\[)\]])/iu)?.[0];
-    if (!closingSyntax) break;
-    cursor += closingSyntax.length;
+    if (closingSyntax) {
+      cursor += closingSyntax.length;
+      continue;
+    }
+    const mathClosingRun = sourceText
+      .slice(cursor, cursor + 32)
+      .match(INLINE_MATH_CLOSING_RUN_PATTERN)?.[0];
+    // A run of spaces followed by "$" that opens the next formula
+    // ("neurons $x$") is not the closing syntax of the current one.
+    const opensNextMath =
+      /^[ \t\u0003]+\$$/u.test(mathClosingRun || "") &&
+      !/^(?:[ \t\u0003]|$)/u.test(
+        sourceText.slice(cursor + (mathClosingRun || "").length)[0] || "",
+      ) &&
+      sourceText[cursor + (mathClosingRun || "").length] !== "\n";
+    if (
+      mathClosingRun &&
+      !opensNextMath &&
+      isInsideInlineMathOnLine(sourceText, cursor)
+    ) {
+      cursor += mathClosingRun.length;
+      continue;
+    }
+    break;
   }
   return cursor;
 }
@@ -507,47 +678,6 @@ function resolveAlignedSourceEnd(params: {
   return locatorMatch ? lastTokenEnd + (locatorMatch[0]?.length || 0) : null;
 }
 
-export function findCanonicalQuoteSourceSpan(
-  index: QuoteTextIndex,
-  queryText: string,
-): QuoteTextSourceSpan | null {
-  const view = quoteTextLayoutViews.get(index);
-  if (view) {
-    const span = findCanonicalQuoteSourceSpan(view.index, queryText);
-    if (!span) return null;
-    const mapped = mapLayoutSpan(view, span.sourceStart, span.sourceEnd);
-    return {
-      ...mapped,
-      text: index.sourceText.slice(mapped.sourceStart, mapped.sourceEnd),
-    };
-  }
-  const canonicalQuery = normalizeQuoteTextCanonical(queryText);
-  if (!index.canonicalText || !canonicalQuery) return null;
-  const canonicalStart = findCanonicalTextMatchStart(
-    index.canonicalText,
-    canonicalQuery,
-  );
-  if (canonicalStart < 0) return null;
-  const canonicalEnd = canonicalStart + canonicalQuery.length;
-  const firstToken = index.tokens.find(
-    (token) => token.canonicalEnd > canonicalStart,
-  );
-  const lastToken = [...index.tokens]
-    .reverse()
-    .find((token) => token.canonicalStart < canonicalEnd);
-  if (!firstToken || !lastToken) return null;
-  const sourceStart = expandSourceSpanStart(
-    index.sourceText,
-    firstToken.sourceStart,
-  );
-  const sourceEnd = expandSourceSpanEnd(index.sourceText, lastToken.sourceEnd);
-  return {
-    sourceStart,
-    sourceEnd,
-    text: index.sourceText.slice(sourceStart, sourceEnd),
-  };
-}
-
 function isLikelyLayoutNumberToken(
   index: QuoteTextIndex,
   tokenIndex: number,
@@ -597,6 +727,15 @@ function hasPlainWhitespaceTokenBoundaries(
     token.sourceEnd,
     next?.sourceStart ?? index.sourceText.length,
   );
+  // Flattened manuscript line numbers can form a sequence. So can the
+  // recording days in "day 10 ... day 11 ... day 12". Retain identifiers
+  // attached to a scientific label, just as we do for citation suffixes.
+  if (
+    previous &&
+    /^[ \t]+$/.test(before) &&
+    isSemanticNumericStem(previous.text)
+  )
+    return false;
   const flattenedLineBoundary = /^[\s\u0003.,;:!?()[\]{}。！？、，；：]+$/u;
   return (
     flattenedLineBoundary.test(before) && flattenedLineBoundary.test(after)
@@ -808,16 +947,30 @@ function hasCorroboratingCitationStyle(
     citationStyleCache.set(index, punctuationStyle);
   }
   if (punctuationStyle) return true;
-  return index.tokens.some((_token, tokenIndex) => {
-    if (tokenIndex === excludedTokenIndex) return false;
-    const candidate = parseCitationSuffix(index, tokenIndex);
-    return Boolean(
-      candidate &&
-      (candidate.explicit || candidate.terminal) &&
-      Array.from(candidate.sourceWord).length >=
-        MIN_UNCORROBORATED_ATTACHED_CITATION_STEM_LENGTH,
-    );
-  });
+  let qualifying = corroboratingCitationIndicesCache.get(index);
+  if (!qualifying) {
+    qualifying = [];
+    for (
+      let tokenIndex = 0;
+      tokenIndex < index.tokens.length;
+      tokenIndex += 1
+    ) {
+      const candidate = parseCitationSuffix(index, tokenIndex);
+      if (
+        candidate &&
+        (candidate.explicit || candidate.terminal) &&
+        Array.from(candidate.sourceWord).length >=
+          MIN_UNCORROBORATED_ATTACHED_CITATION_STEM_LENGTH
+      ) {
+        qualifying.push(tokenIndex);
+        if (qualifying.length >= 2) break;
+      }
+    }
+    corroboratingCitationIndicesCache.set(index, qualifying);
+  }
+  if (qualifying.length >= 2) return true;
+  if (qualifying.length === 1) return qualifying[0] !== excludedTokenIndex;
+  return false;
 }
 
 function matchCitationSuffix(params: {
@@ -858,6 +1011,17 @@ function matchCitationSuffix(params: {
   };
 }
 
+const LOST_LIGATURE_LETTERS = ["ff", "fi", "fl", "ffi", "ffl"];
+
+/** A one-character non-letter gap inside a word, where a ligature glyph was. */
+function isLigatureLossGap(gap: string, left: string, right: string): boolean {
+  return (
+    /^[!"#$%&'*+ \u00a0]$/u.test(gap) &&
+    /\p{L}$/u.test(left) &&
+    /^\p{L}/u.test(right)
+  );
+}
+
 function matchTokenAlignmentStep(params: {
   sourceIndex: QuoteTextIndex;
   queryIndex: QuoteTextIndex;
@@ -883,7 +1047,20 @@ function matchTokenAlignmentStep(params: {
     };
   }
 
-  let sourceText = "";
+  // Every way the source fragments so far can spell a prefix of the query
+  // word. A lost ligature glyph leaves a one-character gap ("di!erent",
+  // 'su"cient', "su cient"); the gap may stand for ff/fi/fl/ffi/ffl only when
+  // the letters around it then spell the displayed word exactly.
+  // A word-initial ligature leaves its glyph before the word ("!ring").
+  const firstSourceStart = sourceToken.sourceStart;
+  const sourceBeforeFirst = params.sourceIndex.sourceText.slice(
+    Math.max(0, firstSourceStart - 2),
+    firstSourceStart,
+  );
+  let sourceSpellings = /(?:^|\s)!$/u.test(sourceBeforeFirst)
+    ? ["", ...LOST_LIGATURE_LETTERS]
+    : [""];
+  let previousSourceToken: QuoteTextToken | undefined;
   let lastMatchedSourceIndex = params.sourceTokenIndex - 1;
   for (
     let sourceCursor = params.sourceTokenIndex;
@@ -892,16 +1069,38 @@ function matchTokenAlignmentStep(params: {
     sourceCursor += 1
   ) {
     if (isLikelyLayoutNumberToken(params.sourceIndex, sourceCursor)) continue;
-    sourceText += sourceTokens[sourceCursor].text;
+    const token = sourceTokens[sourceCursor];
+    const ligatureGap =
+      previousSourceToken !== undefined &&
+      isLigatureLossGap(
+        params.sourceIndex.sourceText.slice(
+          previousSourceToken.sourceEnd,
+          token.sourceStart,
+        ),
+        previousSourceToken.text,
+        token.text,
+      );
+    const nextSpellings: string[] = [];
+    for (const spelling of sourceSpellings) {
+      nextSpellings.push(spelling + token.text);
+      if (!ligatureGap) continue;
+      for (const ligature of LOST_LIGATURE_LETTERS) {
+        nextSpellings.push(spelling + ligature + token.text);
+      }
+    }
+    sourceSpellings = nextSpellings.filter((spelling) =>
+      queryToken.text.startsWith(spelling),
+    );
+    previousSourceToken = token;
     lastMatchedSourceIndex = sourceCursor;
-    if (sourceText === queryToken.text) {
+    if (sourceSpellings.includes(queryToken.text)) {
       return {
         nextSourceIndex: sourceCursor + 1,
         nextQueryIndex: params.queryTokenIndex + 1,
         lastMatchedSourceIndex,
       };
     }
-    if (sourceText.length >= queryToken.text.length) break;
+    if (!sourceSpellings.length) break;
   }
 
   let queryText = "";
@@ -989,6 +1188,22 @@ export function collectQuoteTextAlignmentRunsAllowingLayoutFragments(
     return [];
   }
 
+  const canCacheAlignment =
+    queryIndex.sourceText.length <= MAX_CACHED_ALIGNMENT_QUERY_LENGTH;
+  const alignmentCacheKey = canCacheAlignment
+    ? `${queryIndex.canonicalText}\u0000${queryIndex.sourceText}`
+    : "";
+  let sourceAlignmentCache: Map<string, QuoteTextAlignmentRun[]> | undefined;
+  if (canCacheAlignment) {
+    sourceAlignmentCache = quoteAlignmentRunsCache.get(sourceIndex);
+    const cachedRuns = sourceAlignmentCache?.get(alignmentCacheKey);
+    if (cachedRuns) {
+      sourceAlignmentCache!.delete(alignmentCacheKey);
+      sourceAlignmentCache!.set(alignmentCacheKey, cachedRuns);
+      return cachedRuns.slice();
+    }
+  }
+
   type AlignmentSuffix = {
     sourceTokenEnd: number;
     queryTokenEnd: number;
@@ -999,12 +1214,9 @@ export function collectQuoteTextAlignmentRunsAllowingLayoutFragments(
     lastMatchedSourceIndex: number | null;
   };
 
-  const sourceLayoutTokens = sourceIndex.tokens.map((_token, tokenIndex) =>
-    isLikelyLayoutNumberToken(sourceIndex, tokenIndex),
-  );
-  const queryLayoutTokens = queryIndex.tokens.map((_token, tokenIndex) =>
-    isLikelyLayoutNumberToken(queryIndex, tokenIndex),
-  );
+  const sourceLayoutTokens = getLayoutNumberTokens(sourceIndex);
+  const queryLayoutTokens = getLayoutNumberTokens(queryIndex);
+  const queryFirstCharIndex = getQuoteFirstCharIndex(queryIndex);
   const suffixes = new Map<number, AlignmentSuffix>();
   const continuationStates = new Set<number>();
   const stateKeyFor = (sourceTokenIndex: number, queryTokenIndex: number) =>
@@ -1088,23 +1300,39 @@ export function collectQuoteTextAlignmentRunsAllowingLayoutFragments(
   };
 
   const candidates: QuoteTextAlignmentRun[] = [];
+  const allQueryIndices =
+    queryFirstCharIndex.emptyTokenIndices.length > 0 ||
+    sourceIndex.tokens.some((token) => !token.text.length)
+      ? Array.from({ length: queryTokenCount }, (_unused, idx) => idx)
+      : null;
   for (
     let sourceTokenStart = 0;
     sourceTokenStart < sourceTokenCount;
     sourceTokenStart += 1
   ) {
     if (sourceLayoutTokens[sourceTokenStart]) continue;
-    for (
-      let queryTokenStart = 0;
-      queryTokenStart < queryTokenCount;
-      queryTokenStart += 1
-    ) {
+    const sourceToken = sourceIndex.tokens[sourceTokenStart];
+    const queryStarts = !sourceToken.text.length
+      ? allQueryIndices!
+      : queryFirstCharIndex.emptyTokenIndices.length > 0
+        ? mergeSortedIndices(
+            queryFirstCharIndex.byFirstCodeUnit.get(
+              sourceToken.text.charCodeAt(0),
+            ) || [],
+            queryFirstCharIndex.emptyTokenIndices,
+          )
+        : queryFirstCharIndex.byFirstCodeUnit.get(
+            sourceToken.text.charCodeAt(0),
+          );
+    if (!queryStarts?.length) continue;
+    for (let qi = 0; qi < queryStarts.length; qi += 1) {
+      const queryTokenStart = queryStarts[qi];
       if (queryLayoutTokens[queryTokenStart]) continue;
       const stateKey = stateKeyFor(sourceTokenStart, queryTokenStart);
       if (continuationStates.has(stateKey)) continue;
       if (
         !tokensCanStartAlignmentRun(
-          sourceIndex.tokens[sourceTokenStart],
+          sourceToken,
           queryIndex.tokens[queryTokenStart],
         )
       ) {
@@ -1117,7 +1345,7 @@ export function collectQuoteTextAlignmentRunsAllowingLayoutFragments(
       ) {
         continue;
       }
-      const firstSourceToken = sourceIndex.tokens[sourceTokenStart];
+      const firstSourceToken = sourceToken;
       const lastSourceToken = sourceIndex.tokens[suffix.lastMatchedSourceIndex];
       candidates.push({
         sourceTokenStart,
@@ -1128,6 +1356,19 @@ export function collectQuoteTextAlignmentRunsAllowingLayoutFragments(
         sourceEnd: lastSourceToken.sourceEnd,
       });
     }
+  }
+
+  if (canCacheAlignment) {
+    if (!sourceAlignmentCache) {
+      sourceAlignmentCache = new Map();
+      quoteAlignmentRunsCache.set(sourceIndex, sourceAlignmentCache);
+    }
+    if (sourceAlignmentCache.size >= MAX_CACHED_ALIGNMENT_QUERIES_PER_SOURCE) {
+      const oldestKey = sourceAlignmentCache.keys().next().value;
+      if (oldestKey !== undefined) sourceAlignmentCache.delete(oldestKey);
+    }
+    sourceAlignmentCache.set(alignmentCacheKey, candidates);
+    return candidates.slice();
   }
 
   return candidates;
@@ -1149,14 +1390,58 @@ export function findQuoteSourceSpansAllowingLayoutArtifacts(
   );
 }
 
+/**
+ * The displayed text without the one sentence-final mark after its last word,
+ * or null when it has none. "…sensory cortex." becomes "…sensory cortex".
+ */
+function withoutTrailingTerminalMark(
+  queryIndex: QuoteTextIndex,
+): string | null {
+  const lastToken = queryIndex.tokens[queryIndex.tokens.length - 1];
+  if (!lastToken) return null;
+  const tail = queryIndex.sourceText.slice(lastToken.sourceEnd);
+  const strippedTail = tail.replace(/[.!?。！？](?=[^.!?。！？]*$)/u, "");
+  if (strippedTail === tail) return null;
+  return queryIndex.sourceText.slice(0, lastToken.sourceEnd) + strippedTail;
+}
+
 export function findQuoteSourceSpansAllowingLayoutArtifactsFromIndex(
+  index: QuoteTextIndex,
+  queryIndex: QuoteTextIndex,
+): QuoteTextAlignedSourceSpan[] {
+  const spans = findStrictQuoteSourceSpansFromIndex(index, queryIndex);
+  if (spans.length || !queryRequiresTerminalSentenceBoundary(queryIndex)) {
+    return spans;
+  }
+  // A quote cut at a clause boundary often gets a period the source does not
+  // have there ("…sensory cortex." for "…sensory cortex, and …"). Retry once
+  // without that one mark. Every word must still match in order, and the
+  // source must end a clause there (comma, semicolon, colon, dash or closing
+  // bracket): "…increased." never matches "…increased during the trials".
+  // Callers see a span text that differs from the displayed quote, so the
+  // match is recorded as a normalized span, not an exact one.
+  const relaxedQuery = withoutTrailingTerminalMark(queryIndex);
+  if (relaxedQuery === null) return spans;
+  return findStrictQuoteSourceSpansFromIndex(
+    index,
+    buildQuoteTextIndex(relaxedQuery),
+  )
+    .filter(
+      (span) =>
+        /[,;:)\]]["'”’]?$/u.test(span.text) ||
+        /^[\s\u0003]*[—–]/u.test(index.sourceText.slice(span.sourceEnd)),
+    )
+    .map((span, occurrenceIndex) => ({ ...span, occurrenceIndex }));
+}
+
+function findStrictQuoteSourceSpansFromIndex(
   index: QuoteTextIndex,
   queryIndex: QuoteTextIndex,
 ): QuoteTextAlignedSourceSpan[] {
   const sourceView = quoteTextLayoutViews.get(index);
   const queryView = quoteTextLayoutViews.get(queryIndex);
   if (sourceView || queryView) {
-    return findQuoteSourceSpansAllowingLayoutArtifactsFromIndex(
+    return findStrictQuoteSourceSpansFromIndex(
       sourceView?.index || index,
       queryView?.index || queryIndex,
     ).map((span) => {
@@ -1175,17 +1460,33 @@ export function findQuoteSourceSpansAllowingLayoutArtifactsFromIndex(
   }
   if (!index.tokens.length || !queryIndex.tokens.length) return [];
   const firstQueryToken = queryIndex.tokens[0];
-  const canFilterCandidateStarts = !isLikelyLayoutNumberToken(queryIndex, 0);
+  const sourceLayoutTokens = getLayoutNumberTokens(index);
+  const queryLayoutTokens = getLayoutNumberTokens(queryIndex);
+  const canFilterCandidateStarts = !queryLayoutTokens[0];
+  let candidateStarts: number[] | null = null;
+  if (canFilterCandidateStarts && firstQueryToken?.text.length) {
+    const sourceFirstCharIndex = getQuoteFirstCharIndex(index);
+    const matching =
+      sourceFirstCharIndex.byFirstCodeUnit.get(
+        firstQueryToken.text.charCodeAt(0),
+      ) || [];
+    candidateStarts = sourceFirstCharIndex.emptyTokenIndices.length
+      ? mergeSortedIndices(matching, sourceFirstCharIndex.emptyTokenIndices)
+      : matching;
+    if (!candidateStarts.length) return [];
+  }
 
   const spans: QuoteTextAlignedSourceSpan[] = [];
   const seen = new Set<string>();
-  for (
-    let candidateStart = 0;
-    candidateStart < index.tokens.length;
-    candidateStart += 1
-  ) {
+  const loopLimit = candidateStarts
+    ? candidateStarts.length
+    : index.tokens.length;
+  for (let loopIndex = 0; loopIndex < loopLimit; loopIndex += 1) {
+    const candidateStart = candidateStarts
+      ? candidateStarts[loopIndex]
+      : loopIndex;
     if (
-      isLikelyLayoutNumberToken(index, candidateStart) &&
+      sourceLayoutTokens[candidateStart] &&
       index.tokens[candidateStart]?.text !== queryIndex.tokens[0]?.text
     ) {
       continue;

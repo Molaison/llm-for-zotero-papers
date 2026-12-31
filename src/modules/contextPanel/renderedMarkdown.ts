@@ -1,9 +1,12 @@
 import { config } from "../../../package.json";
 import {
   buildSafeSvgMarkup,
+  svgMarkupToDataUri,
   renderMathPreviewHtml,
   renderMarkdown,
+  renderMarkdownMemoized,
   renderMarkdownWithLegacyParser,
+  type OpenFigureMode,
 } from "../../utils/markdown";
 import {
   createInlineSvgElement,
@@ -16,21 +19,93 @@ import {
   getCachedMermaidSvg,
   invalidateMermaidSvg,
 } from "./mermaidSvgCache";
+import { mountDiagramTabZoom } from "./figureViewer";
 import {
   openStandaloneMermaidWindow,
   openStandaloneSvgWindow,
+  openStandaloneViewerWindow,
 } from "./standaloneMermaidWindow";
 import { sanitizeText } from "../../utils/textSanitization";
+import type { QuoteCitation } from "../../shared/types";
+import { PARAGRAPH_CITATION_TOKEN_PATTERN } from "./quoteRenderPlan";
+import { stripSelectionChrome } from "./selectionMarkdown";
+import {
+  buildHtmlPreviewExportDocument,
+  createSandboxedHtmlFrame,
+  type HtmlPreviewFit,
+} from "./htmlPreviewFrame";
+import { t } from "../../utils/i18n";
+import {
+  PREVIEW_SURFACE_ATTRIBUTE,
+  STANDALONE_CHAT_ROOT_ID,
+  STANDALONE_THEME_ATTRIBUTE,
+  getPreviewThemeKey,
+  isDarkCssColor,
+  applySvgPreviewTheme,
+  buildSvgExportMarkup,
+  previewThemeFor,
+  needsPreviewThemeSheet,
+  resolvePreviewColorNames,
+  usesPreviewTheme,
+} from "../../utils/previewTheme";
+import {
+  adoptContentBarButton,
+  appendContentBarButton,
+  appendContentCaption,
+  detectNumericColumns,
+  ensureContentBar,
+  isInFlatContentScope,
+  isInStandaloneContentScope,
+  isInTabZoomScope,
+  NUMERIC_CELL_CLASS,
+  parseHtmlTitle,
+  parseMermaidTitle,
+  parseSvgTitle,
+  tableRowsToCsv,
+} from "./contentChrome";
+import {
+  copyGeneratedImageToClipboard,
+  pickGeneratedImageSavePath,
+} from "./generatedImageRender";
+import { openFigureViewer } from "./figureViewer";
+import { getWheelZoomScale } from "./wheelZoom";
+import { copyTextToClipboard } from "./clipboard";
+import {
+  sanitizeFileName,
+  saveGeneratedImageAssetToPath,
+} from "../../services/images/generatedImageAssets";
+import {
+  revealLocalPath,
+  revealLocalPathLabel,
+  savedToFolderLabel,
+} from "../../utils/revealLocalPath";
+import {
+  NO_SIDE_ITEMS_ATTRIBUTE,
+  SIDE_ITEM_KIND_ATTRIBUTE,
+  appendMoveToSidePanelButton,
+  getSidePanelItemHost,
+  getSideItemRequestBuilder,
+  isOutsideAnswerContent,
+  registerSideItemRequest,
+  splitCodeFence,
+} from "./sidePanelItems";
 import {
   copySvgFigureAsPngToClipboard,
+  defaultRasterizeSvgToPngBytes,
   isMermaidFigureFenceLanguage,
 } from "./figureExport";
 
 export type RenderedMarkdownOptions = {
   deferEnrichment?: boolean;
-  preserveExisting?: boolean;
+  /** For text that is still streaming; settled text needs none. */
+  openFigures?: OpenFigureMode;
   resolveImage?: (src: string) => string | null;
   onAsyncContentRendered?: () => void;
+  /**
+   * False for content that is not part of the answer (the agent trace): its
+   * blocks get no "Move to side panel" button and no Miscellaneous row.
+   */
+  sideItems?: boolean;
 };
 
 type MermaidRenderOptions = {
@@ -42,12 +117,19 @@ const MERMAID_ERROR_MESSAGE_MAX_CHARS = 220;
 const MERMAID_ZOOM_MIN = 0.5;
 const MERMAID_ZOOM_MAX = 4;
 const MERMAID_ZOOM_STEP = 0.25;
-const MERMAID_WHEEL_ZOOM_DELTA_MAX = 24;
-const MERMAID_WHEEL_ZOOM_SENSITIVITY = 0.002;
 type MermaidThemeKey = "light" | "dark";
-const MERMAID_RENDER_VERSION = "3";
+// Invalidate both the SVG cache and already-mounted previews on a layout
+// or palette change. Older entries may have been measured in a hidden tab.
+const MERMAID_RENDER_VERSION = "6";
 const MERMAID_VENDOR_SCRIPT_URL = `chrome://${config.addonRef}/content/vendor/mermaid/mermaid.min.js`;
 
+/**
+ * Diagram colours that sit on the chat background instead of in a box: quiet
+ * tinted nodes with a hue-matched outline, plain text, grey edges, and a
+ * transparent canvas. Outlines are the accent hues blended to about 70% over
+ * the background, as plain hex (the renderer's colour maths rejects some
+ * alpha forms). A diagram's own classDef or style lines still win.
+ */
 const MERMAID_THEME_VARIABLES: Record<
   MermaidThemeKey,
   Record<string, string>
@@ -55,52 +137,52 @@ const MERMAID_THEME_VARIABLES: Record<
   light: {
     fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
     fontSize: "15px",
-    background: "#ffffff",
-    mainBkg: "#dbeafe",
-    primaryColor: "#dbeafe",
-    primaryTextColor: "#111827",
-    primaryBorderColor: "#3b82f6",
-    secondaryColor: "#dcfce7",
-    secondaryTextColor: "#111827",
-    secondaryBorderColor: "#22c55e",
-    tertiaryColor: "#fef3c7",
-    tertiaryTextColor: "#111827",
-    tertiaryBorderColor: "#f59e0b",
-    lineColor: "#4b5563",
-    defaultLinkColor: "#4b5563",
+    background: "transparent",
+    mainBkg: "#e8effd",
+    primaryColor: "#e8effd",
+    primaryTextColor: "#1d1d1f",
+    primaryBorderColor: "#80a5f4",
+    secondaryColor: "#fdeee6",
+    secondaryTextColor: "#1d1d1f",
+    secondaryBorderColor: "#ef9e76",
+    tertiaryColor: "#e5f4ec",
+    tertiaryTextColor: "#1d1d1f",
+    tertiaryBorderColor: "#6dbf9a",
+    lineColor: "#8a8a8a",
+    defaultLinkColor: "#8a8a8a",
     edgeLabelBackground: "#ffffff",
-    clusterBkg: "#ffffff",
-    clusterBorder: "#e5e7eb",
-    nodeBkg: "#dbeafe",
-    nodeBorder: "#3b82f6",
-    nodeTextColor: "#111827",
-    titleColor: "#111827",
-    textColor: "#111827",
+    clusterBkg: "#fafafa",
+    clusterBorder: "#e5e5e5",
+    nodeBkg: "#e8effd",
+    nodeBorder: "#80a5f4",
+    nodeTextColor: "#1d1d1f",
+    titleColor: "#1d1d1f",
+    textColor: "#1d1d1f",
   },
   dark: {
     fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
     fontSize: "15px",
-    background: "#151515",
-    mainBkg: "#dbeafe",
-    primaryColor: "#dbeafe",
-    primaryTextColor: "#111827",
-    primaryBorderColor: "#60a5fa",
-    secondaryColor: "#dcfce7",
-    secondaryTextColor: "#111827",
-    secondaryBorderColor: "#34d399",
-    tertiaryColor: "#fef3c7",
-    tertiaryTextColor: "#111827",
-    tertiaryBorderColor: "#f59e0b",
-    lineColor: "#d4d4d8",
-    defaultLinkColor: "#d4d4d8",
-    edgeLabelBackground: "#151515",
-    clusterBkg: "#171717",
-    clusterBorder: "#3f3f46",
-    nodeBkg: "#dbeafe",
-    nodeBorder: "#60a5fa",
-    nodeTextColor: "#111827",
-    titleColor: "#f8fafc",
-    textColor: "#f8fafc",
+    background: "transparent",
+    mainBkg: "#1f2a3d",
+    primaryColor: "#1f2a3d",
+    primaryTextColor: "#e6e6e6",
+    primaryBorderColor: "#3d61b1",
+    secondaryColor: "#33261f",
+    secondaryTextColor: "#e6e6e6",
+    secondaryBorderColor: "#ab5a32",
+    tertiaryColor: "#1d2f27",
+    tertiaryTextColor: "#e6e6e6",
+    tertiaryBorderColor: "#2a7b57",
+    lineColor: "#8a8a8a",
+    defaultLinkColor: "#8a8a8a",
+    edgeLabelBackground: "#1e1e1e",
+    clusterBkg: "#262626",
+    clusterBorder: "#3a3a3a",
+    nodeBkg: "#1f2a3d",
+    nodeBorder: "#3d61b1",
+    nodeTextColor: "#e6e6e6",
+    titleColor: "#e6e6e6",
+    textColor: "#e6e6e6",
   },
 };
 
@@ -148,161 +230,6 @@ function getMermaidConfig(themeKey: MermaidThemeKey) {
     ...MERMAID_BASE_CONFIG,
     themeVariables: MERMAID_THEME_VARIABLES[themeKey],
   };
-}
-
-function parseCssColorChannel(channel: string): number | null {
-  const value = channel.trim();
-  if (!value) return null;
-  if (value.endsWith("%")) {
-    const percent = Number.parseFloat(value.slice(0, -1));
-    if (!Number.isFinite(percent)) return null;
-    return Math.min(255, Math.max(0, (percent / 100) * 255));
-  }
-  const number = Number.parseFloat(value);
-  return Number.isFinite(number) ? Math.min(255, Math.max(0, number)) : null;
-}
-
-function parseCssColor(value: string): [number, number, number] | null {
-  const trimmed = value.trim();
-  const hex = trimmed.match(/^#([\da-f]{3}|[\da-f]{6})$/i);
-  if (hex) {
-    const raw = hex[1];
-    const expanded =
-      raw.length === 3
-        ? raw
-            .split("")
-            .map((char) => `${char}${char}`)
-            .join("")
-        : raw;
-    return [
-      Number.parseInt(expanded.slice(0, 2), 16),
-      Number.parseInt(expanded.slice(2, 4), 16),
-      Number.parseInt(expanded.slice(4, 6), 16),
-    ];
-  }
-
-  const rgb = trimmed.match(/^rgba?\((.+)\)$/i);
-  if (!rgb) return null;
-  const parts = rgb[1]
-    .replace(/\s*\/\s*[\d.]+%?\s*$/, "")
-    .split(/[\s,]+/)
-    .filter(Boolean);
-  if (parts.length < 3) return null;
-  const channels = parts.slice(0, 3).map(parseCssColorChannel);
-  if (channels.some((channel) => channel === null)) return null;
-  return channels as [number, number, number];
-}
-
-function getCssColorLuminance(color: [number, number, number]): number {
-  const [red, green, blue] = color.map((channel) => {
-    const normalized = channel / 255;
-    return normalized <= 0.03928
-      ? normalized / 12.92
-      : ((normalized + 0.055) / 1.055) ** 2.4;
-  });
-  return 0.2126 * red + 0.7152 * green + 0.0722 * blue;
-}
-
-function isLightCssColor(value: string): boolean {
-  const color = parseCssColor(value);
-  return color ? getCssColorLuminance(color) > 0.5 : false;
-}
-
-function isDarkCssColor(value: string): boolean {
-  const color = parseCssColor(value);
-  return color ? getCssColorLuminance(color) < 0.35 : false;
-}
-
-function isTransparentCssColor(value: string): boolean {
-  const normalized = value.trim().toLowerCase();
-  if (!normalized || normalized === "transparent") return true;
-  if (!/^rgba?\(/.test(normalized)) return false;
-  return /[,/]\s*0(?:\.0+)?%?\s*\)?$/.test(normalized);
-}
-
-function getCssColorTheme(value: string): MermaidThemeKey | null {
-  if (!value || isTransparentCssColor(value)) return null;
-  if (isLightCssColor(value)) return "light";
-  if (isDarkCssColor(value)) return "dark";
-  return null;
-}
-
-export function resolveMermaidThemeFromColors(
-  backgrounds: string[],
-  foregrounds: string[],
-  darkHint = false,
-): MermaidThemeKey {
-  for (const background of backgrounds) {
-    const theme = getCssColorTheme(background);
-    if (theme) return theme;
-  }
-
-  for (const foreground of foregrounds) {
-    if (!foreground || isTransparentCssColor(foreground)) continue;
-    if (isDarkCssColor(foreground)) return "light";
-    if (isLightCssColor(foreground)) return "dark";
-  }
-
-  return darkHint ? "dark" : "light";
-}
-
-function getMermaidThemeElements(
-  doc: Document,
-  anchor?: HTMLElement,
-): HTMLElement[] {
-  const elements: HTMLElement[] = [];
-  const add = (element: Element | null | undefined) => {
-    if (
-      element &&
-      element.nodeType === 1 &&
-      !elements.includes(element as HTMLElement)
-    ) {
-      elements.push(element as HTMLElement);
-    }
-  };
-  add(anchor?.closest(".llm-panel"));
-  add(anchor?.closest(".llm-rendered-markdown"));
-  add(doc.body);
-  add(doc.documentElement);
-  return elements;
-}
-
-function getMermaidThemeKey(
-  doc: Document,
-  anchor?: HTMLElement,
-): MermaidThemeKey {
-  const root = doc.documentElement;
-  const body = doc.body;
-  const darkHint = Boolean(
-    anchor?.closest(".window-is-dark") ||
-    root?.classList.contains("window-is-dark") ||
-    body?.classList.contains("window-is-dark") ||
-    root?.hasAttribute("lwtheme-brighttext"),
-  );
-
-  const win = doc.defaultView;
-  if (!win) return darkHint ? "dark" : "light";
-  const backgrounds: string[] = [];
-  const foregrounds: string[] = [];
-  for (const element of getMermaidThemeElements(doc, anchor)) {
-    const computed = win.getComputedStyle(element);
-    if (!computed) continue;
-    backgrounds.push(
-      computed.backgroundColor,
-      computed.getPropertyValue("--material-sidepane").trim(),
-      computed.getPropertyValue("--material-background").trim(),
-    );
-    foregrounds.push(
-      computed.getPropertyValue("--fill-primary").trim(),
-      computed.color,
-    );
-  }
-
-  return resolveMermaidThemeFromColors(
-    backgrounds.filter(Boolean),
-    foregrounds.filter(Boolean),
-    darkHint,
-  );
 }
 
 async function initializeMermaidRenderer(
@@ -434,7 +361,12 @@ function ensureMermaidThemeWatcher(doc: Document, root?: ParentNode): void {
     const observer = new MutationObserverCtor(scheduleRerender);
     observer.observe(element, {
       attributes: true,
-      attributeFilter: ["class", "style", "lwtheme-brighttext"],
+      attributeFilter: [
+        "class",
+        "style",
+        "lwtheme-brighttext",
+        STANDALONE_THEME_ATTRIBUTE,
+      ],
     });
     watcher.observations.push({ target: element, observer });
   };
@@ -442,9 +374,12 @@ function ensureMermaidThemeWatcher(doc: Document, root?: ParentNode): void {
   // Only elements that outlive a single render are observed. The rendered
   // markdown root is replaced on every render, and the theme re-render walks
   // the whole document anyway, so observing it would grow the list without
-  // catching any theme change these three do not already catch.
+  // catching any theme change these do not already catch.
   observeElement(doc.documentElement);
   observeElement(doc.body);
+  // The standalone window: its copy of Zotero's theme lands after the
+  // prefers-color-scheme change, so the switch is caught here.
+  observeElement(doc.getElementById?.(STANDALONE_CHAT_ROOT_ID));
   if (root && root.nodeType === 1) {
     observeElement((root as Element).closest(".llm-panel"));
   }
@@ -462,7 +397,18 @@ export function renderAssistantMarkdownHtmlForChat(
   text: string,
   options?: RenderedMarkdownOptions,
 ): string {
-  return renderMarkdown(sanitizeText(text), options);
+  const safeText = sanitizeText(text);
+  // Settled text renders through the output cache; a streaming tail
+  // (deferEnrichment) changes every frame, and an image resolver makes the
+  // output depend on more than the text.
+  if (
+    !options?.deferEnrichment &&
+    !options?.resolveImage &&
+    !options?.openFigures
+  ) {
+    return renderMarkdownMemoized(safeText);
+  }
+  return renderMarkdown(safeText, options);
 }
 
 const SAFE_RENDERED_MARKDOWN_TAGS = new Set([
@@ -603,20 +549,6 @@ function hasRenderedMarkdownAncestorClass(
   return false;
 }
 
-function isSafeKatexSvgElement(element: Element): boolean {
-  return (
-    KATEX_SVG_TAGS.has(getRenderedMarkdownTagName(element)) &&
-    hasRenderedMarkdownAncestorClass(element, "katex")
-  );
-}
-
-function isSafeRenderedMarkdownElement(element: Element): boolean {
-  const tagName = getRenderedMarkdownTagName(element);
-  return (
-    SAFE_RENDERED_MARKDOWN_TAGS.has(tagName) || isSafeKatexSvgElement(element)
-  );
-}
-
 function isKatexSvgNumber(value: string): boolean {
   return /^-?(?:\d+(?:\.\d+)?|\.\d+)$/.test(value);
 }
@@ -671,13 +603,13 @@ function isSafeKatexSvgAttribute(
 }
 
 function isSafeRenderedMarkdownAttribute(
-  element: Element,
+  tagName: string,
+  katexSvg: boolean,
   attrName: string,
   attrValue: string,
 ): boolean {
-  const tagName = getRenderedMarkdownTagName(element);
   if (!attrName || attrName.startsWith("on")) return false;
-  if (isSafeKatexSvgElement(element)) {
+  if (katexSvg) {
     return isSafeKatexSvgAttribute(tagName, attrName, attrValue);
   }
   if (SAFE_GLOBAL_MARKDOWN_ATTRS.has(attrName)) return true;
@@ -703,34 +635,19 @@ function isSafeRenderedMarkdownAttribute(
   return false;
 }
 
-export function isSafeRenderedMarkdownElementForTests(
-  element: Element,
-): boolean {
-  return isSafeRenderedMarkdownElement(element);
-}
-
-export function isSafeRenderedMarkdownAttributeForTests(
-  element: Element,
-  attrName: string,
-  attrValue: string,
-): boolean {
-  return isSafeRenderedMarkdownAttribute(
-    element,
-    attrName.toLowerCase(),
-    attrValue,
-  );
-}
-
 export function sanitizeRenderedMarkdownFragment(
   fragment: ParentNode,
   doc: Document,
 ): void {
-  const elements = Array.from(
-    fragment.querySelectorAll("*") as any,
-  ) as Element[];
+  // querySelectorAll returns a snapshot. Check the element and its SVG
+  // ancestry once, even for math nodes with several attributes.
+  const elements = fragment.querySelectorAll("*") as Iterable<Element>;
   for (const element of elements) {
     const tagName = getRenderedMarkdownTagName(element);
-    if (!isSafeRenderedMarkdownElement(element)) {
+    const katexSvg =
+      KATEX_SVG_TAGS.has(tagName) &&
+      hasRenderedMarkdownAncestorClass(element, "katex");
+    if (!SAFE_RENDERED_MARKDOWN_TAGS.has(tagName) && !katexSvg) {
       element.parentNode?.replaceChild(
         doc.createTextNode(element.textContent || ""),
         element,
@@ -738,9 +655,19 @@ export function sanitizeRenderedMarkdownFragment(
       continue;
     }
 
-    for (const attr of Array.from(element.attributes)) {
-      const attrName = attr.name.toLowerCase();
-      if (!isSafeRenderedMarkdownAttribute(element, attrName, attr.value)) {
+    // Attribute collections are live. Walk backwards so removing one never
+    // skips its neighbour or requires a separate array for every element.
+    const attributes = element.attributes;
+    for (let i = attributes.length - 1; i >= 0; i--) {
+      const attr = attributes[i];
+      if (
+        !isSafeRenderedMarkdownAttribute(
+          tagName,
+          katexSvg,
+          attr.name.toLowerCase(),
+          attr.value,
+        )
+      ) {
         element.removeAttribute(attr.name);
       }
     }
@@ -1076,19 +1003,29 @@ type MermaidRenderTarget = {
   cleanup: () => void;
 };
 
-function createMermaidRenderHost(
-  doc: Document,
-  preview: HTMLElement,
-): HTMLElement {
-  const host = doc.createElementNS(HTML_NAMESPACE, "div") as HTMLElement;
+function createMermaidRenderHost(doc: Document): HTMLElement {
+  // A reader tab, a folded answer or a Markdown fragment can be hidden or
+  // detached. In that case Gecko cannot measure Mermaid's sandbox iframe:
+  // labels get zero size and the viewBox contains only the diagram padding.
+  // Give it a laid-out host independent of the answer, in its own window.
+  // Some renderers (e.g. sequenceDiagram) also measure text by selecting
+  // "body" in the renderer's window. XUL windows have no HTML body.
+  const body = doc.body || doc.querySelector("body");
+  const host = doc.createElementNS(
+    HTML_NAMESPACE,
+    body ? "div" : "body",
+  ) as HTMLElement;
   host.setAttribute("aria-hidden", "true");
-  host.style.position = "absolute";
+  host.style.position = "fixed";
+  host.style.margin = "0";
   host.style.left = "-10000px";
   host.style.top = "0";
   host.style.width = "800px";
-  host.style.height = "1px";
+  host.style.height = "600px";
   host.style.overflow = "hidden";
-  preview.appendChild(host);
+  host.style.pointerEvents = "none";
+  host.style.opacity = "0";
+  (body || doc.documentElement).appendChild(host);
   return host;
 }
 
@@ -1131,11 +1068,10 @@ function createMermaidCytoscapeStylesheetSentinel(
 
 function createMermaidRenderTarget(
   doc: Document,
-  preview: HTMLElement,
   source: string,
 ): MermaidRenderTarget {
   if (!needsMermaidCytoscapeLayoutHost(source)) {
-    const container = createMermaidRenderHost(doc, preview);
+    const container = createMermaidRenderHost(doc);
     return {
       container,
       documentBody: container,
@@ -1143,7 +1079,7 @@ function createMermaidRenderTarget(
     };
   }
 
-  const wrapper = createMermaidRenderHost(doc, preview);
+  const wrapper = createMermaidRenderHost(doc);
   const styleSentinel = createMermaidCytoscapeStylesheetSentinel(doc);
   const layoutHost = createMermaidCytoscapeLayoutHost(doc);
   const container = doc.createElementNS(HTML_NAMESPACE, "div") as HTMLElement;
@@ -1315,18 +1251,11 @@ function setMermaidPreviewError(preview: HTMLElement, error?: unknown): void {
     ? `Unable to render Mermaid diagram: ${reason}`
     : "Unable to render Mermaid diagram.";
   if (reason) preview.title = reason;
+  syncFlatPreviewBarState(preview);
 }
 
 function clampMermaidZoom(scale: number): number {
   return Math.min(MERMAID_ZOOM_MAX, Math.max(MERMAID_ZOOM_MIN, scale));
-}
-
-function getMermaidWheelZoomScale(scale: number, deltaY: number): number {
-  const boundedDelta = Math.min(
-    MERMAID_WHEEL_ZOOM_DELTA_MAX,
-    Math.max(-MERMAID_WHEEL_ZOOM_DELTA_MAX, deltaY),
-  );
-  return scale * Math.exp(-boundedDelta * MERMAID_WHEEL_ZOOM_SENSITIVITY);
 }
 
 function formatMermaidZoomLabel(scale: number): string {
@@ -1365,6 +1294,28 @@ function openSvgViewer(
   themeKey: MermaidThemeKey,
   options: SvgViewerOptions,
 ): void {
+  const svg = createInlineSvgElement(
+    doc,
+    svgMarkup,
+    "llm-mermaid-viewer-svg",
+    options.ariaLabel,
+  );
+  if (!svg) return;
+  openPreviewViewer(doc, svg, fallbackMount, themeKey, options, true);
+}
+
+/**
+ * The full-window viewer shell shared by SVG, Mermaid, and HTML previews.
+ * `zoomable` adds the zoom controls, which scale the content's width.
+ */
+function openPreviewViewer(
+  doc: Document,
+  content: HTMLElement | SVGElement,
+  fallbackMount: HTMLElement,
+  themeKey: MermaidThemeKey,
+  options: SvgViewerOptions,
+  zoomable: boolean,
+): void {
   const viewer = doc.createElement("div");
   viewer.className = "llm-mermaid-viewer";
   viewer.tabIndex = -1;
@@ -1399,28 +1350,26 @@ function openSvgViewer(
     options.closeTitle,
   );
   close.classList.add("llm-mermaid-viewer-close");
-  toolbar.append(zoomOut, zoomIn, resetZoom, close);
+  if (zoomable) {
+    toolbar.append(zoomOut, zoomIn, resetZoom, close);
+  } else {
+    toolbar.append(close);
+  }
 
   const viewport = doc.createElement("div");
   viewport.className = "llm-mermaid-viewer-viewport";
 
-  const svg = createInlineSvgElement(
-    doc,
-    svgMarkup,
-    "llm-mermaid-viewer-svg",
-    options.ariaLabel,
-  );
-  if (!svg) return;
-  viewport.appendChild(svg);
+  viewport.appendChild(content);
   panel.append(toolbar, viewport);
   viewer.appendChild(panel);
 
   let scale = 1;
   const applyZoom = (nextScale: number) => {
+    if (!zoomable) return;
     scale = clampMermaidZoom(nextScale);
     const label = formatMermaidZoomLabel(scale);
     viewer.dataset.mermaidZoom = label;
-    svg.style.width = label;
+    content.style.width = label;
     zoomOut.disabled = scale <= MERMAID_ZOOM_MIN;
     zoomIn.disabled = scale >= MERMAID_ZOOM_MAX;
   };
@@ -1448,9 +1397,10 @@ function openSvgViewer(
     if (event.target === viewer) closeViewer();
   });
   viewport.addEventListener("wheel", (event: WheelEvent) => {
+    if (!zoomable) return;
     if (!event.metaKey && !event.ctrlKey) return;
     event.preventDefault();
-    applyZoom(getMermaidWheelZoomScale(scale, event.deltaY));
+    applyZoom(getWheelZoomScale(scale, event));
   });
   doc.addEventListener("keydown", handleKeyDown);
 
@@ -1488,42 +1438,128 @@ function renderMermaidImagePreview(
     svgMarkup,
     "llm-mermaid-static-svg",
   );
-  if (!svg) {
-    setMermaidPreviewError(preview);
-    return;
-  }
+  if (!svg) throw new Error("Mermaid could not measure the diagram.");
   viewport.appendChild(svg);
-
-  const openButton = createMermaidZoomButton(
-    doc,
-    MERMAID_PREVIEW_OPEN_ICON,
-    "Open Mermaid diagram viewer",
-  );
-  openButton.classList.add("llm-mermaid-open-btn");
-  openButton.addEventListener("click", () => {
-    const currentThemeKey = getMermaidThemeKey(doc, preview);
-    if (currentThemeKey !== themeKey) {
-      preview.dataset.mermaidState = "pending";
-      void renderMermaidBlocks(
-        preview.closest(".llm-rendered-markdown") || doc,
-        doc,
-      );
-      return;
-    }
-    const opened = openStandaloneMermaidWindow(doc, {
-      svgMarkup,
-      source,
-      themeKey,
-    });
-    if (!opened) openMermaidViewer(doc, svgMarkup, preview, themeKey);
-  });
 
   delete preview.dataset.mermaidZoom;
   preview.dataset.llmRenderedSvg = svgMarkup;
-  preview.replaceChildren(viewport, openButton);
+  if (isInFlatContentScope(preview)) {
+    // The flat style has no corner buttons: the hover bar built beside the
+    // preview opens the full view and the side panel.
+    preview.replaceChildren(viewport);
+    // A side panel tab zooms the diagram like a figure tab does.
+    if (isInTabZoomScope(preview)) mountDiagramTabZoom(preview, svg);
+    syncFlatPreviewBarState(preview);
+  } else {
+    const openButton = createMermaidZoomButton(
+      doc,
+      MERMAID_PREVIEW_OPEN_ICON,
+      "Open Mermaid diagram viewer",
+    );
+    openButton.classList.add("llm-mermaid-open-btn");
+    openButton.addEventListener("click", () =>
+      openMermaidPreviewFullView(doc, preview, svgMarkup, themeKey, source),
+    );
+    preview.replaceChildren(viewport, openButton);
+    attachSideItemMoveButton(doc, preview, "mermaid", source);
+  }
   syncFigureCopyButtonStateForShell(
     preview.closest(".llm-codeblock-shell") as HTMLElement | null,
   );
+}
+
+/** Shows a diagram that is still being written; it gets no controls yet. */
+export function mountLiveMermaidSvg(
+  preview: HTMLElement,
+  doc: Document,
+  svgMarkup: string,
+): SVGSVGElement | null {
+  const svg = createInlineMermaidSvgElement(
+    doc,
+    svgMarkup,
+    "llm-mermaid-static-svg",
+  );
+  if (!svg) return null;
+  const viewport = doc.createElement("div");
+  viewport.className = "llm-mermaid-static-viewport";
+  viewport.appendChild(svg);
+  setMermaidThemeDataset(preview, getPreviewThemeKey(doc, preview));
+  preview.dataset.mermaidState = "rendered";
+  preview.replaceChildren(viewport);
+  return svg;
+}
+
+/** A rendered diagram in the shared full-view window (or the overlay). */
+function openMermaidPreviewFullView(
+  doc: Document,
+  preview: HTMLElement,
+  svgMarkup: string,
+  themeKey: MermaidThemeKey,
+  source: string,
+): void {
+  const currentThemeKey = getPreviewThemeKey(doc, preview);
+  if (currentThemeKey !== themeKey) {
+    preview.dataset.mermaidState = "pending";
+    void renderMermaidBlocks(
+      preview.closest(".llm-rendered-markdown") || doc,
+      doc,
+    );
+    return;
+  }
+  const opened = openStandaloneMermaidWindow(doc, {
+    svgMarkup,
+    source,
+    themeKey,
+  });
+  if (!opened) openMermaidViewer(doc, svgMarkup, preview, themeKey);
+}
+
+/** A drawing in the shared full-view window (or the overlay). */
+function openSvgPreviewFullView(
+  doc: Document,
+  preview: HTMLElement,
+  svgMarkup: string,
+): void {
+  // A paper drawing opens on the white (light) viewer in every theme; a
+  // themed one carries its sheet into the viewer.
+  const themeKey = previewThemeFor(svgMarkup, getPreviewThemeKey(doc, preview));
+  const viewerMarkup = needsPreviewThemeSheet(svgMarkup)
+    ? applySvgPreviewTheme(svgMarkup, themeKey)
+    : svgMarkup;
+  const opened = openStandaloneSvgWindow(doc, {
+    svgMarkup: viewerMarkup,
+    themeKey,
+    title: "SVG Preview",
+    ariaLabel: "SVG preview",
+    toolbarLabel: "SVG preview controls",
+    zoomTargetLabel: "SVG preview",
+  });
+  if (!opened) {
+    openSvgViewer(doc, viewerMarkup, preview, themeKey, {
+      ariaLabel: "SVG preview",
+      toolbarLabel: "SVG preview viewer controls",
+      zoomTargetLabel: "SVG preview",
+      closeTitle: "Close SVG preview viewer",
+    });
+  }
+}
+
+/** A web page in the shared full-view window (or the overlay). */
+function openHtmlPreviewFullView(
+  doc: Document,
+  preview: HTMLElement,
+  source: string,
+): void {
+  const opened = openStandaloneViewerWindow(doc, {
+    kind: "html",
+    source,
+    title: t("HTML preview"),
+    themeKey: previewThemeFor(source, getPreviewThemeKey(doc, preview)),
+    // The dialog opens over the window the button is in.
+    saveAsHtml: (targetDoc) =>
+      saveFlatPreviewAsHtml(targetDoc, source, parseHtmlTitle(source)),
+  });
+  if (!opened) openHtmlPreviewViewer(doc, source, preview);
 }
 
 function attachRenderedSvgPreviewButtons(
@@ -1534,6 +1570,8 @@ function attachRenderedSvgPreviewButtons(
     root.querySelectorAll(".llm-svg-preview[data-llm-svg-source]"),
   ) as HTMLElement[];
   for (const preview of previews) {
+    // The flat style builds its own hover bar (attachFlatPreviewChrome).
+    if (isInFlatContentScope(preview)) continue;
     if (preview.querySelector(":scope > .llm-svg-open-btn")) continue;
     const svgMarkup = buildSafeSvgMarkup(preview.dataset.llmSvgSource || "");
     if (!svgMarkup) continue;
@@ -1544,26 +1582,262 @@ function attachRenderedSvgPreviewButtons(
       "Open SVG preview viewer",
     );
     openButton.classList.add("llm-mermaid-open-btn", "llm-svg-open-btn");
-    openButton.addEventListener("click", () => {
-      const themeKey = getMermaidThemeKey(doc, preview);
-      const opened = openStandaloneSvgWindow(doc, {
-        svgMarkup,
-        themeKey,
-        title: "SVG Preview",
-        ariaLabel: "SVG preview",
-        toolbarLabel: "SVG preview controls",
-        zoomTargetLabel: "SVG preview",
-      });
-      if (!opened) {
-        openSvgViewer(doc, svgMarkup, preview, themeKey, {
-          ariaLabel: "SVG preview",
-          toolbarLabel: "SVG preview viewer controls",
-          zoomTargetLabel: "SVG preview",
-          closeTitle: "Close SVG preview viewer",
-        });
-      }
-    });
+    openButton.addEventListener("click", () =>
+      openSvgPreviewFullView(doc, preview, svgMarkup),
+    );
     preview.appendChild(openButton);
+    attachSideItemMoveButton(doc, preview, "svg", svgMarkup);
+  }
+}
+
+/** An HTML page in the full-window viewer, in the same safe box. */
+export function openHtmlPreviewViewer(
+  doc: Document,
+  source: string,
+  anchor: HTMLElement,
+): void {
+  const appTheme = getPreviewThemeKey(doc, anchor);
+  const viewerFrame = createSandboxedHtmlFrame(
+    doc,
+    source,
+    "llm-html-preview-viewer-frame",
+    appTheme,
+  );
+  openPreviewViewer(
+    doc,
+    viewerFrame,
+    anchor,
+    previewThemeFor(source, appTheme),
+    {
+      ariaLabel: t("HTML preview"),
+      toolbarLabel: t("HTML preview viewer controls"),
+      zoomTargetLabel: t("HTML preview"),
+      closeTitle: t("Close HTML preview viewer"),
+    },
+    false,
+  );
+}
+
+/** Past this height a chat page folds, with "Show the whole page" under it. */
+export const FLAT_HTML_FOLD_HEIGHT = 420;
+const FLAT_HTML_TALL_ATTRIBUTE = "data-llm-html-tall";
+
+/** The first painted background behind `element`: the chat's color. */
+export function readChatBackground(
+  doc: Document,
+  element: HTMLElement,
+): string | undefined {
+  const view = doc.defaultView;
+  for (let node: Element | null = element; node; node = node.parentElement) {
+    const color = view?.getComputedStyle?.(node)?.backgroundColor;
+    if (color && color !== "transparent" && !/^rgba\(.*,\s*0\)$/.test(color)) {
+      return color;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * A page in a chat answer is as tall as its content and uses the chat's font.
+ * A side panel tab fills its tab instead, so it does not fit.
+ */
+function htmlPreviewFitFor(
+  doc: Document,
+  preview: HTMLElement,
+): HtmlPreviewFit | undefined {
+  if (!isInFlatContentScope(preview)) return undefined;
+  if (isInStandaloneContentScope(preview)) return undefined;
+  return {
+    // Read at load, when the answer is in the window and has its styles.
+    readFont: () => {
+      const style = doc.defaultView?.getComputedStyle?.(preview);
+      return style?.fontFamily
+        ? `${style.fontSize}/${style.lineHeight} ${style.fontFamily}`
+        : undefined;
+    },
+    readBackground: () =>
+      preview.getAttribute(PREVIEW_SURFACE_ATTRIBUTE) === "themed"
+        ? readChatBackground(doc, preview)
+        : undefined,
+    onHeight: (height) =>
+      preview.setAttribute(
+        FLAT_HTML_TALL_ATTRIBUTE,
+        height > FLAT_HTML_FOLD_HEIGHT ? "true" : "false",
+      ),
+  };
+}
+
+function attachRenderedHtmlPreviews(root: ParentNode, doc: Document): void {
+  const previews = Array.from(
+    root.querySelectorAll(".llm-html-preview[data-llm-html-source]"),
+  ) as HTMLElement[];
+  for (const preview of previews) {
+    if (preview.dataset.llmHtmlHydrated === "true") continue;
+    const source = preview.dataset.llmHtmlSource || "";
+    if (!source.trim()) continue;
+    preview.dataset.llmHtmlHydrated = "true";
+
+    const appTheme = getPreviewThemeKey(doc, preview);
+    const frame = createSandboxedHtmlFrame(
+      doc,
+      source,
+      undefined,
+      appTheme,
+      htmlPreviewFitFor(doc, preview),
+    );
+    if (usesPreviewTheme(source)) preview.dataset.llmPreviewTheme = appTheme;
+    if (isInFlatContentScope(preview)) {
+      // Only the page: the hover bar (attachFlatPreviewChrome) has the rest.
+      preview.replaceChildren(frame);
+      continue;
+    }
+    const openButton = createMermaidZoomButton(
+      doc,
+      MERMAID_PREVIEW_OPEN_ICON,
+      t("Open HTML preview viewer"),
+    );
+    openButton.classList.add("llm-mermaid-open-btn", "llm-html-open-btn");
+    openButton.addEventListener("click", () =>
+      openHtmlPreviewFullView(doc, preview, source),
+    );
+    preview.replaceChildren(frame, openButton);
+    attachSideItemMoveButton(doc, preview, "html", source);
+  }
+}
+
+/**
+ * Recolors themed drawings and pages for the current theme. A drawing gets a
+ * new picture; a page gets a new frame, because its srcdoc must load only once
+ * (guardHtmlPreviewNavigation). Paper previews never change. Returns whether
+ * the root holds a themed preview, so the theme watcher is installed for it.
+ */
+function syncPreviewThemes(root: ParentNode, doc: Document): boolean {
+  const themed = `[${PREVIEW_SURFACE_ATTRIBUTE}="themed"]`;
+  const drawings = Array.from(
+    root.querySelectorAll(`.llm-svg-preview${themed}[data-llm-svg-source]`),
+  ) as HTMLElement[];
+  const pages = Array.from(
+    root.querySelectorAll(`.llm-html-preview${themed}[data-llm-html-source]`),
+  ) as HTMLElement[];
+  for (const preview of drawings) {
+    const theme = getPreviewThemeKey(doc, preview);
+    if (preview.dataset.llmPreviewTheme === theme) continue;
+    const svgMarkup = buildSafeSvgMarkup(preview.dataset.llmSvgSource || "");
+    // The picture may have moved into a tab's zoom stage.
+    const picture = preview.querySelector("img");
+    if (!svgMarkup || !picture) continue;
+    picture.setAttribute(
+      "src",
+      svgMarkupToDataUri(applySvgPreviewTheme(svgMarkup, theme)),
+    );
+    preview.dataset.llmPreviewTheme = theme;
+  }
+  for (const preview of pages) {
+    if (preview.dataset.llmHtmlHydrated !== "true") continue;
+    const theme = getPreviewThemeKey(doc, preview);
+    if (preview.dataset.llmPreviewTheme === theme) continue;
+    // A page that tried to leave was replaced by a note: leave it.
+    const oldFrame = preview.querySelector(":scope > iframe");
+    if (!oldFrame) continue;
+    const frame = createSandboxedHtmlFrame(
+      doc,
+      preview.dataset.llmHtmlSource || "",
+      oldFrame.getAttribute("class") || undefined,
+      theme,
+      htmlPreviewFitFor(doc, preview),
+    );
+    preview.replaceChild(frame, oldFrame);
+    preview.dataset.llmPreviewTheme = theme;
+  }
+  return drawings.length > 0 || pages.length > 0;
+}
+
+/**
+ * True where "Move to side panel" does not belong: inside a block that opted
+ * out of side items, and on flat reading surfaces outside the chat (a side
+ * panel tab is already the side panel).
+ */
+function hasNoSideItems(element: Element): boolean {
+  return isOutsideAnswerContent(element) || isInStandaloneContentScope(element);
+}
+
+/**
+ * The chat answers copy through a click handler on the chat box. A bar copy
+ * button on a standalone reading surface sits outside it, so it copies the
+ * block's source itself. It stops the click, so the chat's handler never runs
+ * for it twice.
+ */
+function bindStandaloneCopyButton(button: HTMLElement): void {
+  if (!isInStandaloneContentScope(button)) return;
+  if (button.dataset.standaloneCopyBound === "true") return;
+  button.dataset.standaloneCopyBound = "true";
+  button.addEventListener("click", (event: Event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const copyable = button.closest(".llm-copyable") as HTMLElement | null;
+    const source = copyable?.dataset.llmCopySource || "";
+    if (!source) return;
+    copyable?.setAttribute("data-copy-feedback", "copied");
+    void copyTextToClipboard(button, source).catch(() => undefined);
+  });
+}
+
+/**
+ * "Move to side panel" next to the open button, in the same corner. It exists
+ * only where the document has a side panel (the standalone window).
+ */
+function attachSideItemMoveButton(
+  doc: Document,
+  preview: HTMLElement,
+  kind: "mermaid" | "svg" | "html",
+  source: string,
+): void {
+  if (hasNoSideItems(preview)) return;
+  preview.setAttribute(SIDE_ITEM_KIND_ATTRIBUTE, kind);
+  appendMoveToSidePanelButton({
+    doc,
+    parent: preview,
+    className: "llm-mermaid-open-btn llm-side-move-glyph",
+    buildRequest: () => ({ kind, source, element: preview }),
+  });
+}
+
+/** "Move to side panel" in the header of a plain code block. */
+function attachRenderedCodeBlockMoveButtons(
+  root: ParentNode,
+  doc: Document,
+): void {
+  if (!getSidePanelItemHost(doc)) return;
+  const shells = Array.from(
+    root.querySelectorAll(".llm-codeblock-shell"),
+  ) as HTMLElement[];
+  for (const shell of shells) {
+    // Preview blocks carry their own →| beside ⛶ and are listed by kind.
+    if (
+      getVisualCodeBlockPreview(shell) ||
+      getDirectChildWithClass(shell, "llm-html-preview")
+    ) {
+      continue;
+    }
+    const header = getDirectChildWithClass(shell, "llm-codeblock-header");
+    const body = getDirectChildWithClass(shell, "llm-codeblock-body");
+    if (!header || !body || hasNoSideItems(shell)) continue;
+    shell.setAttribute(SIDE_ITEM_KIND_ATTRIBUTE, "code");
+    appendMoveToSidePanelButton({
+      doc,
+      parent: header,
+      className: "llm-render-code-move-btn llm-side-move-glyph",
+      buildRequest: () => {
+        // The copy source is the whole fence; the tab wants the inner code.
+        const copySource = (
+          shell.closest(".llm-copyable") as HTMLElement | null
+        )?.dataset.llmCopySource;
+        const { code, lang } = copySource
+          ? splitCodeFence(copySource)
+          : { code: body.textContent || "", lang: "" };
+        return { kind: "code", source: code, lang, element: shell };
+      },
+    });
   }
 }
 
@@ -1752,12 +2026,167 @@ function normalizeMermaidStyleDefinitionForTheme(
   return `${trimmed},color:#f8fafc`;
 }
 
+type Rgb = { r: number; g: number; b: number };
+
+function parseMermaidColor(value: string): Rgb | null {
+  const text = value
+    .trim()
+    .replace(/\s*!important\s*$/i, "")
+    .toLowerCase();
+  if (text === "white") return { r: 255, g: 255, b: 255 };
+  const hex = text.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/);
+  if (hex) {
+    const digits =
+      hex[1].length === 3
+        ? hex[1]
+            .split("")
+            .map((c) => c + c)
+            .join("")
+        : hex[1];
+    return {
+      r: parseInt(digits.slice(0, 2), 16),
+      g: parseInt(digits.slice(2, 4), 16),
+      b: parseInt(digits.slice(4, 6), 16),
+    };
+  }
+  const rgb = text.match(
+    /^rgb\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*\)$/,
+  );
+  if (rgb) {
+    return { r: +rgb[1], g: +rgb[2], b: +rgb[3] };
+  }
+  return null;
+}
+
+/** Hue (degrees), saturation and lightness (0..1) of an sRGB colour. */
+function rgbToHsl(color: Rgb): { h: number; s: number; l: number } {
+  const r = color.r / 255;
+  const g = color.g / 255;
+  const b = color.b / 255;
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const l = (max + min) / 2;
+  const d = max - min;
+  if (d === 0) return { h: 0, s: 0, l };
+  const s = d / (1 - Math.abs(2 * l - 1));
+  let h: number;
+  if (max === r) h = ((g - b) / d) % 6;
+  else if (max === g) h = (b - r) / d + 2;
+  else h = (r - g) / d + 4;
+  return { h: (h * 60 + 360) % 360, s, l };
+}
+
+function hslToHex(h: number, s: number, l: number): string {
+  const c = (1 - Math.abs(2 * l - 1)) * s;
+  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+  const m = l - c / 2;
+  const [r, g, b] =
+    h < 60
+      ? [c, x, 0]
+      : h < 120
+        ? [x, c, 0]
+        : h < 180
+          ? [0, c, x]
+          : h < 240
+            ? [0, x, c]
+            : h < 300
+              ? [x, 0, c]
+              : [c, 0, x];
+  const hex = (v: number) =>
+    Math.round((v + m) * 255)
+      .toString(16)
+      .padStart(2, "0");
+  return `#${hex(r)}${hex(g)}${hex(b)}`;
+}
+
+const MERMAID_LIGHT_FILL_MIN_LIGHTNESS = 0.62;
+const MERMAID_DARK_TEXT = "#e6e6e6";
+
+function isLightMermaidFill(color: Rgb): boolean {
+  return rgbToHsl(color).l >= MERMAID_LIGHT_FILL_MIN_LIGHTNESS;
+}
+
+/**
+ * One classDef or style definition ("fill:#ffd6e0,stroke:#333,color:#000")
+ * for the dark theme: a light fill becomes a dark tint of the same hue, the
+ * outline turns into a mid-light tone of that hue (a deliberate coloured
+ * outline stays), and dark or missing text turns light. A definition with a
+ * dark or no fill stays as it is.
+ */
+function darkenMermaidDefinition(definition: string): string {
+  const fillMatch = definition.match(/(^|[,;\s])fill\s*:\s*([^,;]+)/i);
+  if (!fillMatch) return definition;
+  const fill = parseMermaidColor(fillMatch[2]);
+  if (!fill || !isLightMermaidFill(fill)) return definition;
+  const { h, s } = rgbToHsl(fill);
+  const chromatic = s >= 0.12;
+  const darkFill = chromatic ? hslToHex(h, 0.22, 0.19) : "#2b2b2b";
+  const outline = chromatic ? hslToHex(h, 0.45, 0.62) : "#71717a";
+  const important = /!important/i.test(fillMatch[2]) ? " !important" : "";
+  let result = definition.replace(
+    /(^|[,;\s])fill\s*:\s*[^,;]+/i,
+    (_all, lead) => `${lead}fill:${darkFill}${important}`,
+  );
+  const strokeMatch = result.match(/(^|[,;\s])stroke\s*:\s*([^,;]+)/i);
+  if (strokeMatch) {
+    const stroke = parseMermaidColor(strokeMatch[2]);
+    const hsl = stroke ? rgbToHsl(stroke) : null;
+    const deliberate =
+      hsl && hsl.s >= 0.3 && hsl.l >= 0.35 && hsl.l <= 0.8 ? true : false;
+    if (!deliberate) {
+      result = result.replace(
+        /(^|[,;\s])stroke\s*:\s*[^,;]+/i,
+        (_all, lead) => `${lead}stroke:${outline}${important}`,
+      );
+    }
+  } else {
+    result = `${result.replace(/[;\s]+$/, "")},stroke:${outline}${
+      /;\s*$/.test(definition) ? ";" : ""
+    }`;
+  }
+  const colorMatch = result.match(/(^|[,;\s])color\s*:\s*([^,;]+)/i);
+  const text = colorMatch ? parseMermaidColor(colorMatch[2]) : null;
+  if (!colorMatch) {
+    const trailing = /;\s*$/.test(result);
+    result = `${result.replace(/[;\s]+$/, "")},color:${MERMAID_DARK_TEXT}${
+      trailing ? ";" : ""
+    }`;
+  } else if (!text || rgbToHsl(text).l < 0.5) {
+    result = result.replace(
+      /(^|[,;\s])color\s*:\s*[^,;]+/i,
+      (_all, lead) => `${lead}color:${MERMAID_DARK_TEXT}`,
+    );
+  }
+  return result;
+}
+
+/**
+ * Dark theme only: a diagram's own `classDef` and `style` lines often use
+ * light pastel fills that glare on a dark page. Each light fill becomes a dark
+ * tint that keeps its hue, with a matching outline and light text. The
+ * theme's own node colours are not in the source and are not touched.
+ */
+export function remapMermaidLightFillsForDark(source: string): string {
+  return source
+    .replace(
+      /^(\s*classDef\s+[^\s]+\s+)([^\n]+)$/gim,
+      (_line, prefix, def) => `${prefix}${darkenMermaidDefinition(def)}`,
+    )
+    .replace(
+      /^(\s*style\s+[^\s]+\s+)([^\n]+)$/gim,
+      (_line, prefix, def) => `${prefix}${darkenMermaidDefinition(def)}`,
+    );
+}
+
 export function normalizeMermaidSourceForTheme(
   source: string,
   themeKey: MermaidThemeKey,
 ): string {
   const subgraphIds = getMermaidSubgraphIds(source);
-  return source
+  const normalized = source
+    .replace(/^\s*(?:classDef|style|linkStyle)\s[^\n]*$/gim, (line) =>
+      resolvePreviewColorNames(line, themeKey),
+    )
     .replace(/^\s*%%\{\s*init\s*:[^\n]*\}%%\s*\r?\n?/gim, (directive) =>
       MERMAID_LOCKED_INIT_DIRECTIVE_KEYS.test(directive) ? "" : directive,
     )
@@ -1780,6 +2209,9 @@ export function normalizeMermaidSourceForTheme(
         )}`;
       },
     );
+  return themeKey === "dark"
+    ? remapMermaidLightFillsForDark(normalized)
+    : normalized;
 }
 
 function getMermaidSvgPolishCss(themeKey: MermaidThemeKey): string {
@@ -1868,9 +2300,8 @@ async function renderMermaidSvg(
   mermaid: Mermaid,
   doc: Document,
   source: string,
-  preview: HTMLElement,
 ): Promise<string> {
-  const renderTarget = createMermaidRenderTarget(doc, preview, source);
+  const renderTarget = createMermaidRenderTarget(doc, source);
   const renderDoc = createMermaidDocumentFacade(doc, renderTarget.documentBody);
   const renderId = `llmMermaid${Date.now()}${++mermaidRenderCounter}`;
   try {
@@ -1887,18 +2318,17 @@ async function renderMermaidSvgWithRetry(
   mermaid: Mermaid,
   doc: Document,
   source: string,
-  preview: HTMLElement,
   themeKey: MermaidThemeKey,
 ): Promise<string> {
   const themedSource = normalizeMermaidSourceForTheme(source, themeKey);
   const normalizedSource = normalizeMermaidFlowchartLabels(themedSource);
   try {
-    const svg = await renderMermaidSvg(mermaid, doc, normalizedSource, preview);
+    const svg = await renderMermaidSvg(mermaid, doc, normalizedSource);
     return polishRenderedMermaidSvg(extractRenderedMermaidSvg(svg), themeKey);
   } catch (firstError) {
     if (normalizedSource === themedSource) throw firstError;
     try {
-      const svg = await renderMermaidSvg(mermaid, doc, themedSource, preview);
+      const svg = await renderMermaidSvg(mermaid, doc, themedSource);
       return polishRenderedMermaidSvg(extractRenderedMermaidSvg(svg), themeKey);
     } catch {
       throw firstError;
@@ -1911,6 +2341,9 @@ async function renderMermaidBlocksNow(
   doc: Document,
   options?: MermaidRenderOptions,
 ): Promise<void> {
+  // The theme watcher re-runs this pass on every theme change; themed
+  // drawings and pages follow it here too.
+  if (syncPreviewThemes(root, doc)) ensureMermaidThemeWatcher(doc, root);
   const previews = Array.from(
     root.querySelectorAll(".llm-mermaid-preview[data-llm-mermaid-source]"),
   ) as HTMLElement[];
@@ -1923,7 +2356,7 @@ async function renderMermaidBlocksNow(
   // cache misses need the renderer at all.
   const pendingPreviews: HTMLElement[] = [];
   for (const preview of previews) {
-    const themeKey = getMermaidThemeKey(doc, preview);
+    const themeKey = getPreviewThemeKey(doc, preview);
     if (
       preview.dataset.mermaidState === "rendered" &&
       getRenderedMermaidTheme(preview) === themeKey
@@ -1975,7 +2408,7 @@ async function renderMermaidBlocksNow(
   }
 
   for (const preview of pendingPreviews) {
-    const themeKey = getMermaidThemeKey(doc, preview);
+    const themeKey = getPreviewThemeKey(doc, preview);
     if (
       preview.dataset.mermaidState === "rendered" &&
       getRenderedMermaidTheme(preview) === themeKey
@@ -1999,7 +2432,6 @@ async function renderMermaidBlocksNow(
         mermaid,
         doc,
         source,
-        preview,
         themeKey,
       );
       const sanitizedSvg = sanitizeRenderedMermaidSvgWithReason(
@@ -2012,7 +2444,6 @@ async function renderMermaidBlocksNow(
         }
         continue;
       }
-      cacheMermaidSvg(cacheKey, sanitizedSvg.svg);
       if (!isStillInRenderedRoot(root, preview)) continue;
       renderMermaidImagePreview(
         preview,
@@ -2021,6 +2452,7 @@ async function renderMermaidBlocksNow(
         themeKey,
         source,
       );
+      cacheMermaidSvg(cacheKey, sanitizedSvg.svg);
       preview.dataset.mermaidState = "rendered";
       try {
         options?.onContentRendered?.(preview);
@@ -2029,11 +2461,6 @@ async function renderMermaidBlocksNow(
         // an error preview.
       }
     } catch (error) {
-      // An entry cached just before a failed insertion is suspect — drop it
-      // so the failure cannot replay from cache on the next rebuild. Reaching
-      // this loop implies the key missed in pass 1, so a render error before
-      // caching makes this a no-op.
-      invalidateMermaidSvg(cacheKey);
       if (isStillInRenderedRoot(root, preview)) {
         setMermaidPreviewError(preview, error);
       }
@@ -2045,39 +2472,44 @@ export async function renderMermaidSourceToSvg(
   source: string,
   doc: Document,
   anchor?: HTMLElement,
+  /** Forces a theme (a note is read on a light page whatever the chat is). */
+  forcedThemeKey?: MermaidThemeKey,
 ): Promise<string | null> {
   const normalizedSource = source.trim();
   if (!normalizedSource) return null;
-  const preview = doc.createElement("div") as HTMLElement;
-  preview.setAttribute("aria-hidden", "true");
-  preview.style.position = "absolute";
-  preview.style.left = "-10000px";
-  preview.style.top = "0";
-  preview.style.width = "1px";
-  preview.style.height = "1px";
-  preview.style.overflow = "hidden";
-  const mount =
-    anchor || (doc.body as HTMLElement | null) || doc.documentElement;
-  mount?.appendChild(preview);
-  try {
-    const themeKey = getMermaidThemeKey(doc, anchor || preview);
+  return enqueueMermaidRender(async () => {
+    const themeKey = forcedThemeKey || getPreviewThemeKey(doc, anchor);
+    const cacheKey = buildMermaidSvgCacheKey(
+      MERMAID_RENDER_VERSION,
+      themeKey,
+      normalizedSource,
+    );
+    const cachedSvg = getCachedMermaidSvg(cacheKey);
+    if (cachedSvg !== undefined) return cachedSvg;
     const mermaid = await getMermaidRenderer(doc);
     await initializeMermaidRenderer(mermaid, doc, themeKey);
     const svg = await renderMermaidSvgWithRetry(
       mermaid,
       doc,
       normalizedSource,
-      preview,
       themeKey,
     );
     const sanitized = sanitizeRenderedMermaidSvgWithReason(
       svg,
       MERMAID_RENDERED_SVG_MAX_CHARS,
     );
-    return sanitized.ok ? sanitized.svg : null;
-  } finally {
-    removeMermaidRenderNode(preview);
-  }
+    if (
+      !sanitized.ok ||
+      !createInlineMermaidSvgElement(
+        doc,
+        sanitized.svg,
+        "llm-mermaid-static-svg",
+      )
+    )
+      return null;
+    cacheMermaidSvg(cacheKey, sanitized.svg);
+    return sanitized.svg;
+  });
 }
 
 export function renderMermaidBlocks(
@@ -2122,7 +2554,13 @@ function setCodeBlockWordWrap(
 ): void {
   shell.dataset.wordWrap = enabled ? "true" : "false";
   button.setAttribute("aria-pressed", enabled ? "true" : "false");
-  const ariaLabel = enabled ? "Disable word wrap" : "Enable word wrap";
+  // A toggle in the flat style's hover bar shows its state by colour, so the
+  // label names the action and stays the same.
+  const ariaLabel = isInFlatContentScope(shell)
+    ? t("Wrap long lines")
+    : enabled
+      ? "Disable word wrap"
+      : "Enable word wrap";
   button.textContent = "";
   button.title = ariaLabel;
   button.setAttribute("aria-label", ariaLabel);
@@ -2144,7 +2582,9 @@ function getVisualCodeBlockPreview(shell: HTMLElement): HTMLElement | null {
 function getVisualCodeBlockSvgMarkup(shell: HTMLElement): string | null {
   const svgPreview = getDirectChildWithClass(shell, "llm-svg-preview");
   if (svgPreview) {
-    return buildSafeSvgMarkup(svgPreview.dataset.llmSvgSource || "");
+    // The copied PNG leaves the plugin: light sheet on white.
+    const svgMarkup = buildSafeSvgMarkup(svgPreview.dataset.llmSvgSource || "");
+    return svgMarkup ? buildSvgExportMarkup(svgMarkup) : null;
   }
   const mermaidPreview = getDirectChildWithClass(shell, "llm-mermaid-preview");
   const renderedSvg = mermaidPreview?.dataset.llmRenderedSvg || "";
@@ -2218,6 +2658,582 @@ function attachCodeBlockFigureCopyButton(
   syncFigureCopyButtonStateForShell(shell);
 }
 
+/** A button the flat style moved into the hover bar of `scope`'s block. */
+function findFlatBarButton(
+  scope: HTMLElement,
+  className: string,
+): HTMLElement | null {
+  const block = scope.classList.contains("llm-copyable")
+    ? scope
+    : (scope.parentElement as HTMLElement | null);
+  const bar = block ? getDirectChildWithClass(block, "llm-content-bar") : null;
+  return bar ? getDirectChildWithClass(bar, className) : null;
+}
+
+const FLAT_CODE_FOLD_MIN_LINES = 16;
+
+function countCodeLines(text: string): number {
+  const trimmed = text.replace(/\n+$/, "");
+  return trimmed ? trimmed.split("\n").length : 0;
+}
+
+function setFlatCodeFolded(
+  shell: HTMLElement,
+  button: HTMLButtonElement,
+  lineCount: number,
+  folded: boolean,
+): void {
+  shell.dataset.fold = folded ? "folded" : "expanded";
+  button.setAttribute("aria-expanded", folded ? "false" : "true");
+  button.textContent = folded
+    ? t("Show all {count} lines").replace("{count}", String(lineCount))
+    : t("Show fewer lines");
+}
+
+/** Open just this block, using its original Markdown and the shared reading window. */
+function appendBlockLargerView(
+  block: HTMLElement,
+  bar: HTMLElement,
+  title: string,
+): void {
+  if (block.closest(".llm-block-larger-view")) return;
+  appendContentBarButton(bar, {
+    className: "llm-content-bar-fullview",
+    label: t("Open in larger view"),
+    onClick: () =>
+      openStandaloneViewerWindow(block.ownerDocument, {
+        kind: "markdown",
+        title,
+        contentLabel: title,
+        markdown: block.dataset.llmCopySource || "",
+        renderMarkdown(target, markdown) {
+          target.classList.add("llm-block-larger-view");
+          const renderBody = getSideItemRequestBuilder(block)?.()?.renderBody;
+          if (renderBody) renderBody(target.ownerDocument, target);
+          else
+            renderRenderedMarkdownInto(target, markdown, target.ownerDocument);
+        },
+      }),
+  });
+}
+
+/** Tables and equations carry their complete Markdown into either reading surface. */
+function appendTableOrEquationViews(
+  block: HTMLElement,
+  bar: HTMLElement,
+  kind: "table" | "equation",
+): void {
+  appendBlockLargerView(block, bar, t(kind === "table" ? "Table" : "Equation"));
+  if (hasNoSideItems(block)) return;
+  const move = appendMoveToSidePanelButton({
+    doc: block.ownerDocument,
+    parent: bar,
+    className: "llm-content-bar-btn llm-side-move-glyph",
+    buildRequest: () =>
+      getSideItemRequestBuilder(block)?.() ?? {
+        kind,
+        element: block,
+        source: block.dataset.llmCopySource || "",
+      },
+  });
+  if (move) block.setAttribute(SIDE_ITEM_KIND_ATTRIBUTE, kind);
+}
+
+/**
+ * The flat answer style for plain code blocks: the copy, wrap and move
+ * buttons go into one hover bar, and a long block is folded behind a
+ * "Show all N lines" pill. Runs once per block, after the header controls
+ * exist; blocks outside a flat scope are left as they are.
+ */
+export function attachFlatCodeBlockChrome(
+  root: ParentNode,
+  doc: Document,
+): void {
+  const shells = Array.from(
+    root.querySelectorAll(".llm-codeblock-shell"),
+  ) as HTMLElement[];
+  for (const shell of shells) {
+    if (shell.dataset.flatChrome === "true") continue;
+    if (!isInFlatContentScope(shell)) continue;
+    if (
+      getVisualCodeBlockPreview(shell) ||
+      getDirectChildWithClass(shell, "llm-html-preview")
+    ) {
+      continue;
+    }
+    const block = shell.parentElement as HTMLElement | null;
+    const header = getDirectChildWithClass(shell, "llm-codeblock-header");
+    const body = getDirectChildWithClass(shell, "llm-codeblock-body");
+    if (!block || !block.classList.contains("llm-copyable")) continue;
+    if (!header || !body) continue;
+    shell.dataset.flatChrome = "true";
+    shell.classList.add("llm-codeblock-plain");
+
+    const bar = ensureContentBar(block, doc);
+    const wrapButton = getDirectChildWithClass(
+      header,
+      "llm-codeblock-wrap-toggle",
+    ) as HTMLButtonElement | null;
+    if (wrapButton) {
+      adoptContentBarButton(bar, wrapButton);
+      setCodeBlockWordWrap(
+        shell,
+        wrapButton,
+        shell.dataset.wordWrap === "true",
+      );
+    }
+    const copyButton = getDirectChildWithClass(
+      header,
+      "llm-render-copy-btn",
+    ) as HTMLButtonElement | null;
+    if (copyButton) {
+      copyButton.textContent = "";
+      const label = t("Copy code");
+      copyButton.title = label;
+      copyButton.setAttribute("aria-label", label);
+      adoptContentBarButton(bar, copyButton);
+      bindStandaloneCopyButton(copyButton);
+    }
+    appendBlockLargerView(block, bar, t("Code"));
+    const moveButton = getDirectChildWithClass(
+      header,
+      "llm-side-move-btn",
+    ) as HTMLButtonElement | null;
+    if (moveButton) {
+      // collectMadeItems looks for the builder on the marked element's own
+      // button; the button now sits outside the shell, so register it there.
+      const build = getSideItemRequestBuilder(moveButton);
+      if (build) registerSideItemRequest(shell, build);
+      adoptContentBarButton(bar, moveButton);
+    }
+
+    const lineCount = countCodeLines(body.textContent || "");
+    // A reading surface outside the chat (a side panel tab) shows it all.
+    if (
+      lineCount >= FLAT_CODE_FOLD_MIN_LINES &&
+      !isInStandaloneContentScope(shell)
+    ) {
+      const foldButton = doc.createElement("button") as HTMLButtonElement;
+      foldButton.type = "button";
+      foldButton.className = "llm-content-fold-btn";
+      foldButton.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        setFlatCodeFolded(
+          shell,
+          foldButton,
+          lineCount,
+          shell.dataset.fold !== "folded",
+        );
+      });
+      block.appendChild(foldButton);
+      setFlatCodeFolded(shell, foldButton, lineCount, true);
+    }
+  }
+}
+
+type FlatPreviewKind = "mermaid" | "svg" | "html";
+
+const FLAT_HTML_EXPAND_ATTRIBUTE = "data-expanded";
+const FLAT_SAVE_RESET_DELAY_MS = 1600;
+
+function getFlatPreview(
+  shell: HTMLElement,
+): { kind: FlatPreviewKind; preview: HTMLElement } | null {
+  const mermaid = getDirectChildWithClass(shell, "llm-mermaid-preview");
+  if (mermaid) return { kind: "mermaid", preview: mermaid };
+  const svg = getDirectChildWithClass(shell, "llm-svg-preview");
+  if (svg) return { kind: "svg", preview: svg };
+  const html = getDirectChildWithClass(shell, "llm-html-preview");
+  if (html) return { kind: "html", preview: html };
+  return null;
+}
+
+function getFlatPreviewBar(preview: HTMLElement): HTMLElement | null {
+  const block = preview.closest(".llm-copyable") as HTMLElement | null;
+  return block ? getDirectChildWithClass(block, "llm-content-bar") : null;
+}
+
+/**
+ * Buttons that need a finished diagram stay off until the renderer has
+ * produced the SVG (and after an error).
+ */
+function syncFlatPreviewBarState(preview: HTMLElement): void {
+  const bar = getFlatPreviewBar(preview);
+  if (!bar) return;
+  const ready = Boolean(preview.dataset.llmRenderedSvg);
+  for (const button of Array.from(bar.children) as HTMLButtonElement[]) {
+    if (button.dataset?.needsRender === "true") button.disabled = !ready;
+  }
+}
+
+function setFlatSourceShown(
+  shell: HTMLElement,
+  body: HTMLElement,
+  toggle: HTMLElement | null,
+  barButton: HTMLElement,
+  shown: boolean,
+): void {
+  shell.dataset.sourceCollapsed = shown ? "false" : "true";
+  body.setAttribute("aria-hidden", shown ? "false" : "true");
+  if (toggle) toggle.setAttribute("aria-expanded", shown ? "true" : "false");
+  const label = shown ? t("Hide code") : t("Show code");
+  barButton.title = label;
+  barButton.setAttribute("aria-label", label);
+  barButton.setAttribute("aria-pressed", shown ? "true" : "false");
+}
+
+/** The PNG's backdrop: the diagram text colours assume the chat background. */
+function getFlatSaveBackground(
+  kind: FlatPreviewKind,
+  doc: Document,
+  preview: HTMLElement,
+): string {
+  if (kind !== "mermaid") return "#ffffff";
+  const themeKey =
+    getRenderedMermaidTheme(preview) || getPreviewThemeKey(doc, preview);
+  return themeKey === "dark" ? "#1e1e1e" : "#ffffff";
+}
+
+/** "Save as image": a PNG of the drawing, written where the user picks. */
+async function saveFlatPreviewAsImage(
+  doc: Document,
+  kind: FlatPreviewKind,
+  preview: HTMLElement,
+  svgMarkup: string,
+): Promise<"saved" | "cancelled" | "failed"> {
+  try {
+    const bytes = await defaultRasterizeSvgToPngBytes(doc, svgMarkup, {
+      background: getFlatSaveBackground(kind, doc, preview),
+    });
+    if (!bytes?.length) return "failed";
+    const fileName = kind === "mermaid" ? "diagram.png" : "drawing.png";
+    const target = await pickGeneratedImageSavePath(doc, fileName);
+    if (target.status === "cancelled") return "cancelled";
+    if (target.status !== "selected") return "failed";
+    await saveGeneratedImageAssetToPath(
+      {
+        image: { id: fileName },
+        bytes,
+        mimeType: "image/png",
+        fileName,
+      },
+      target.path,
+    );
+    return "saved";
+  } catch {
+    return "failed";
+  }
+}
+
+/**
+ * "Save as HTML": the page as a file of its own, written where the user picks,
+ * named after the page's title.
+ */
+async function saveFlatPreviewAsHtml(
+  doc: Document,
+  source: string,
+  title: string,
+): Promise<
+  { status: "saved"; path: string } | { status: "cancelled" | "failed" }
+> {
+  try {
+    const fileName = `${sanitizeFileName(title || "web page")}.html`;
+    const target = await pickGeneratedImageSavePath(doc, fileName, {
+      title: t("Save as HTML"),
+      filter: { label: "HTML", pattern: "*.html;*.htm" },
+    });
+    if (target.status === "cancelled") return { status: "cancelled" };
+    if (target.status !== "selected") return { status: "failed" };
+    const bytes = new TextEncoder().encode(
+      buildHtmlPreviewExportDocument(source),
+    );
+    await saveGeneratedImageAssetToPath(
+      { image: { id: fileName }, bytes, mimeType: "text/html", fileName },
+      target.path,
+    );
+    return { status: "saved", path: target.path };
+  } catch {
+    return { status: "failed" };
+  }
+}
+
+/**
+ * The flat answer style for diagrams, drawings and web pages: no header or
+ * corner buttons. One hover bar (Show code, Copy, Save as image or HTML, Full view,
+ * Side panel), a caption under the content, and the source folded away until
+ * "Show code". Runs once per block, after the other controls exist; blocks
+ * outside a flat scope are left as they are.
+ */
+export function attachFlatPreviewChrome(root: ParentNode, doc: Document): void {
+  const shells = Array.from(
+    root.querySelectorAll(".llm-codeblock-shell"),
+  ) as HTMLElement[];
+  for (const shell of shells) {
+    if (shell.dataset.flatChrome === "true") continue;
+    if (!isInFlatContentScope(shell)) continue;
+    const found = getFlatPreview(shell);
+    if (!found) continue;
+    const { kind, preview } = found;
+    const block = shell.parentElement as HTMLElement | null;
+    const header = getDirectChildWithClass(shell, "llm-codeblock-header");
+    const body = getDirectChildWithClass(shell, "llm-codeblock-body");
+    if (!block || !block.classList.contains("llm-copyable")) continue;
+    if (!header || !body) continue;
+    shell.dataset.flatChrome = "true";
+    shell.classList.add("llm-codeblock-flat-preview");
+    if (kind === "svg" && isInTabZoomScope(preview)) {
+      const picture = preview.querySelector("img") as HTMLElement | null;
+      if (picture) mountDiagramTabZoom(preview, picture);
+    }
+    block.classList.add("llm-copyable-flat-preview");
+    if (!body.id) {
+      body.id = `llm-codeblock-source-${++renderedCodeBlockSourceIdCounter}`;
+    }
+
+    const bar = ensureContentBar(block, doc);
+    const sourceToggle = getDirectChildWithClass(
+      header,
+      "llm-codeblock-source-toggle",
+    );
+
+    // 1. The content's own actions.
+    const showCode = appendContentBarButton(
+      bar,
+      {
+        className: "llm-content-bar-source",
+        label: t("Show code"),
+        pressed: false,
+        onClick: () =>
+          setFlatSourceShown(
+            shell,
+            body,
+            sourceToggle,
+            showCode,
+            shell.dataset.sourceCollapsed === "true",
+          ),
+      },
+      doc,
+    );
+    showCode.setAttribute("aria-controls", body.id);
+    // Source starts folded away for every kind in the flat style.
+    setFlatSourceShown(shell, body, sourceToggle, showCode, false);
+
+    const copyButton = getDirectChildWithClass(
+      header,
+      "llm-render-copy-btn",
+    ) as HTMLButtonElement | null;
+    if (copyButton) {
+      copyButton.textContent = "";
+      const label =
+        kind === "svg"
+          ? t("Copy SVG")
+          : kind === "html"
+            ? t("Copy HTML")
+            : t("Copy code");
+      copyButton.title = label;
+      copyButton.setAttribute("aria-label", label);
+      adoptContentBarButton(bar, copyButton);
+      bindStandaloneCopyButton(copyButton);
+    }
+
+    const readSvgMarkup = (): string | null =>
+      kind === "svg"
+        ? buildSafeSvgMarkup(preview.dataset.llmSvgSource || "")
+        : preview.dataset.llmRenderedSvg || null;
+
+    const captionKind =
+      kind === "mermaid"
+        ? t("Diagram")
+        : kind === "svg"
+          ? t("Drawing")
+          : t("Web page");
+    const captionText =
+      kind === "mermaid"
+        ? parseMermaidTitle(preview.dataset.llmMermaidSource || "")
+        : kind === "svg"
+          ? parseSvgTitle(preview.dataset.llmSvgSource || "")
+          : parseHtmlTitle(preview.dataset.llmHtmlSource || "");
+    const captionLine =
+      shell.dataset.llmUnfinished === "true"
+        ? [captionText, t("stopped before it finished")]
+            .filter(Boolean)
+            .join(" · ")
+        : captionText;
+
+    if (kind === "html") {
+      const saveButton = appendContentBarButton(
+        bar,
+        {
+          className: "llm-content-bar-save",
+          label: t("Save as HTML"),
+          onClick: () => {
+            const source = preview.dataset.llmHtmlSource || "";
+            if (!source.trim()) return;
+            saveButton.disabled = true;
+            void saveFlatPreviewAsHtml(doc, source, captionText).then(
+              (result) => {
+                saveButton.disabled = false;
+                if (result.status === "cancelled") return;
+                saveButton.dataset.saveState = result.status;
+                doc.defaultView?.setTimeout?.(() => {
+                  delete saveButton.dataset.saveState;
+                }, FLAT_SAVE_RESET_DELAY_MS);
+                if (result.status !== "saved") return;
+                // The caption names where the file went and can show it.
+                const savedTo = savedToFolderLabel(result.path);
+                const caption = appendContentCaption(
+                  shell,
+                  {
+                    kind: captionKind,
+                    text: captionText
+                      ? `${captionText} · ${savedTo} ·`
+                      : `${savedTo} ·`,
+                    link: {
+                      label: revealLocalPathLabel(),
+                      onClick: () => void revealLocalPath(result.path),
+                    },
+                  },
+                  doc,
+                );
+                shell.insertBefore(caption, body);
+              },
+            );
+          },
+        },
+        doc,
+      );
+    } else {
+      const saveButton = appendContentBarButton(
+        bar,
+        {
+          className: "llm-content-bar-save",
+          label: t("Save as image"),
+          onClick: () => {
+            const svgMarkup = readSvgMarkup();
+            if (!svgMarkup) return;
+            saveButton.disabled = true;
+            // A saved drawing leaves the plugin: light sheet on white.
+            const imageMarkup =
+              kind === "svg" ? buildSvgExportMarkup(svgMarkup) : svgMarkup;
+            void saveFlatPreviewAsImage(doc, kind, preview, imageMarkup).then(
+              (result) => {
+                saveButton.disabled = false;
+                if (result === "cancelled") return;
+                saveButton.dataset.saveState = result;
+                doc.defaultView?.setTimeout?.(() => {
+                  delete saveButton.dataset.saveState;
+                }, FLAT_SAVE_RESET_DELAY_MS);
+              },
+            );
+          },
+        },
+        doc,
+      );
+      if (kind === "mermaid") saveButton.dataset.needsRender = "true";
+    }
+
+    // 2. The shared full-view window.
+    const fullViewButton = appendContentBarButton(
+      bar,
+      {
+        className: "llm-content-bar-fullview",
+        label: t("Open full view"),
+        onClick: () => {
+          if (kind === "html") {
+            openHtmlPreviewFullView(
+              doc,
+              preview,
+              preview.dataset.llmHtmlSource || "",
+            );
+            return;
+          }
+          const svgMarkup = readSvgMarkup();
+          if (!svgMarkup) return;
+          if (kind === "svg") {
+            openSvgPreviewFullView(doc, preview, svgMarkup);
+            return;
+          }
+          const themeKey = getRenderedMermaidTheme(preview);
+          if (!themeKey) return;
+          openMermaidPreviewFullView(
+            doc,
+            preview,
+            svgMarkup,
+            themeKey,
+            preview.dataset.llmMermaidSource || "",
+          );
+        },
+      },
+      doc,
+    );
+    if (kind === "mermaid") fullViewButton.dataset.needsRender = "true";
+
+    // 3. The side panel (standalone window only).
+    if (!hasNoSideItems(preview)) {
+      const sideSource =
+        kind === "mermaid"
+          ? preview.dataset.llmMermaidSource || ""
+          : kind === "svg"
+            ? buildSafeSvgMarkup(preview.dataset.llmSvgSource || "") || ""
+            : preview.dataset.llmHtmlSource || "";
+      const buildRequest = () => ({
+        kind,
+        source: sideSource,
+        element: preview,
+      });
+      const moveButton = appendMoveToSidePanelButton({
+        doc,
+        parent: bar,
+        className: "llm-side-move-glyph",
+        buildRequest,
+      });
+      if (moveButton) {
+        preview.setAttribute(SIDE_ITEM_KIND_ATTRIBUTE, kind);
+        // collectMadeItems finds the builder on the marked element.
+        registerSideItemRequest(preview, buildRequest);
+        adoptContentBarButton(bar, moveButton);
+      }
+    }
+
+    // The caption sits under the content, above the folded source.
+    const caption = appendContentCaption(
+      shell,
+      { kind: captionKind, text: captionLine || undefined },
+      doc,
+    );
+    shell.insertBefore(caption, body);
+
+    if (kind === "html") {
+      preview.setAttribute(FLAT_HTML_EXPAND_ATTRIBUTE, "false");
+      const expand = doc.createElement("button") as HTMLButtonElement;
+      expand.type = "button";
+      expand.className = "llm-content-fold-btn llm-content-expand-btn";
+      const setExpanded = (expanded: boolean) => {
+        preview.setAttribute(
+          FLAT_HTML_EXPAND_ATTRIBUTE,
+          expanded ? "true" : "false",
+        );
+        expand.setAttribute("aria-expanded", expanded ? "true" : "false");
+        expand.textContent = expanded
+          ? t("Show less")
+          : t("Show the whole page");
+      };
+      expand.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        setExpanded(
+          preview.getAttribute(FLAT_HTML_EXPAND_ATTRIBUTE) !== "true",
+        );
+      });
+      preview.appendChild(expand);
+      setExpanded(false);
+    }
+
+    syncFlatPreviewBarState(preview);
+  }
+}
+
 export function attachRenderedCodeBlockControls(
   root: ParentNode,
   doc: Document,
@@ -2266,10 +3282,14 @@ export function attachRenderedCodeBlockControls(
     button.setAttribute("aria-controls", body.id);
     setCodeBlockSourceCollapsed(shell, body, button, initialCollapsed);
 
-    let wrapButton = getDirectChildWithClass(
+    let wrapButton = (getDirectChildWithClass(
       header,
       "llm-codeblock-wrap-toggle",
-    ) as HTMLButtonElement | null;
+    ) ||
+      findFlatBarButton(
+        shell,
+        "llm-codeblock-wrap-toggle",
+      )) as HTMLButtonElement | null;
     const initialWordWrap =
       shell.dataset.wordWrap === undefined
         ? shouldDefaultCodeBlockWordWrap(shell)
@@ -2294,6 +3314,345 @@ export function attachRenderedCodeBlockControls(
     }
     setCodeBlockWordWrap(shell, wrapButton, initialWordWrap);
     attachCodeBlockFigureCopyButton(shell, header, doc);
+  }
+}
+
+const FLAT_TABLE_CSV_NAME = "table.csv";
+const UTF8_BOM = "\uFEFF";
+
+function readTableRows(table: HTMLElement): {
+  header: HTMLElement[][];
+  body: HTMLElement[][];
+} {
+  const header: HTMLElement[][] = [];
+  const body: HTMLElement[][] = [];
+  for (const row of Array.from(table.querySelectorAll("tr")) as HTMLElement[]) {
+    const cells = Array.from(row.children) as HTMLElement[];
+    const isHeader =
+      cells.length > 0 &&
+      cells.every((cell) => (cell.tagName || "").toLowerCase() === "th");
+    (isHeader ? header : body).push(cells);
+  }
+  return { header, body };
+}
+
+// Column detection reads the table before citation binding, CSV after it.
+// Neither the placeholder nor a passage number is part of a measured value.
+function cellText(cell: HTMLElement): string {
+  let content = cell;
+  if (cell.querySelector("button, .katex")) {
+    content = cell.cloneNode(true) as HTMLElement;
+    stripSelectionChrome(content);
+  }
+  return (content.textContent || "")
+    .replace(PARAGRAPH_CITATION_TOKEN_PATTERN, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Recognise a study by the paper behind its passage marks, never by a
+ * translated heading or a guessed author name. A value with mixed sources
+ * or separate claims has no single preview to open.
+ */
+function valuePaper(
+  cell: HTMLElement,
+  citations: ReadonlyMap<string, QuoteCitation>,
+): number | undefined {
+  const marks = cell.querySelectorAll<HTMLElement>(".llm-paper-cite-mark");
+  if (marks.length !== 1) return;
+  const ids = marks[0].dataset.citationIds?.split(" ") || [];
+  const papers = ids.map((id) => {
+    const citation = citations.get(id);
+    return citation?.itemId || citation?.contextItemId;
+  });
+  if (papers.every((id) => id === papers[0])) return papers[0];
+}
+
+/**
+ * Keep a single table and its working citation buttons. On narrow surfaces
+ * CSS groups the same cells by measure. Both orientations of the original
+ * matrix are valid; every study must have a distinct, consistent source.
+ */
+export function preparePaperComparison(
+  block: HTMLElement,
+  citations: ReadonlyMap<string, QuoteCitation>,
+): void {
+  const table = block.querySelector<HTMLElement>("table");
+  if (
+    !table ||
+    isOutsideAnswerContent(block) ||
+    table.querySelector("a, img, .llm-quote-card, .llm-web-source-chip-sites")
+  )
+    return;
+  const { header, body } = readTableRows(table);
+  if (
+    header.length !== 1 ||
+    header[0].length < 3 ||
+    body.length < 2 ||
+    body.some((row) => row.length !== header[0].length)
+  )
+    return;
+
+  const columns = header[0].slice(1);
+  const rows = body.map((row) => row[0]);
+  const columnLabels = columns.map(cellText);
+  const rowLabels = rows.map(cellText);
+  if (
+    [...header[0], ...rows].some((label) =>
+      label.querySelector(".llm-paper-cite-mark, .katex"),
+    )
+  )
+    return;
+  for (const labels of [columnLabels, rowLabels]) {
+    if (labels.includes("") || new Set(labels).size !== labels.length) return;
+  }
+
+  const values = body.map((row) =>
+    row.slice(1).map((cell) => ({
+      cell,
+      paper: valuePaper(cell, citations),
+      text: cellText(cell),
+    })),
+  );
+  if (values.some((row) => row.some(({ paper, text }) => !paper || !text)))
+    return;
+  const byRow = values.every((row) =>
+    row.every(({ paper }) => paper === row[0].paper),
+  );
+  if (
+    !byRow &&
+    !values.every((row) =>
+      row.every(({ paper }, i) => paper === values[0][i].paper),
+    )
+  )
+    return;
+  const studyIds = byRow
+    ? values.map((row) => row[0].paper)
+    : values[0].map(({ paper }) => paper);
+  if (new Set(studyIds).size !== studyIds.length) return;
+
+  block.classList.add("llm-paper-comparison");
+  const measures = byRow ? columns : rows;
+  measures.forEach((cell, i) => {
+    cell.classList.add("llm-measure-heading");
+    cell.style.order = String(i);
+  });
+  values.forEach((row, r) =>
+    row.forEach(({ cell, text }, c) => {
+      const measureIndex = byRow ? c : r;
+      const study = byRow ? rowLabels[r] : columnLabels[c];
+      const measure = byRow ? columnLabels[c] : rowLabels[r];
+      cell.dataset.study = study;
+      cell.style.order = String(measureIndex);
+      cell
+        .querySelector(".llm-paper-cite-mark button")
+        ?.setAttribute("aria-description", [measure, study, text].join(", "));
+      const value = block.ownerDocument.createElement("span");
+      while (cell.firstChild) value.appendChild(cell.firstChild);
+      cell.appendChild(value);
+    }),
+  );
+  const expand = block.querySelector<HTMLButtonElement>(
+    ":scope > .llm-content-bar > .llm-content-bar-fullview",
+  );
+  if (expand) {
+    expand.textContent = t("Full table");
+    expand.title = t("Full table");
+    expand.setAttribute("aria-label", t("Full table"));
+  }
+}
+
+/** "Save as CSV": the table as text, written where the user picks. */
+async function saveFlatTableAsCsv(
+  doc: Document,
+  table: HTMLElement,
+): Promise<"saved" | "cancelled" | "failed"> {
+  try {
+    const { header, body } = readTableRows(table);
+    const csv = tableRowsToCsv(
+      [...header, ...body].map((row) => row.map(cellText)),
+    );
+    const target = await pickGeneratedImageSavePath(doc, FLAT_TABLE_CSV_NAME, {
+      title: t("Save as CSV"),
+      filter: { label: "CSV", pattern: "*.csv" },
+    });
+    if (target.status === "cancelled") return "cancelled";
+    if (target.status !== "selected") return "failed";
+    // The byte order mark lets Excel read non-English text as UTF-8.
+    const bytes = new TextEncoder().encode(`${UTF8_BOM}${csv}\n`);
+    await saveGeneratedImageAssetToPath(
+      {
+        image: { id: FLAT_TABLE_CSV_NAME },
+        bytes,
+        mimeType: "text/csv",
+        fileName: FLAT_TABLE_CSV_NAME,
+      },
+      target.path,
+    );
+    return "saved";
+  } catch {
+    return "failed";
+  }
+}
+
+/**
+ * The flat answer style for tables: no outer box (CSS), numeric columns marked
+ * for right alignment, and a hover bar with Copy table and Save as CSV. Runs
+ * once per table, after the copy button exists; tables outside a flat scope
+ * are left as they are.
+ */
+export function attachFlatTableChrome(root: ParentNode, doc: Document): void {
+  const blocks = Array.from(
+    root.querySelectorAll(".llm-copyable-table"),
+  ) as HTMLElement[];
+  for (const block of blocks) {
+    if (block.dataset.flatChrome === "true") continue;
+    if (!isInFlatContentScope(block)) continue;
+    const table = (
+      Array.from(block.querySelectorAll("table")) as HTMLElement[]
+    )[0];
+    if (!table) continue;
+    block.dataset.flatChrome = "true";
+    block.classList.add("llm-copyable-flat-table");
+
+    const { header, body } = readTableRows(table);
+    const numeric = detectNumericColumns(body.map((row) => row.map(cellText)));
+    for (const row of [...header, ...body]) {
+      row.forEach((cell, index) => {
+        if (numeric[index]) cell.classList.add(NUMERIC_CELL_CLASS);
+      });
+    }
+
+    const bar = ensureContentBar(block, doc);
+    const copyButton = getDirectChildWithClass(
+      block,
+      "llm-render-copy-btn",
+    ) as HTMLButtonElement | null;
+    if (copyButton) {
+      copyButton.textContent = "";
+      const label = t("Copy table");
+      copyButton.title = label;
+      copyButton.setAttribute("aria-label", label);
+      adoptContentBarButton(bar, copyButton);
+      bindStandaloneCopyButton(copyButton);
+    }
+    const csvButton = appendContentBarButton(
+      bar,
+      {
+        className: "llm-content-bar-save llm-content-bar-csv",
+        label: t("Save as CSV"),
+        onClick: () => {
+          csvButton.disabled = true;
+          void saveFlatTableAsCsv(doc, table).then((result) => {
+            csvButton.disabled = false;
+            if (result === "cancelled") return;
+            csvButton.dataset.saveState = result;
+            doc.defaultView?.setTimeout?.(() => {
+              delete csvButton.dataset.saveState;
+            }, FLAT_SAVE_RESET_DELAY_MS);
+          });
+        },
+      },
+      doc,
+    );
+    appendTableOrEquationViews(block, bar, "table");
+  }
+}
+
+/**
+ * The flat answer style for display equations: no tinted box (CSS) and a
+ * hover bar for copying or opening the equation. Inline math is left alone.
+ */
+export function attachFlatMathChrome(root: ParentNode, doc: Document): void {
+  const blocks = Array.from(
+    root.querySelectorAll(".llm-copyable-math"),
+  ) as HTMLElement[];
+  for (const block of blocks) {
+    if (block.dataset.flatChrome === "true") continue;
+    if (block.classList.contains("llm-copyable-inline")) continue;
+    if (!isInFlatContentScope(block)) continue;
+    const copyButton = getDirectChildWithClass(
+      block,
+      "llm-render-copy-btn",
+    ) as HTMLButtonElement | null;
+    if (!copyButton) continue;
+    block.dataset.flatChrome = "true";
+    block.classList.add("llm-copyable-flat-math");
+    const bar = ensureContentBar(block, doc);
+    copyButton.textContent = "";
+    const label = t("Copy LaTeX");
+    copyButton.title = label;
+    copyButton.setAttribute("aria-label", label);
+    adoptContentBarButton(bar, copyButton);
+    bindStandaloneCopyButton(copyButton);
+    appendTableOrEquationViews(block, bar, "equation");
+  }
+}
+
+/**
+ * The flat answer style for plain Markdown pictures: the image sits in a
+ * wrapper with a hover bar (Copy image, Open full view). Pictures with no
+ * address (note attachments) are left alone.
+ */
+export function attachFlatInlineImageChrome(
+  root: ParentNode,
+  doc: Document,
+): void {
+  const images = Array.from(
+    root.querySelectorAll(".llm-chat-inline-figure"),
+  ) as HTMLImageElement[];
+  for (const img of images) {
+    if (img.dataset.flatChrome === "true") continue;
+    if (!isInFlatContentScope(img)) continue;
+    const src = (img.getAttribute("src") || "").trim();
+    const parent = img.parentElement;
+    if (!src || !parent) continue;
+    img.dataset.flatChrome = "true";
+    const wrapper = doc.createElement("span") as HTMLElement;
+    wrapper.className = "llm-flat-inline-figure";
+    parent.insertBefore(wrapper, img);
+    wrapper.appendChild(img);
+
+    const bar = ensureContentBar(wrapper, doc);
+    appendContentBarButton(
+      bar,
+      {
+        className: "llm-content-bar-copy-image",
+        label: t("Copy image"),
+        onClick: () => {
+          void copyGeneratedImageToClipboard(wrapper, {
+            id: "inline-image",
+            src,
+          }).catch(() => undefined);
+        },
+      },
+      doc,
+    );
+    appendContentBarButton(
+      bar,
+      {
+        className: "llm-content-bar-fullview",
+        label: t("Open full view"),
+        onClick: () => {
+          const alt = img.getAttribute("alt") || "";
+          const opened = openStandaloneViewerWindow(doc, {
+            kind: "image",
+            src: img.src || src,
+            alt,
+            caption: alt,
+          });
+          if (!opened) {
+            openFigureViewer(wrapper, {
+              src: img.src || src,
+              alt,
+              caption: alt,
+            });
+          }
+        },
+      },
+      doc,
+    );
   }
 }
 
@@ -2323,6 +3682,7 @@ export function attachRenderedCopyButtons(
       ":scope > .llm-render-copy-btn",
     ) as HTMLButtonElement | null;
     if (existing) continue;
+    if (findFlatBarButton(copyable, "llm-render-copy-btn")) continue;
     const codeShell = copyable.querySelector(
       ":scope .llm-codeblock-shell",
     ) as HTMLElement | null;
@@ -2370,45 +3730,24 @@ export function renderRenderedMathPreviewInto(
   }
 }
 
-/** Patch the changing Markdown tail without discarding its unchanged text/math.
- * A closed math source owns an immutable KaTeX subtree, including its font struts.
- * This operates on already-sanitized renderer output, not arbitrary supplied HTML.
+/**
+ * Gives a streaming tail (rendered with deferEnrichment) the same flat chrome
+ * as settled text, so code, tables and math do not show the old boxed look
+ * while they stream. Diagrams and web pages are not drawn: their source is
+ * still growing, so they wait until their block settles.
  */
-export function reconcileRenderedMarkdownChildren(target: Node, desired: Node): void {
-  let current = target.firstChild;
-  for (const fresh of Array.from(desired.childNodes) as Node[]) {
-    const next = current?.nextSibling || null;
-    if (!current) {
-      target.appendChild(fresh);
-    } else if (current.nodeType !== fresh.nodeType || current.nodeName !== fresh.nodeName) {
-      target.replaceChild(fresh, current);
-    } else if (current.nodeType === 3) {
-      if (current.nodeValue !== fresh.nodeValue) current.nodeValue = fresh.nodeValue;
-    } else if (current.nodeType === 1) {
-      const oldElement = current as Element, newElement = fresh as Element;
-      const math = oldElement.classList.contains("llm-copyable-math") &&
-        newElement.classList.contains("llm-copyable-math") &&
-        oldElement.getAttribute("data-llm-copy-source") === newElement.getAttribute("data-llm-copy-source");
-      if (!math) {
-        for (const attr of Array.from(oldElement.attributes)) {
-          // One event binding belongs to the retained element, not to its text.
-          if (!newElement.hasAttribute(attr.name) && attr.name !== "data-copy-feedback-bound")
-            oldElement.removeAttribute(attr.name);
-        }
-        for (const attr of Array.from(newElement.attributes)) {
-          if (oldElement.getAttribute(attr.name) !== attr.value)
-            oldElement.setAttribute(attr.name, attr.value);
-        }
-        reconcileRenderedMarkdownChildren(current, fresh);
-      }
-    }
-    current = next;
-  }
-  while (current) {
-    const next = current.nextSibling;
-    target.removeChild(current);
-    current = next;
-  }
+export function attachStreamingTailChrome(
+  target: HTMLElement,
+  doc: Document,
+): void {
+  attachRenderedCodeBlockControls(target, doc);
+  attachRenderedCopyButtons(target, doc);
+  attachRenderedCodeBlockMoveButtons(target, doc);
+  attachFlatCodeBlockChrome(target, doc);
+  attachFlatPreviewChrome(target, doc);
+  attachFlatTableChrome(target, doc);
+  attachFlatMathChrome(target, doc);
+  attachFlatInlineImageChrome(target, doc);
 }
 
 export function renderRenderedMarkdownInto(
@@ -2418,32 +3757,41 @@ export function renderRenderedMarkdownInto(
   options?: RenderedMarkdownOptions,
 ): void {
   target.classList.add("llm-rendered-markdown");
+  if (options?.sideItems === false) {
+    target.setAttribute(NO_SIDE_ITEMS_ATTRIBUTE, "true");
+  }
+  // A live figure has only its caption for chrome, which the flat look draws.
+  if (options?.openFigures === "live" && !isInFlatContentScope(target)) {
+    options = { ...options, openFigures: "code" };
+  }
   const html = renderAssistantMarkdownHtmlForChat(text, options);
-  const renderTarget = options?.preserveExisting ? doc.createElement("div") : target;
-  if (!setRenderedMarkdownHtml(renderTarget, html, doc)) {
+  if (!setRenderedMarkdownHtml(target, html, doc)) {
     const legacyHtml = renderMarkdownWithLegacyParser(
       sanitizeText(text),
       options,
     );
-    if (!setRenderedMarkdownHtml(renderTarget, legacyHtml, doc)) {
-      renderTarget.textContent = sanitizeText(text);
+    if (!setRenderedMarkdownHtml(target, legacyHtml, doc)) {
+      target.textContent = sanitizeText(text);
     }
   }
-  if (renderTarget !== target) reconcileRenderedMarkdownChildren(target, renderTarget);
   if (options?.deferEnrichment) return;
-  enrichRenderedMarkdown(target, doc, options?.onAsyncContentRendered);
-}
-
-export function enrichRenderedMarkdown(target: HTMLElement, doc: Document, onAsyncContentRendered?: () => void): void {
   attachRenderedCodeBlockControls(target, doc);
   attachRenderedCopyButtons(target, doc);
+  attachRenderedCodeBlockMoveButtons(target, doc);
+  attachFlatCodeBlockChrome(target, doc);
   attachRenderedSvgPreviewButtons(target, doc);
+  attachRenderedHtmlPreviews(target, doc);
+  syncPreviewThemes(target, doc);
+  attachFlatPreviewChrome(target, doc);
+  attachFlatTableChrome(target, doc);
+  attachFlatMathChrome(target, doc);
+  attachFlatInlineImageChrome(target, doc);
   void renderMermaidBlocks(
     target,
     doc,
-    onAsyncContentRendered
+    options?.onAsyncContentRendered
       ? {
-          onContentRendered: onAsyncContentRendered,
+          onContentRendered: options.onAsyncContentRendered,
         }
       : undefined,
   );

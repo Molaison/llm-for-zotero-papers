@@ -1,7 +1,16 @@
 import { resolveAgentToolPresentationLabel } from "../toolPresentation";
+import {
+  getRuntimeConversationSystemDescriptor,
+  type RuntimeConversationSystem,
+} from "../../core/conversations/conversationSystems";
+import { noteHtmlToModelText } from "../../services/notes/noteRendering";
+import { NOTE_EMBED_PLACEHOLDER_GUIDANCE } from "../../utils/noteEmbeds";
 import { createJournalId } from "../store/changeJournal";
 import { createAbortController } from "../../utils/apiHelpers";
-import { normalizeExcludedItemIds } from "../../services/context/normalizers";
+import {
+  normalizeExcludedItemIds,
+  normalizePaperContentSourceMode,
+} from "../../services/context/normalizers";
 /**
  * MCP (Model Context Protocol) server for the llm-for-zotero plugin.
  *
@@ -12,15 +21,25 @@ import { normalizeExcludedItemIds } from "../../services/context/normalizers";
 
 import { config } from "../../../package.json";
 import type {
+  AttachedConversationRef,
   CollectionContextRef,
-  PaperContentSourceMode,
   PaperContextRef,
   QuoteCitation,
   TagContextRef,
 } from "../../shared/types";
 import type { ReasoningConfig } from "../../shared/llm";
+import {
+  decodeReaderSelection,
+  encodeReaderSelection,
+  normalizeReaderLevel,
+  type ReaderLevel,
+  type ReaderSelection,
+} from "../../shared/readerSelection";
 import { readNoteSnapshot } from "../../services/notes/noteSnapshot";
-import { extractQuoteCitationsFromToolContent } from "../../services/quotes/quoteCitations";
+import {
+  extractQuoteCitationsFromToolContent,
+  mergeQuoteCitations,
+} from "../../services/quotes/quoteCitations";
 import type { AgentToolRegistry } from "../tools/registry";
 import type { AgentActionReceipt } from "../contracts/types";
 import type { ZoteroGateway } from "../services/zoteroGateway";
@@ -31,10 +50,14 @@ import {
   withConversationWriteLock,
 } from "../../shared/conversationWriteFence";
 import type {
+  AgentContentInputCapabilities,
   AgentRuntimeRequest,
   AgentRuntimeRequestInput,
   AgentToolArtifact,
   AgentToolContext,
+  AgentToolDefinition,
+  AgentToolProgress,
+  AgentToolResult,
   ExhaustiveReadBackend,
   PreparedToolExecution,
   ToolSpec,
@@ -63,12 +86,34 @@ import {
 } from "./protocol";
 import type { ZoteroMcpToolActivityEvent } from "./activityTypes";
 export type { ZoteroMcpToolActivityEvent } from "./activityTypes";
-import { extractVerifiedReadSources } from "../context/readEvidence";
+import { buildPagedModelView } from "../execution/modelView";
+import { buildArtifactFollowupMessage } from "../model/toolArtifactDelivery";
+import { normalizeAgentContentInputs } from "../model/contentCapabilities";
+import { parseDataUrl } from "../../shared/dataUrl";
+import {
+  createAgentToolResultHandleRecord,
+  getAgentToolResultHandle,
+  upsertAgentToolResultHandles,
+} from "../store/toolResultHandles";
+import { LocalDocumentPathStreamRedactor } from "../privacy/localDocumentPathRedaction";
+import { canonicalJson } from "../services/libraryMutation/canonicalJson";
+import { sha256Text } from "../store/journalRecoveryBlobStore";
+import { shortEvidenceRef } from "../context/evidenceRefTokens";
 import type {
   TrustedReadObservation,
   VerifiedReadSource,
 } from "../context/readObservationTypes";
-import { attestAndRecordRead } from "../context/taskPaperLedgerRecorder";
+import {
+  attestAndRecordRead,
+  buildPaperLedgerUpdateEvent,
+  recordTaskPaperDecisions,
+} from "../context/taskPaperLedgerRecorder";
+import {
+  outsidePaperRecordsFromToolResult,
+  prefetchOutsidePaperLookups,
+  rememberOutsidePapers,
+  type OutsidePaperRecord,
+} from "../context/outsidePaperRecords";
 import type { TaskPaperLedgerDelta } from "../context/taskPaperLedger";
 import {
   isRawPdfRetrievalTool,
@@ -77,6 +122,21 @@ import {
 import { resolveActiveLibraryID } from "../../utils/zoteroLibraryScope";
 import { resolveAgentToolCallWorkCategory } from "../workCategory";
 import { getNotesDirectoryConfig } from "../../utils/notesDirectoryConfig";
+import { OUTSIDE_SEARCH_NEED_SENTENCE } from "../tools/read/outsideSearchNeed";
+import { LITERATURE_SOURCE_SENTENCE } from "../tools/read/literatureSearch";
+import { SCOPELESS_MCP_RUN_PREFIX } from "../tools/read/outsideSearchLedger";
+import {
+  collectMatchingToolGuidance,
+  toolGuidanceItems,
+} from "../tools/guidance";
+import {
+  PAST_CHAT_ATTACH_TOOL_NAME,
+  PAST_CHAT_READ_TOOL_NAME,
+  PAST_CHAT_SEARCH_TOOL_NAME,
+  normalizeAttachedConversationScope,
+  pastConversationId,
+} from "../../services/pastConversations/pastConversationText";
+import { positiveIntOrUndefined, recordOrEmpty } from "../../core/values";
 
 export const ZOTERO_MCP_SERVER_NAME = "llm_for_zotero";
 export const ZOTERO_MCP_ENDPOINT_PATH = "/llm-for-zotero/mcp";
@@ -86,6 +146,15 @@ export const ZOTERO_MCP_TOKEN_PREF_KEY = `${config.prefsPrefix}.codexZoteroMcpBe
 
 const SERVER_VERSION = "1.0.0";
 const MCP_PROTOCOL_VERSION = "2025-06-18";
+/**
+ * The revisions this server speaks, newest first. `initialize` answers with
+ * one of these, never with a string it cannot serve.
+ */
+const MCP_SUPPORTED_PROTOCOL_VERSIONS: readonly string[] = [
+  "2025-06-18",
+  "2025-03-26",
+  "2024-11-05",
+];
 const DEFAULT_ZOTERO_HTTP_PORT = 23119;
 const SCOPED_MCP_SCOPE_TTL_MS = 2 * 60 * 60 * 1000;
 export const ZOTERO_MCP_SAFE_READ_TOOL_NAMES = [
@@ -95,6 +164,54 @@ export const ZOTERO_MCP_SAFE_READ_TOOL_NAMES = [
   "library_retrieve",
   "paper_read",
   "literature_search",
+  // Reads one outside paper's abstract and open-access text; it stays
+  // visible in direct-path PDF turns (not in the raw-PDF hidden set).
+  "literature_read",
+  // Always listed, so the tool list (and the client's prompt cache) stays the
+  // same; it opens only the chats in the scope's attachedConversationScope.
+  "past_chat_read",
+  // Lists chats of the scope's library by words; reads only.
+  "past_chat_search",
+  // Not a pure read: it adds a found chat to the user's message (a chip) and
+  // to the scope. That is plugin state with no external effect, so it is
+  // auto-approved here, and its MCP annotations say read-only like every
+  // non-external_effect tool. Refused without a scoped conversation.
+  "past_chat_attach",
+  // Not a pure read either: it records the agent's paper decisions in the
+  // scope's conversation (plugin state only, kept apart from reads), so it
+  // is auto-approved like past_chat_attach. Refused without a conversation.
+  "record_paper_decisions",
+  // Reads the scope's conversation's stored reads and decisions so far.
+  "review_coverage",
+  // The host's per-paper reader: reads papers with the chat's own model
+  // (Codex Responses or the Claude bridge); a read like paper_read.
+  "paper_digest",
+  // Formats citations and exports BibTeX through Zotero's own engines; it
+  // changes nothing.
+  "library_cite",
+  // Reads a non-PDF attachment's text. attachFile:true is refused over MCP
+  // (see MCP_REFUSED_TOOL_ARGUMENTS): its "after user review" has no review
+  // here.
+  "read_attachment",
+  // Opens a PDF in a reader tab at a page or an annotation. It changes what
+  // the user sees, not the library, so it is auto-approved like the other
+  // reads.
+  "reader_open",
+  // Pages a result the server stored for the scope's conversation under a
+  // tool-result handle (a sized library_retrieve or library_search view).
+  // Listed only to a client of a conversation, and only its tool_result
+  // source: the plugin's own transcript is not the client's
+  // (MCP_REFUSED_TOOL_ARGUMENTS).
+  "context_read",
+] as const;
+/**
+ * The tools that reach the computer itself, not only the library: commands,
+ * files, and scripts. The calling agent owns their approval.
+ */
+export const ZOTERO_MCP_HOST_ACCESS_TOOL_NAMES = [
+  "run_command",
+  "file_io",
+  "zotero_script",
 ] as const;
 export const ZOTERO_MCP_PLAN_TOOL_NAMES = [
   "request_user_input",
@@ -109,33 +226,44 @@ export const ZOTERO_MCP_WRITE_TOOL_NAMES = [
   "zotero_script",
   "undo",
   "annotate_pdf",
+  "collection_update",
+  "apply_tags",
   "file_io",
   "run_command",
+  // list and syncStatus read; set changes a Zotero preference. The client's
+  // own approval covers the set, like every other write here.
+  "library_settings",
+  // Writes every listed note: there is no per-note checklist over MCP, so the
+  // client's approval covers the whole batch (see MCP_TOOL_DESCRIPTION_NOTES).
+  "note_write_batch",
 ] as const;
 
+// Registered tools deliberately not exposed over MCP, and why:
+// - literature_review: ranked discovery review uses the Original Agent's
+//   conversation-scoped candidate store and interactive review channel;
+//   external MCP clients receive scholarly search results directly.
+// - library_batch: runs unattended for minutes and reports only at the end.
+//   MCP has no progress channel and no way to drive the per-page review, so
+//   an external backend would see one opaque call that succeeds or times
+//   out. Revisit when the paged result contract ({done, nextOffset,
+//   remaining}) lands.
+// - web_search, web_read and workflow_script: the registry marks them
+//   `localAgentOnly` and never lists them to an external client.
+
+/** The tools that read or attach past chats, pinned to the scope's library. */
+const PAST_CHAT_TOOL_NAMES = new Set<string>([
+  PAST_CHAT_READ_TOOL_NAME,
+  PAST_CHAT_SEARCH_TOOL_NAME,
+  PAST_CHAT_ATTACH_TOOL_NAME,
+]);
 /**
- * Registered tools deliberately NOT exposed over MCP, and why.
- *
- * This list exists so a missing tool reads as a decision rather than drift —
- * the registry and these curated arrays are maintained by hand and have
- * silently diverged before.
+ * The tools whose library is the scope's: past chats, and the per-paper
+ * reader, which must never read a paper outside the chat's library.
  */
-export const ZOTERO_MCP_EXCLUDED_TOOL_NAMES: Record<string, string> = {
-  literature_review:
-    "Ranked discovery review uses the Original Agent's conversation-scoped candidate store and interactive review channel; external MCP clients receive scholarly search results directly.",
-  // Runs unattended for minutes and reports only at the end. The MCP
-  // transport has no progress channel and no way to drive the per-page
-  // review the in-plugin surface offers, so an external backend would see a
-  // single opaque call that either succeeds or times out. Revisit when the
-  // paged result contract ({done, nextOffset, remaining}) lands.
-  library_batch:
-    "library_batch runs unattended with no progress channel over MCP; use the in-plugin agent or the slash-command surface.",
-  // Both sources are in-plugin conversation state: the transcript and the
-  // turn-scoped tool-result handles. A standalone MCP client shares neither,
-  // and handle reads are gated on a metadata flag the MCP path never sets.
-  context_read:
-    "context_read reads the in-plugin conversation transcript and its stored tool-result handles; an external MCP client has neither, and handle reads are gated on an in-plugin metadata flag the MCP path does not set.",
-};
+const LIBRARY_PINNED_TOOL_NAMES = new Set<string>([
+  ...PAST_CHAT_TOOL_NAMES,
+  "paper_digest",
+]);
 const CURATED_READ_TOOL_NAMES = new Set<string>([
   ...ZOTERO_MCP_SAFE_READ_TOOL_NAMES,
   ...ZOTERO_MCP_PLAN_TOOL_NAMES,
@@ -152,16 +280,187 @@ const MCP_GUIDANCE_TOOL_NAMES = new Set<string>([
   "library_retrieve",
 ]);
 const CURATED_WRITE_TOOL_NAMES = new Set<string>(ZOTERO_MCP_WRITE_TOOL_NAMES);
+
+/**
+ * Tool groups a client opts into. `core` is always exposed; the rest start
+ * off, because a tool catalog is paid for on every request. Shipping all 33
+ * tools to a chat client costs thousands of tokens before the user types,
+ * and most clients only ever need to read.
+ */
+const MCP_TOOL_GROUP_PREF_KEY = `${config.prefsPrefix}.mcpToolGroups`;
+/** Read tools plus the literature search every research client expects. */
+const DEFAULT_MCP_TOOL_GROUPS = "core,literature";
+const MCP_TOOL_GROUPS: Readonly<Record<string, ReadonlySet<string>>> = {
+  core: new Set<string>([
+    "library_search",
+    "library_retrieve",
+    "library_read",
+    "library_cite",
+    "paper_read",
+    "read_attachment",
+  ]),
+  literature: new Set<string>(["literature_search", "literature_read"]),
+  write: CURATED_WRITE_TOOL_NAMES,
+  agent: new Set<string>([
+    ...ZOTERO_MCP_PLAN_TOOL_NAMES,
+    "load_skill",
+    "paper_digest",
+    "record_paper_decisions",
+    "review_coverage",
+    "past_chat_read",
+    "past_chat_search",
+    "past_chat_attach",
+    "reader_open",
+  ]),
+};
+
+/** The groups this install exposes; `core` is always among them. */
+function getEnabledMcpToolGroups(): Set<string> {
+  const raw = String(
+    getZoteroPrefs()?.get?.(MCP_TOOL_GROUP_PREF_KEY, true) ??
+      DEFAULT_MCP_TOOL_GROUPS,
+  );
+  const groups = new Set<string>(["core"]);
+  for (const part of raw.split(",")) {
+    const name = part.trim().toLowerCase();
+    if (!name) continue;
+    if (name === "all") return new Set(Object.keys(MCP_TOOL_GROUPS));
+    if (MCP_TOOL_GROUPS[name]) groups.add(name);
+  }
+  return groups;
+}
+
+/** Whether a tool's group is on. A tool in no group stays visible. */
+function isToolExposedByGroup(name: string): boolean {
+  const groups = getEnabledMcpToolGroups();
+  for (const [groupName, members] of Object.entries(MCP_TOOL_GROUPS)) {
+    if (members.has(name)) return groups.has(groupName);
+  }
+  return true;
+}
+/**
+ * Tools a client should load up front. Claude Code otherwise defers every
+ * MCP tool behind its tool search, so a paper or library question spends one
+ * extra model round loading the core reading/discovery tools before it can act.
+ * load_skill is among them because the standing skill inventory tells the
+ * model to call it: deferred, Claude Code answered a request the inventory
+ * matched without loading the skill (live probe, 2026-12-01).
+ */
+const MCP_ALWAYS_LOADED_TOOL_NAMES = new Set<string>([
+  "paper_read",
+  "library_search",
+  "library_retrieve",
+  "library_read",
+  "paper_digest",
+  "load_skill",
+]);
+/**
+ * The characters of one result Claude Code keeps in its model's context for
+ * a tool whose results are sized to Claude Code's tool-result limit
+ * (`toolResultTokens`, at about 4 characters a token). Claude Code saves a
+ * longer MCP result to a file the model must read back in another round,
+ * and for a tool that names no size, a result over 50,000 characters: a
+ * sized view under the token limit could still cross that.
+ */
+const CLAUDE_CODE_SIZED_RESULT_CHARS =
+  (getRuntimeConversationSystemDescriptor("claude_code").toolResultTokens ??
+    0) * 4;
+/** Tools that page what their sized view leaves out. */
+function sizesMcpResults(
+  toolRegistry: AgentToolRegistry,
+  name: string,
+): boolean {
+  return (
+    name === "context_read" ||
+    Boolean(toolRegistry.getTool(name)?.buildModelView)
+  );
+}
 /**
  * MCP-only descriptions for tools whose in-plugin description routes through
- * a tool the MCP catalog excludes (see ZOTERO_MCP_EXCLUDED_TOOL_NAMES).
+ * a tool the MCP catalog excludes (see the note above), or
+ * promises a review MCP has no channel for (MCP_REFUSED_TOOL_ARGUMENTS).
  */
 const MCP_TOOL_DESCRIPTION_OVERRIDES: ReadonlyMap<string, string> = new Map([
   [
+    "context_read",
+    "Page a stored Zotero tool result by the trh_ handle (toolResultHandle) a sized result gave you, with source:'tool_result'. Omit path to list its sections and sizes; set path (e.g. paperMatches, snippets, results) and offset to read rows, starting at offset = the number of rows the sized result showed. Follow nextOffset for more rows. An oversized row returns itemChunk: keep offset and pass its nextTextOffset as textOffset until complete.",
+  ],
+  [
+    "read_attachment",
+    "Read a non-PDF attachment's text by target.contextItemId (the Zotero attachment item ID). For PDFs use paper_read.",
+  ],
+  [
     "literature_search",
-    "Search scholarly sources; results come back to the client directly. The literature_review selection card is not available over MCP, so present discovery candidates yourself; discovery never imports silently. An explicit import request uses library_import directly; metadata review uses workflow:'review', mode:'metadata'.",
+    "Search scholarly sources outside the library (OpenAlex, arXiv, Europe PMC); results come back to the client directly. The literature_review selection card is not available over MCP, so present discovery candidates yourself; discovery never imports silently. Outside papers a literature review cites are cited by paperId without importing, unless the user asks to import them (then library_import). An explicit import request uses library_import directly; metadata review uses workflow:'review', mode:'metadata'; literature_read reads a found paper. " +
+      OUTSIDE_SEARCH_NEED_SENTENCE +
+      "; mode:'metadata' needs none. " +
+      LITERATURE_SOURCE_SENTENCE +
+      " For web pages or current facts, use your client's own web search if it has one.",
   ],
 ]);
+/**
+ * Rules an MCP client needs on top of a tool's description. External agents
+ * (Claude Code, Codex, other MCP clients) never see the in-app note-editing
+ * prompt, so they learn note placeholders and new citations here.
+ */
+export const MCP_TOOL_DESCRIPTION_NOTES: ReadonlyMap<string, string> = new Map([
+  ["note_write", NOTE_EMBED_PLACEHOLDER_GUIDANCE],
+  [
+    "library_import",
+    "To import the outside papers a document cites, use kind:'document_citations' with its documentId, not their DOIs; DOIs imported with kind:'identifiers' leave the document citing them as outside papers.",
+  ],
+  [
+    "note_write_batch",
+    "Over MCP every listed note is written: there is no checklist to uncheck notes, so list only the notes you want. Sending the same notes again continues the same batch and writes nothing twice while Zotero stays open; to continue an interrupted batch, pass resumeBatchId alone.",
+  ],
+]);
+/**
+ * Arguments an MCP client may not use, by tool, with the message it gets.
+ * The tool's in-plugin contract assumes a review that MCP has no channel for.
+ * The argument is also removed from the tool's MCP schema.
+ */
+type McpRefusedToolArgument = {
+  argument: string;
+  /**
+   * The one value refused; the argument itself stays, without that value in
+   * its schema enum. Absent: the argument is refused whatever its value.
+   */
+  value?: string;
+  /** Schema properties that serve only the refused value. */
+  valueOnlyProperties?: readonly string[];
+  message: string;
+};
+
+const MCP_REFUSED_TOOL_ARGUMENTS: ReadonlyMap<string, McpRefusedToolArgument> =
+  new Map([
+    [
+      "read_attachment",
+      {
+        argument: "attachFile",
+        message:
+          "read_attachment attachFile:true is not available over MCP: it sends the whole file to the model after the user reviews it, and an MCP call has no such review. Read the attachment's text with target.contextItemId instead, or use paper_read for a PDF.",
+      },
+    ],
+    [
+      "context_read",
+      {
+        argument: "source",
+        value: "conversation",
+        valueOnlyProperties: ["messageId"],
+        message:
+          "context_read source:'conversation' is not available over MCP: it reads the plugin's own chat transcript, not this client's. Use source:'tool_result' with a trh_ handle a Zotero tool result gave you.",
+      },
+    ],
+  ]);
+
+/** Whether `args` use the argument `refused` refuses. */
+function usesRefusedArgument(
+  refused: McpRefusedToolArgument,
+  args: Record<string, unknown>,
+): boolean {
+  const value = args[refused.argument];
+  return refused.value === undefined ? Boolean(value) : value === refused.value;
+}
 const READ_ONLY_TOOL_ANNOTATIONS = {
   readOnlyHint: true,
   openWorldHint: false,
@@ -186,7 +485,17 @@ const MCP_SCOPE_ARG_NAMES = new Set([
   "activeContextItemID",
 ]);
 const CODEX_MCP_READ_APPROVAL_MODE = "approve";
-const CODEX_MCP_EFFECT_APPROVAL_MODE = "auto";
+// Plan tools only record the turn's own parts: Codex never asks for them.
+const CODEX_MCP_PLAN_APPROVAL_MODE = "auto";
+/**
+ * Codex's approval for Zotero MCP writes: "writes" asks before a tool that
+ * is not read-only, "auto" runs it. A Codex thread passes the mode its
+ * permission chip implies (`codexZoteroMcpWriteApprovalMode`); "auto" is the
+ * default for a config that names no chip.
+ */
+export type CodexZoteroMcpWriteApprovalMode = "writes" | "auto";
+const CODEX_MCP_DEFAULT_WRITE_APPROVAL_MODE: CodexZoteroMcpWriteApprovalMode =
+  "auto";
 const MCP_READ_DEDUPE_TTL_MS = 2 * 60 * 1000;
 const MCP_READ_DEDUPE_TOOL_NAMES = new Set([
   "library_search",
@@ -194,12 +503,36 @@ const MCP_READ_DEDUPE_TOOL_NAMES = new Set([
   "library_retrieve",
   "paper_read",
 ]);
-const RAW_PDF_HIDDEN_NATIVE_TOOL_NAMES = new Set([
-  "run_command",
-  "file_io",
-  "zotero_script",
+const RAW_PDF_HIDDEN_NATIVE_TOOL_NAMES = new Set<string>(
+  ZOTERO_MCP_HOST_ACCESS_TOOL_NAMES,
+);
+// paper_digest reads Zotero's text of each paper, which a raw-PDF turn
+// reads natively instead.
+const RAW_PDF_HIDDEN_RETRIEVAL_TOOL_NAMES = new Set([
+  "literature_search",
+  "paper_digest",
 ]);
-const RAW_PDF_HIDDEN_RETRIEVAL_TOOL_NAMES = new Set(["literature_search"]);
+/**
+ * The MCP tool-call timeout our server entry asks the client for, in
+ * seconds. A paper_digest call reads up to eight papers, each one or more
+ * reader calls of up to four minutes, behind a shared limit of four; a
+ * paper_read full call reads every batch of its papers. Both outlast the
+ * clients' 60-second default.
+ */
+export const ZOTERO_MCP_TOOL_TIMEOUT_SEC = 1_800;
+
+/**
+ * The external runtime a scope belongs to, and the conversation system its
+ * tool calls run under.
+ */
+const CONVERSATION_SYSTEM_BY_RUNTIME_AUTHORITY = {
+  claude: "claude_code",
+  codex: "codex",
+  antigravity: "antigravity",
+} as const satisfies Record<string, RuntimeConversationSystem>;
+
+export type ZoteroMcpRuntimeAuthority =
+  keyof typeof CONVERSATION_SYSTEM_BY_RUNTIME_AUTHORITY;
 
 type ZoteroMcpScopeMetadata = {
   publishHostEvent?: (event: import("../types").AgentEvent) => Promise<void>;
@@ -207,8 +540,18 @@ type ZoteroMcpScopeMetadata = {
     action: import("../types").AgentPendingAction,
   ) => Promise<import("../types").AgentConfirmationResolution>;
   clarificationHistory?: AgentRuntimeRequest["clarificationHistory"];
-  runtimeAuthority?: "claude" | "codex";
-  /** Host lifecycle signal; never supplied by MCP tool arguments. */
+  runtimeAuthority?: ZoteroMcpRuntimeAuthority;
+  /**
+   * What the calling runtime's model reads, as the runtime declares it
+   * (its getCapabilities). Host-set; decides whether a tool's images reach
+   * the model as image parts.
+   */
+  contentInputs?: AgentContentInputCapabilities;
+  /**
+   * Host lifecycle signal; never supplied by MCP tool arguments. A signal
+   * passed to registration (the turn's stop signal) aborts the registered
+   * scope, and so every call made under it.
+   */
   signal?: AbortSignal;
   /** Durable provider run that owns direct document artifacts. */
   runId?: string;
@@ -235,11 +578,37 @@ type ZoteroMcpScopeMetadata = {
   /** Host-created execution facts; never accepted from MCP tool arguments. */
   executionContext?: AgentRuntimeRequest["executionContext"];
   documentReadObservations?: AgentRuntimeRequest["documentReadObservations"];
+  /** Host-owned passage references, scoped to this turn like read observations. */
+  turnQuoteCitations?: readonly QuoteCitation[];
   documentArtifactObservations?: AgentRuntimeRequest["documentArtifactObservations"];
+  /** Host-recorded outside papers of the run; never from MCP tool arguments. */
+  outsidePaperRecords?: AgentRuntimeRequest["outsidePaperRecords"];
+  /** The outside papers the user chose to cite, once chosen. */
+  outsidePaperSelection?: AgentRuntimeRequest["outsidePaperSelection"];
+  /**
+   * The run's DOI lookups for citing outside papers. Kept by reference, so
+   * every call's request and every scope update share one cache.
+   */
+  outsidePaperLookupCache?: AgentRuntimeRequest["outsidePaperLookupCache"];
+  /**
+   * The past chats attached anywhere in the calling conversation: the only
+   * chats past_chat_read may open. Host-set by the Codex and Claude Code
+   * scope builders; a scope without it (a fork's provisional scope, a
+   * standalone client) makes the tool refuse.
+   */
+  attachedConversationScope?: AttachedConversationRef[];
   exhaustiveReadBackend?: Extract<
     ExhaustiveReadBackend,
-    "codex_responses" | "unavailable"
+    "codex_responses" | "claude_bridge" | "antigravity_session" | "unavailable"
   >;
+  /**
+   * The reader model the user picked for this runtime (an entry ID or a model
+   * name, never a credential). Host-set by the Codex and Claude Code scope
+   * builders; absent means the main model reads.
+   */
+  readerSelection?: ReaderSelection;
+  /** The reader's thinking level for this runtime; absent reads as Low. */
+  readerLevel?: ReaderLevel;
 };
 
 export type ZoteroMcpPaperScopeInput =
@@ -301,6 +670,8 @@ type EndpointOptions = {
   method: string;
   data: unknown;
   headers?: Record<string, string>;
+  pathname?: string;
+  query?: Record<string, string>;
 };
 
 type McpHttpResponse = {
@@ -324,6 +695,46 @@ const conversationScopeTokens = new Map<
 >();
 let registeredMcpDeps: McpServerDeps | null = null;
 let scopelessRunId: string | null = null;
+/**
+ * Tool calls a client can still cancel, by JSON-RPC id. A batch or a second
+ * client may reuse an id, so the entry is replaced by the newer call and
+ * removed when that call settles.
+ */
+const inFlightMcpCalls = new Map<
+  string,
+  { controller: AbortController; dispose: () => void }
+>();
+
+/**
+ * One signal that aborts when either input does: the host's turn signal and a
+ * client's cancel must both stop the same call, and `AbortSignal.any` is newer
+ * than the Gecko this plugin runs on.
+ */
+function linkAbortSignals(
+  first?: AbortSignal,
+  second?: AbortSignal,
+): { signal?: AbortSignal; dispose: () => void } {
+  const active = [first, second].filter((signal): signal is AbortSignal =>
+    Boolean(signal),
+  );
+  if (active.length === 0) return { signal: undefined, dispose: () => {} };
+  if (active.length === 1) return { signal: active[0], dispose: () => {} };
+  const controller = createAbortController();
+  const forward = () => controller.abort();
+  for (const signal of active) {
+    if (signal.aborted) {
+      controller.abort();
+      break;
+    }
+    signal.addEventListener("abort", forward, { once: true });
+  }
+  return {
+    signal: controller.signal,
+    dispose: () => {
+      for (const signal of active) signal.removeEventListener("abort", forward);
+    },
+  };
+}
 
 /**
  * A client that registers no scope is still one session, so its calls share a
@@ -334,7 +745,7 @@ let scopelessRunId: string | null = null;
  * per-turn run id on the registered scope and never reach this.
  */
 function scopelessRunIdentity(): string {
-  scopelessRunId ||= createJournalId("mcp-run");
+  scopelessRunId ||= createJournalId(SCOPELESS_MCP_RUN_PREFIX);
   return scopelessRunId;
 }
 const mcpReadDedupeCache = new Map<
@@ -343,6 +754,8 @@ const mcpReadDedupeCache = new Map<
     expiresAt: number;
     result: McpToolCallResult;
     observations: readonly TrustedReadObservation[];
+    outsidePapers: readonly OutsidePaperRecord[];
+    quoteCitations: readonly QuoteCitation[];
   }
 >();
 
@@ -371,18 +784,6 @@ function emitZoteroMcpToolActivity(event: ZoteroMcpToolActivityEvent): void {
   }
 }
 
-function logZoteroMcp(message: string, details?: unknown): void {
-  try {
-    (
-      globalThis as typeof globalThis & {
-        ztoolkit?: { log?: (...args: unknown[]) => void };
-      }
-    ).ztoolkit?.log?.(message, details);
-  } catch {
-    /* diagnostics must not affect MCP execution */
-  }
-}
-
 function getZoteroPrefs(): {
   get?: (key: string, global?: boolean) => unknown;
   set?: (key: string, value: unknown, global?: boolean) => void;
@@ -404,13 +805,12 @@ function getZoteroPrefs(): {
 function generateToken(): string {
   const bytes = new Uint8Array(32);
   const cryptoApi = (globalThis as { crypto?: Crypto }).crypto;
-  if (cryptoApi?.getRandomValues) {
-    cryptoApi.getRandomValues(bytes);
-  } else {
-    for (let index = 0; index < bytes.length; index += 1) {
-      bytes[index] = Math.floor(Math.random() * 256);
-    }
+  if (!cryptoApi?.getRandomValues) {
+    throw new Error(
+      "Cryptographically secure random generator unavailable for MCP bearer token",
+    );
   }
+  cryptoApi.getRandomValues(bytes);
   return Array.from(bytes)
     .map((byte) => byte.toString(16).padStart(2, "0"))
     .join("");
@@ -469,18 +869,58 @@ export function getZoteroMcpDirectPdfToolNames(): string[] {
   );
 }
 
+/**
+ * The guidance of the Zotero MCP tools that matches a turn, for an external
+ * runtime's turn prompt (turnPromptBlocks.ts, block `toolGuidance`).
+ *
+ * The original agent receives a tool's guidance only on the turns it
+ * matches. An MCP catalog is static, so the tools in MCP_GUIDANCE_TOOL_NAMES
+ * carry theirs on the description instead and are left out here; every
+ * other listed tool's matching guidance goes with the turn, as it does for
+ * the original agent. An external runtime routes no skills before the turn,
+ * so only the skills the user selected count as matched.
+ */
+export function collectZoteroMcpTurnToolGuidance(
+  request: AgentRuntimeRequest,
+  options: { rawPdfMode: boolean },
+): string[] {
+  const deps = registeredMcpDeps;
+  if (!deps) return [];
+  const listed = new Set(
+    options.rawPdfMode
+      ? getZoteroMcpDirectPdfToolNames()
+      : getZoteroMcpAllowedToolNames(),
+  );
+  const tools = deps.toolRegistry
+    .listTools()
+    .filter(
+      (tool) =>
+        isMcpExposedTool(tool) &&
+        listed.has(tool.name) &&
+        !MCP_GUIDANCE_TOOL_NAMES.has(tool.name),
+    )
+    .map((tool) => deps.toolRegistry.getTool(tool.name))
+    .filter((tool): tool is NonNullable<typeof tool> => Boolean(tool));
+  return collectMatchingToolGuidance(
+    request,
+    tools,
+    request.forcedSkillIds || [],
+  );
+}
+
 function getZoteroMcpToolApprovalOverrides(
-  toolNames = getZoteroMcpAllowedToolNames(),
-): Record<string, { approval_mode: "approve" | "auto" }> {
+  toolNames: string[],
+  writeApprovalMode: CodexZoteroMcpWriteApprovalMode,
+): Record<string, { approval_mode: "approve" | "auto" | "writes" }> {
   return Object.fromEntries(
     toolNames.map((name) => [
       name,
       {
         approval_mode: CURATED_PLAN_TOOL_NAMES.has(name)
-          ? CODEX_MCP_EFFECT_APPROVAL_MODE
+          ? CODEX_MCP_PLAN_APPROVAL_MODE
           : CURATED_READ_TOOL_NAMES.has(name)
             ? CODEX_MCP_READ_APPROVAL_MODE
-            : CODEX_MCP_EFFECT_APPROVAL_MODE,
+            : writeApprovalMode,
       },
     ]),
   );
@@ -514,9 +954,12 @@ export function buildZoteroMcpConfigValue(
     required?: boolean;
     rawPdfMode?: boolean;
     enabled?: boolean;
+    writeApprovalMode?: CodexZoteroMcpWriteApprovalMode;
   } = {},
 ): Record<string, unknown> {
   const token = getOrCreateZoteroMcpBearerToken();
+  const writeApprovalMode =
+    params.writeApprovalMode || CODEX_MCP_DEFAULT_WRITE_APPROVAL_MODE;
   const scopeToken = normalizeText(params.scopeToken, 256);
   const enabled = params.enabled !== false;
   const enabledToolNames = params.rawPdfMode
@@ -526,20 +969,19 @@ export function buildZoteroMcpConfigValue(
     url: getZoteroMcpServerUrl(),
     ...(!enabled ? { enabled: false } : {}),
     ...(enabled && params.required ? { required: true } : {}),
-    default_tools_approval_mode: CODEX_MCP_EFFECT_APPROVAL_MODE,
-    tools: getZoteroMcpToolApprovalOverrides(enabledToolNames),
+    default_tools_approval_mode: writeApprovalMode,
+    // Codex's per-server tool-call timeout (its default is 60 s).
+    tool_timeout_sec: ZOTERO_MCP_TOOL_TIMEOUT_SEC,
+    tools: getZoteroMcpToolApprovalOverrides(
+      enabledToolNames,
+      writeApprovalMode,
+    ),
     http_headers: {
       [ZOTERO_MCP_AUTH_HEADER]: `Bearer ${token}`,
       ...(scopeToken ? { [ZOTERO_MCP_SCOPE_HEADER]: scopeToken } : {}),
     },
     enabled_tools: enabledToolNames,
   };
-}
-
-function normalizePositiveInt(value: unknown): number | undefined {
-  const parsed = Number(value);
-  if (!Number.isFinite(parsed) || parsed <= 0) return undefined;
-  return Math.floor(parsed);
 }
 
 function normalizeText(value: unknown, maxLength = 240): string | undefined {
@@ -552,32 +994,13 @@ function normalizeText(value: unknown, maxLength = 240): string | undefined {
   return normalized ? normalized.slice(0, maxLength) : undefined;
 }
 
-function normalizePaperContentSourceMode(
-  value: unknown,
-): PaperContentSourceMode | undefined {
-  if (typeof value !== "string") return undefined;
-  const normalized = value.trim().toLowerCase();
-  switch (normalized) {
-    case "text":
-    case "mineru":
-    case "pdf":
-    case "markdown":
-    case "html":
-    case "txt":
-    case "docx":
-      return normalized;
-    default:
-      return undefined;
-  }
-}
-
 function normalizePaperContext(
   value: PaperContextRef | undefined,
 ): PaperContextRef | undefined {
   if (!value) return undefined;
-  const libraryID = normalizePositiveInt(value.libraryID);
-  const itemId = normalizePositiveInt(value.itemId);
-  const contextItemId = normalizePositiveInt(value.contextItemId);
+  const libraryID = positiveIntOrUndefined(value.libraryID);
+  const itemId = positiveIntOrUndefined(value.itemId);
+  const contextItemId = positiveIntOrUndefined(value.contextItemId);
   if (!itemId || !contextItemId) return undefined;
   return {
     ...(libraryID ? { libraryID } : {}),
@@ -617,8 +1040,8 @@ function normalizeCollectionContexts(
   const out: CollectionContextRef[] = [];
   const seen = new Set<string>();
   for (const value of values) {
-    const collectionId = normalizePositiveInt(value?.collectionId);
-    const libraryID = normalizePositiveInt(value?.libraryID);
+    const collectionId = positiveIntOrUndefined(value?.collectionId);
+    const libraryID = positiveIntOrUndefined(value?.libraryID);
     const name = normalizeText(value?.name);
     if (!collectionId || !libraryID || !name) continue;
     const key = `${libraryID}:${collectionId}`;
@@ -642,7 +1065,7 @@ function normalizeTagContexts(
   const out: TagContextRef[] = [];
   const seen = new Set<string>();
   for (const value of values) {
-    const libraryID = normalizePositiveInt(value?.libraryID);
+    const libraryID = positiveIntOrUndefined(value?.libraryID);
     const scope =
       value?.scope === "allTagged" || value?.scope === "untagged"
         ? value.scope
@@ -679,6 +1102,17 @@ function normalizeTagContexts(
 
 function normalizeNoteKind(value: unknown): "item" | "standalone" | undefined {
   return value === "item" || value === "standalone" ? value : undefined;
+}
+
+/** A scope names its full-read backend; anything else cannot read in full. */
+function normalizeScopeExhaustiveReadBackend(
+  value: ZoteroMcpActiveScope["exhaustiveReadBackend"],
+): "codex_responses" | "claude_bridge" | "antigravity_session" | "unavailable" {
+  return value === "codex_responses" ||
+    value === "claude_bridge" ||
+    value === "antigravity_session"
+    ? value
+    : "unavailable";
 }
 
 function normalizeReasoningConfig(
@@ -736,17 +1170,17 @@ function normalizeActiveScope(
   const canonicalActivePaper = scope.turnPaperScope
     ? getActiveTurnPaper(scope.turnPaperScope)
     : undefined;
-  const conversationKey = normalizePositiveInt(scope.conversationKey);
+  const conversationKey = positiveIntOrUndefined(scope.conversationKey);
   const paperItemID =
-    normalizePositiveInt(scope.paperItemID) ||
+    positiveIntOrUndefined(scope.paperItemID) ||
     canonicalActivePaper?.itemId ||
     paperContext?.itemId;
   const activeContextItemId =
-    normalizePositiveInt(scope.activeContextItemId) ||
+    positiveIntOrUndefined(scope.activeContextItemId) ||
     canonicalActivePaper?.contextItemId ||
     paperContext?.contextItemId;
-  const metadataLibraryID = normalizePositiveInt(scope.libraryID);
-  const canonicalLibraryID = normalizePositiveInt(
+  const metadataLibraryID = positiveIntOrUndefined(scope.libraryID);
+  const canonicalLibraryID = positiveIntOrUndefined(
     scope.turnPaperScope?.libraryID,
   );
   if (
@@ -758,11 +1192,21 @@ function normalizeActiveScope(
       "conflicting_paper_scope: turnPaperScope belongs to a different Zotero library.",
     );
   }
+  const attachedConversationScope = normalizeAttachedConversationScope(
+    scope.attachedConversationScope,
+  );
   const metadata: ZoteroMcpScopeMetadata = {
     runtimeAuthority:
-      scope.runtimeAuthority === "claude" || scope.runtimeAuthority === "codex"
+      scope.runtimeAuthority &&
+      Object.prototype.hasOwnProperty.call(
+        CONVERSATION_SYSTEM_BY_RUNTIME_AUTHORITY,
+        scope.runtimeAuthority,
+      )
         ? scope.runtimeAuthority
         : undefined,
+    contentInputs: scope.contentInputs
+      ? normalizeAgentContentInputs(scope.contentInputs)
+      : undefined,
     runId: normalizeText(scope.runId, 256),
     sourceMessageTimestamp: Number.isFinite(scope.sourceMessageTimestamp)
       ? Math.floor(Number(scope.sourceMessageTimestamp))
@@ -781,12 +1225,14 @@ function normalizeActiveScope(
       (scope.kind === "paper" ? "paper" : "global"),
     paperItemID,
     activeItemId:
-      normalizePositiveInt(scope.activeItemId) || paperItemID || undefined,
+      positiveIntOrUndefined(scope.activeItemId) || paperItemID || undefined,
     activeContextItemId,
-    activeNoteId: normalizePositiveInt(scope.activeNoteId),
+    activeNoteId: positiveIntOrUndefined(scope.activeNoteId),
     activeNoteKind: normalizeNoteKind(scope.activeNoteKind),
     activeNoteTitle: normalizeText(scope.activeNoteTitle),
-    activeNoteParentItemId: normalizePositiveInt(scope.activeNoteParentItemId),
+    activeNoteParentItemId: positiveIntOrUndefined(
+      scope.activeNoteParentItemId,
+    ),
     libraryName: normalizeText(scope.libraryName),
     title: normalizeText(scope.title),
     userText: typeof scope.userText === "string" ? scope.userText : "",
@@ -800,16 +1246,37 @@ function normalizeActiveScope(
     requestInteraction: scope.requestInteraction,
     publishHostEvent: scope.publishHostEvent,
     clarificationHistory: scope.clarificationHistory,
+    turnQuoteCitations: scope.turnQuoteCitations,
     documentReadObservations: scope.documentReadObservations
       ? cloneTrustedReadObservations(scope.documentReadObservations)
       : undefined,
     documentArtifactObservations: scope.documentArtifactObservations
       ? cloneToolArtifacts(scope.documentArtifactObservations)
       : undefined,
-    exhaustiveReadBackend:
-      scope.exhaustiveReadBackend === "codex_responses"
-        ? "codex_responses"
-        : "unavailable",
+    outsidePaperRecords: scope.outsidePaperRecords
+      ? [...scope.outsidePaperRecords]
+      : undefined,
+    outsidePaperSelection: scope.outsidePaperSelection
+      ? [...scope.outsidePaperSelection]
+      : undefined,
+    // The same object on every update; a scope that starts with records
+    // gets its cache now, before any call can build a request from it.
+    outsidePaperLookupCache:
+      scope.outsidePaperLookupCache ??
+      (scope.outsidePaperRecords?.length ? {} : undefined),
+    // Uncapped: every chat attached in the conversation stays readable.
+    attachedConversationScope: attachedConversationScope.length
+      ? attachedConversationScope
+      : undefined,
+    exhaustiveReadBackend: normalizeScopeExhaustiveReadBackend(
+      scope.exhaustiveReadBackend,
+    ),
+    readerSelection:
+      decodeReaderSelection(encodeReaderSelection(scope.readerSelection)) ||
+      undefined,
+    readerLevel: scope.readerLevel
+      ? normalizeReaderLevel(scope.readerLevel)
+      : undefined,
   };
   if (scope.turnPaperScope) {
     return {
@@ -859,6 +1326,20 @@ export function registerScopedZoteroMcpScope(
       : SCOPED_MCP_SCOPE_TTL_MS;
   releaseScopedMcpScope(token);
   const controller = createAbortController();
+  // The registering turn's stop signal reaches every call made under this
+  // scope, including one already running: the registration itself is only
+  // released after the turn settles, which waits for that call.
+  const hostSignal = scope.signal;
+  if (hostSignal?.aborted) controller.abort();
+  else if (hostSignal) {
+    const abortScope = () => controller.abort();
+    hostSignal.addEventListener("abort", abortScope, { once: true });
+    controller.signal.addEventListener(
+      "abort",
+      () => hostSignal.removeEventListener("abort", abortScope),
+      { once: true },
+    );
+  }
   const entry = {
     createdAt: Date.now(),
     expiresAt: Date.now() + ttlMs,
@@ -902,6 +1383,28 @@ export function updateScopedZoteroMcpScope(
     ...update,
   } as ZoteroMcpActiveScope);
   return true;
+}
+
+/**
+ * Adds a chat past_chat_attach attached to the scope token's chat list, so
+ * the later calls of this turn may open it with past_chat_read. Only the
+ * attach path writes the list, and it adds to the current list instead of
+ * replacing it: a slower call that started before the attach cannot put an
+ * older list back. The next turn's scope comes from the stored messages,
+ * which hold the chat too.
+ */
+function extendScopedMcpAttachedConversationScope(
+  headers: Record<string, string> | undefined,
+  ref: AttachedConversationRef,
+): void {
+  const token = getHeader(headers, ZOTERO_MCP_SCOPE_HEADER).trim();
+  if (!token) return;
+  const entry = scopedZoteroMcpScopes.get(token);
+  if (!entry) return;
+  const current = entry.scope.attachedConversationScope || [];
+  const id = pastConversationId(ref);
+  if (current.some((existing) => pastConversationId(existing) === id)) return;
+  entry.scope.attachedConversationScope = [...current, ref];
 }
 
 /**
@@ -1050,7 +1553,7 @@ function cloneMcpResultWithDuplicateMarker(
   result: McpToolCallResult,
 ): McpToolCallResult {
   const content = result.content.map((part, index) => {
-    if (index !== 0) return { ...part };
+    if (index !== 0 || part.type !== "text") return { ...part };
     try {
       const parsed = JSON.parse(part.text) as Record<string, unknown>;
       return {
@@ -1100,6 +1603,8 @@ function cloneToolArtifacts(
 function getCachedMcpReadResult(key: string | null): {
   result: McpToolCallResult;
   observations: readonly TrustedReadObservation[];
+  outsidePapers: readonly OutsidePaperRecord[];
+  quoteCitations: QuoteCitation[];
 } | null {
   if (!key) return null;
   pruneExpiredMcpReadDedupeCache();
@@ -1108,6 +1613,8 @@ function getCachedMcpReadResult(key: string | null): {
   return {
     result: cloneMcpResultWithDuplicateMarker(cached.result),
     observations: cloneTrustedReadObservations(cached.observations),
+    outsidePapers: [...cached.outsidePapers],
+    quoteCitations: [...cached.quoteCitations],
   };
 }
 
@@ -1118,8 +1625,8 @@ function collectPaperIdentities(value: unknown): Array<{
   if (!value || typeof value !== "object") return [];
   if (Array.isArray(value)) return value.flatMap(collectPaperIdentities);
   const record = value as Record<string, unknown>;
-  const itemId = normalizePositiveInt(record.itemId ?? record.itemID);
-  const contextItemId = normalizePositiveInt(
+  const itemId = positiveIntOrUndefined(record.itemId ?? record.itemID);
+  const contextItemId = positiveIntOrUndefined(
     record.contextItemId ?? record.contextItemID,
   );
   const current = itemId || contextItemId ? [{ itemId, contextItemId }] : [];
@@ -1129,11 +1636,11 @@ function collectPaperIdentities(value: unknown): Array<{
 function collectLibraryRetrieveItemIdentities(
   value: unknown,
 ): Array<{ itemId: number }> {
-  const record = normalizeRecord(value);
-  const scope = normalizeRecord(record.scope);
+  const record = recordOrEmpty(value);
+  const scope = recordOrEmpty(record.scope);
   if (!Array.isArray(scope.itemIds)) return [];
   return scope.itemIds
-    .map((itemId) => normalizePositiveInt(itemId))
+    .map((itemId) => positiveIntOrUndefined(itemId))
     .filter((itemId): itemId is number => Boolean(itemId))
     .map((itemId) => ({ itemId }));
 }
@@ -1141,10 +1648,10 @@ function collectLibraryRetrieveItemIdentities(
 function collectLibraryReadItemIdentities(
   value: unknown,
 ): Array<{ itemId: number }> {
-  const record = normalizeRecord(value);
+  const record = recordOrEmpty(value);
   if (!Array.isArray(record.itemIds)) return [];
   return record.itemIds
-    .map((itemId) => normalizePositiveInt(itemId))
+    .map((itemId) => positiveIntOrUndefined(itemId))
     .filter((itemId): itemId is number => Boolean(itemId))
     .map((itemId) => ({ itemId }));
 }
@@ -1154,7 +1661,7 @@ function getAttachmentParentItemId(itemId: number): number | null {
     const item = Zotero?.Items?.get?.(itemId);
     if (!item || typeof item.isAttachment !== "function") return null;
     if (!item.isAttachment()) return null;
-    return normalizePositiveInt(item.parentID) || null;
+    return positiveIntOrUndefined(item.parentID) || null;
   } catch {
     return null;
   }
@@ -1165,7 +1672,7 @@ function identityUsesAttachmentUnderRawParent(
   rawParentItemIds: ReadonlySet<number>,
 ): boolean {
   return [identity.itemId, identity.contextItemId].some((value) => {
-    const itemId = normalizePositiveInt(value);
+    const itemId = positiveIntOrUndefined(value);
     if (!itemId) return false;
     const parentItemId = getAttachmentParentItemId(itemId);
     return Boolean(parentItemId && rawParentItemIds.has(parentItemId));
@@ -1182,8 +1689,8 @@ function shouldBlockRawPdfRetrieval(params: {
   if (!rawPdfs.length) return false;
   const isLibraryAttachmentEnumeration =
     params.toolName === "library_read" &&
-    Array.isArray(normalizeRecord(params.rawArgs).sections) &&
-    (normalizeRecord(params.rawArgs).sections as unknown[]).includes(
+    Array.isArray(recordOrEmpty(params.rawArgs).sections) &&
+    (recordOrEmpty(params.rawArgs).sections as unknown[]).includes(
       "attachments",
     );
   const identities: Array<{
@@ -1208,7 +1715,7 @@ function shouldBlockRawPdfRetrieval(params: {
     // same-parent attachment aliases before that canonicalization occurs.
     return identities.some((identity) => {
       const suppliedValues = [identity.itemId, identity.contextItemId]
-        .map(normalizePositiveInt)
+        .map(positiveIntOrUndefined)
         .filter((value): value is number => Boolean(value));
       return (
         suppliedValues.some((value) => rawContextItemIds.has(value)) ||
@@ -1240,8 +1747,8 @@ function shouldBlockRawPdfRetrieval(params: {
     explicitTextContexts.map((paper) => paper.itemId),
   );
   return identities.some((identity) => {
-    const itemId = normalizePositiveInt(identity.itemId);
-    const contextItemId = normalizePositiveInt(identity.contextItemId);
+    const itemId = positiveIntOrUndefined(identity.itemId);
+    const contextItemId = positiveIntOrUndefined(identity.contextItemId);
     if (!itemId && !contextItemId) return true;
 
     const suppliedValues = [itemId, contextItemId].filter(
@@ -1295,10 +1802,17 @@ function getRawPdfNativeFilesystemViolation(params: {
   return null;
 }
 
+/**
+ * The citations are kept beside the result, not read back from it: the text
+ * the model reads may leave them out (`modelContent`), and a repeat's
+ * activity must carry what the first call's did.
+ */
 function rememberMcpReadResult(
   key: string | null,
   result: McpToolCallResult,
   observations: readonly TrustedReadObservation[],
+  outsidePapers: readonly OutsidePaperRecord[],
+  quoteCitations: readonly QuoteCitation[],
 ): void {
   if (!key || result.isError) return;
   pruneExpiredMcpReadDedupeCache();
@@ -1306,6 +1820,8 @@ function rememberMcpReadResult(
     expiresAt: Date.now() + MCP_READ_DEDUPE_TTL_MS,
     result,
     observations: cloneTrustedReadObservations(observations),
+    outsidePapers: [...outsidePapers],
+    quoteCitations: [...quoteCitations],
   });
 }
 
@@ -1317,15 +1833,67 @@ function clearMcpReadDedupeCacheAfterToolResult(
   mcpReadDedupeCache.clear();
 }
 
-function isAuthorized(headers: Record<string, string> | undefined): boolean {
-  const expected = getOrCreateZoteroMcpBearerToken();
-  const authorization = getHeader(headers, ZOTERO_MCP_AUTH_HEADER);
-  return authorization.trim() === `Bearer ${expected}`;
+function constantTimeEqualStrings(left: string, right: string): boolean {
+  const maxLen = Math.max(left.length, right.length);
+  let diff = left.length ^ right.length;
+  for (let i = 0; i < maxLen; i += 1) {
+    diff |= (left.charCodeAt(i) || 0) ^ (right.charCodeAt(i) || 0);
+  }
+  return diff === 0;
 }
 
-async function handleInitialize(): Promise<McpServerInfo> {
+function authorizeCaller(headers: Record<string, string> | undefined): boolean {
+  const expected = getOrCreateZoteroMcpBearerToken();
+  const authorization = getHeader(headers, ZOTERO_MCP_AUTH_HEADER).trim();
+  const match = authorization.match(/^bearer\s+(\S+)$/i);
+  if (!match) return false;
+  return constantTimeEqualStrings(match[1], expected);
+}
+
+/** What a request without the bearer token gets. */
+const MCP_UNAUTHORIZED_BODY = makeError(null, -32001, "Unauthorized", {
+  hint: "In Zotero Settings -> llm-for-zotero -> Agent -> Zotero MCP -> Other AI apps, click Copy settings, or send the token there as 'Authorization: Bearer <token>'.",
+  endpoint: ZOTERO_MCP_ENDPOINT_PATH,
+});
+
+/**
+ * True when the client can only take an event stream. A client that also
+ * lists application/json keeps the plain body, which every client handles.
+ */
+function wantsEventStream(
+  headers: Record<string, string> | undefined,
+): boolean {
+  const accept = getHeader(headers, "Accept").toLowerCase();
+  return (
+    accept.includes("text/event-stream") && !accept.includes("application/json")
+  );
+}
+
+/** One SSE event carrying the whole JSON-RPC response. */
+function toEventStreamBody(body: string): string {
+  return `event: message
+data: ${body}
+
+`;
+}
+
+/**
+ * The revision to answer with: the client's when this server speaks it,
+ * otherwise this server's own, which the client then accepts or drops the
+ * session. Echoing a version the server cannot serve moved the failure to
+ * the client's next request instead of the handshake.
+ */
+function negotiateProtocolVersion(clientVersion: string): string {
+  return MCP_SUPPORTED_PROTOCOL_VERSIONS.includes(clientVersion)
+    ? clientVersion
+    : MCP_PROTOCOL_VERSION;
+}
+
+async function handleInitialize(
+  clientProtocolVersion?: string,
+): Promise<McpServerInfo> {
   return {
-    protocolVersion: MCP_PROTOCOL_VERSION,
+    protocolVersion: negotiateProtocolVersion(clientProtocolVersion || ""),
     serverInfo: {
       name: "llm-for-zotero",
       version: SERVER_VERSION,
@@ -1333,6 +1901,7 @@ async function handleInitialize(): Promise<McpServerInfo> {
     capabilities: {
       tools: {},
     },
+    instructions: ZOTERO_MCP_SERVER_INSTRUCTIONS,
   };
 }
 
@@ -1366,6 +1935,19 @@ function hasRawPdfScope(scope: ZoteroMcpActiveScope | null): boolean {
   return getMcpScopePapers(scope, ["raw_pdf"]).length > 0;
 }
 
+/**
+ * Whether the server stores this scope's sized results for paging: a scope
+ * of a conversation, opened by a runtime's turn. A client without one has
+ * no conversation to keep them in, so it reads results whole.
+ */
+function mcpScopeStoresToolResults(
+  scope: ZoteroMcpActiveScope | null,
+): boolean {
+  return Boolean(
+    positiveIntOrUndefined(scope?.conversationKey) && scope?.runtimeAuthority,
+  );
+}
+
 function isMcpToolVisibleInScope(
   tool: ToolSpec,
   scope: ZoteroMcpActiveScope | null,
@@ -1373,10 +1955,14 @@ function isMcpToolVisibleInScope(
   if (!isMcpExposedTool(tool)) return false;
   if (tool.name === "request_user_input")
     return Boolean(scope?.requestInteraction);
+  if (tool.name === "context_read") return mcpScopeStoresToolResults(scope);
   // Of the control tools only submit_document serves an external turn:
   // task_update tracks the in-plugin Agent's own parts.
   if (CURATED_PLAN_TOOL_NAMES.has(tool.name))
     return tool.name === "submit_document";
+  // The per-paper reader needs a model to read with (`scopeHasReader`); a
+  // client without one never sees it.
+  if (tool.name === "paper_digest" && !scopeHasReader(scope)) return false;
   if (!hasRawPdfScope(scope)) return true;
   return getZoteroMcpDirectPdfToolNames().includes(tool.name);
 }
@@ -1389,17 +1975,106 @@ function describeMcpHostAccess(toolName: string): string | undefined {
   return undefined;
 }
 
+/**
+ * Whether the scope's turn has a tool-free reader for the host's per-paper
+ * reading (paper_digest, paper_read's full mode): the chat's own runtime
+ * (Codex, Claude Code, Antigravity) or a reader model the user picked.
+ */
+function scopeHasReader(scope: ZoteroMcpActiveScope | null): boolean {
+  return (
+    scope?.exhaustiveReadBackend === "codex_responses" ||
+    scope?.exhaustiveReadBackend === "claude_bridge" ||
+    scope?.exhaustiveReadBackend === "antigravity_session" ||
+    Boolean(scope?.readerSelection)
+  );
+}
+
+function isSinglePaperMcpScope(scope: ZoteroMcpActiveScope | null): boolean {
+  if (!scope) return false;
+  if (scope.turnPaperScope) {
+    return (
+      scope.turnPaperScope.papers.length === 1 &&
+      !scope.turnPaperScope.collections.length &&
+      !scope.turnPaperScope.tags.length
+    );
+  }
+  return (
+    Boolean(scope.paperContext) &&
+    !scope.selectedCollectionContexts?.length &&
+    !scope.selectedTagContexts?.length &&
+    (scope.selectedPaperContexts?.length ?? 0) <= 1
+  );
+}
+
+/**
+ * A scope with no reader (`scopeHasReader`) cannot run multi-paper full reads;
+ * single-paper full reads run directly without a sub-reader.
+ */
+function isFullPaperReadUnavailable(
+  scope: ZoteroMcpActiveScope | null,
+): boolean {
+  if (isSinglePaperMcpScope(scope)) {
+    return false;
+  }
+  return (
+    scope?.exhaustiveReadBackend === "unavailable" && !scopeHasReader(scope)
+  );
+}
+
+const PAPER_READ_NO_FULL_MODE_NOTE =
+  "In this chat mode:'full' is unavailable (no reader model is set): read the paper in parts with mode:'targeted' (sections, or a query), after mode:'outline' when you need its section addresses.";
+
+/** paper_read's schema without the full mode, for such a scope. */
+function withoutFullPaperReadMode(schema: object): object {
+  const record = schema as Record<string, unknown>;
+  const properties = recordOrEmpty(record.properties);
+  const mode = recordOrEmpty(properties.mode);
+  if (!Array.isArray(mode.enum)) return schema;
+  return {
+    ...record,
+    properties: {
+      ...properties,
+      mode: { ...mode, enum: mode.enum.filter((value) => value !== "full") },
+    },
+  };
+}
+
+/** The client hints of a listed tool, if it has any. */
+function mcpToolMeta(
+  toolRegistry: AgentToolRegistry,
+  name: string,
+): Pick<McpToolDefinition, "_meta"> {
+  const meta: NonNullable<McpToolDefinition["_meta"]> = {
+    ...(MCP_ALWAYS_LOADED_TOOL_NAMES.has(name)
+      ? { "anthropic/alwaysLoad": true }
+      : {}),
+    ...(sizesMcpResults(toolRegistry, name)
+      ? { "anthropic/maxResultSizeChars": CLAUDE_CODE_SIZED_RESULT_CHARS }
+      : {}),
+  };
+  return Object.keys(meta).length ? { _meta: meta } : {};
+}
+
 function handleToolsList(
   toolRegistry: AgentToolRegistry,
   scope: ZoteroMcpActiveScope | null,
 ): McpToolsListResult {
+  const noFullRead = isFullPaperReadUnavailable(scope);
   const tools: McpToolDefinition[] = toolRegistry
     .listTools()
     .filter((tool) => isMcpToolVisibleInScope(tool, scope))
+    // Groups narrow what a standalone client pays for. A scoped turn belongs
+    // to a built-in runtime that already decided which tools it needs, so its
+    // catalog stays whole.
+    .filter((tool) => (scope ? true : isToolExposedByGroup(tool.name)))
     .map(({ name, description, inputSchema, executionClass }) => {
       const mutability =
         executionClass === "external_effect" ? "write" : "read";
-      const schema = decorateMcpToolSchema(inputSchema);
+      const decorated = decorateMcpToolSchema(inputSchema, name);
+      const schema =
+        name === "paper_read" && noFullRead
+          ? withoutFullPaperReadMode(decorated)
+          : decorated;
       return {
         name,
         title: formatToolTitle(name),
@@ -1407,15 +2082,17 @@ function handleToolsList(
           name,
           [
             MCP_TOOL_DESCRIPTION_OVERRIDES.get(name) ?? description,
-            MCP_GUIDANCE_TOOL_NAMES.has(name)
-              ? toolRegistry.getTool(name)?.guidance?.instruction
-              : undefined,
+            MCP_TOOL_DESCRIPTION_NOTES.get(name),
+            // Every item, unmatched: no tool in this set carries guidance
+            // tied to a skill (that goes on MCP-hidden tools).
+            ...(MCP_GUIDANCE_TOOL_NAMES.has(name)
+              ? toolGuidanceItems(toolRegistry.getTool(name)?.guidance).map(
+                  (guidance) => guidance.instruction,
+                )
+              : []),
             describeMcpHostAccess(name),
-            // Codex code-mode discovery renders deeply nested input types as
-            // `unknown`. Keep the complete contract discoverable there too;
-            // otherwise the agent has to guess evidence and scope shapes.
-            CURATED_PLAN_TOOL_NAMES.has(name)
-              ? `Complete input JSON Schema (including nested fields): ${JSON.stringify(schema)}`
+            name === "paper_read" && noFullRead
+              ? PAPER_READ_NO_FULL_MODE_NOTE
               : undefined,
           ]
             .filter(Boolean)
@@ -1424,15 +2101,14 @@ function handleToolsList(
         ),
         inputSchema: schema,
         annotations: getMcpToolAnnotations(name, executionClass),
+        ...mcpToolMeta(toolRegistry, name),
       };
     });
-  return { tools };
-}
 
-function normalizeRecord(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
+  // `MCP_TOOL_NAME_ALIASES` is resolved at call time, not listed here: a
+  // catalog that repeats every tool under a second name doubles what the
+  // client pays for and makes the model choose between synonyms.
+  return { tools };
 }
 
 function hasJsonRpcId(request: JsonRpcRequest): boolean {
@@ -1461,14 +2137,16 @@ function extractMcpScopeArgs(rawArgs: unknown): {
   activeItemId?: number;
   activeContextItemId?: number;
 } {
-  const args = normalizeRecord(rawArgs);
+  const args = recordOrEmpty(rawArgs);
   const toolArgs = { ...args };
   for (const key of MCP_SCOPE_ARG_NAMES) delete toolArgs[key];
   return {
     toolArgs,
-    libraryID: normalizePositiveInt(args.libraryID ?? args.libraryId),
-    activeItemId: normalizePositiveInt(args.activeItemId ?? args.activeItemID),
-    activeContextItemId: normalizePositiveInt(
+    libraryID: positiveIntOrUndefined(args.libraryID ?? args.libraryId),
+    activeItemId: positiveIntOrUndefined(
+      args.activeItemId ?? args.activeItemID,
+    ),
+    activeContextItemId: positiveIntOrUndefined(
       args.activeContextItemId ?? args.activeContextItemID,
     ),
   };
@@ -1478,6 +2156,7 @@ type ResolvedMcpCallScope = {
   scopeArgs: ReturnType<typeof extractMcpScopeArgs>;
   scope: ZoteroMcpActiveScope | null;
   libraryID: number;
+  libraryMismatch?: string;
   activeItemId?: number;
   activeContextItemId?: number;
 };
@@ -1487,8 +2166,8 @@ function resolveLibraryRetrieveScopeID(
   toolArgs: Record<string, unknown>,
 ): number | undefined {
   if (toolName !== "library_retrieve") return undefined;
-  const retrievalScope = normalizeRecord(toolArgs.scope);
-  return normalizePositiveInt(
+  const retrievalScope = recordOrEmpty(toolArgs.scope);
+  return positiveIntOrUndefined(
     retrievalScope.libraryID ?? retrievalScope.libraryId,
   );
 }
@@ -1513,15 +2192,31 @@ function resolveMcpCallScope(params: {
       `Conflicting Zotero library IDs: top-level libraryID=${scopeArgs.libraryID} but library_retrieve scope.libraryID=${retrievalLibraryID}.`,
     );
   }
+  // The past-chat tools and paper_digest are pinned to the scope's library:
+  // they ignore the library selected in Zotero, and a model-supplied
+  // libraryID that differs from the scope's is refused (libraryMismatch)
+  // instead of overriding it.
+  const pinnedToScopeLibrary = LIBRARY_PINNED_TOOL_NAMES.has(params.toolName);
+  const scopeLibraryID = positiveIntOrUndefined(scope?.libraryID) || 0;
+  const libraryMismatch =
+    pinnedToScopeLibrary &&
+    scopeArgs.libraryID &&
+    scopeArgs.libraryID !== scopeLibraryID
+      ? params.toolName === "paper_digest"
+        ? `paper_digest reads only papers of this conversation's library (libraryID ${scopeArgs.libraryID} is not the conversation's library).`
+        : `Only past chats from this library can be read (libraryID ${scopeArgs.libraryID} is not the conversation's library).`
+      : undefined;
   return {
     scopeArgs,
     scope,
-    libraryID:
-      scopeArgs.libraryID ||
-      retrievalLibraryID ||
-      normalizePositiveInt(scope?.libraryID) ||
-      resolveActiveLibraryID() ||
-      0,
+    libraryMismatch,
+    libraryID: pinnedToScopeLibrary
+      ? scopeLibraryID
+      : scopeArgs.libraryID ||
+        retrievalLibraryID ||
+        scopeLibraryID ||
+        resolveActiveLibraryID() ||
+        0,
     activeItemId:
       scopeArgs.activeItemId ||
       scope?.activeItemId ||
@@ -1532,22 +2227,46 @@ function resolveMcpCallScope(params: {
   };
 }
 
+/**
+ * How a client scopes and routes its Zotero calls. A client reads it once,
+ * in the server instructions (`initialize`), and on library_search, the
+ * discovery tool every client lists; every tool's schema says how to omit
+ * the scope arguments. A plugin turn's own instructions also route its
+ * agent. Repeating it on every tool cost each client about 13,000 tokens.
+ */
+const MCP_SCOPE_GUIDANCE =
+  "Zotero MCP scope: omit libraryID to use the exact turn-scoped chat library when a scope header is present, or the library currently selected in Zotero for a standalone MCP client. Omit activeItemId and activeContextItemId to use the current turn-scoped chat item when available. Use library_search with explicit entity and mode, for example library_search({ entity:'items', mode:'search', text:'...' }) or library_search({ entity:'collections', mode:'list', view:'tree' }), to discover Zotero items. Use library_retrieve for broad folder/library evidence search across a scoped resource pool: intent:'enumerate' for comprehensive quality-first local evidence search including which/all/how-many/list questions, intent:'summarize' for taxonomy/theme/commonality/comparison synthesis with body-evidence coverage in bounded selected pools, and intent:'verify' for exact presence/absence. Use library_read for structured item state, and paper_read for close reading one known paper: mode:'overview' for summaries/main message, mode:'outline' for the section list with ids and chunk ranges, then mode:'targeted' with sectionIds to read a named section, mode:'targeted' for textual evidence/sections/pages, mode:'figures' for precise extracted PDF figures from Zotero library PDFs, mode:'visual' for rendered PDF pages/layout, and mode:'capture' for the currently visible reader page. Use literature_search for scholarly sources outside the library: workflow:'answer' returns scholarly results for source-cited answers, and workflow:'review' with mode:'metadata' proposes metadata changes for the user to approve. No general web-search MCP tool is available. For counting questions, prefer library_search totalCount/returnedCount/limited metadata or library_retrieve intent:'enumerate' coverage instead of hand-counting listed results.";
+
+/** Who approves a write, for the server instructions. */
+const MCP_WRITE_GUIDANCE =
+  "Writes: the calling agent owns write approval through its native runtime permission profile or external client settings; Original Agent permission modes do not apply. Zotero validates and verifies operations before reporting success. For Zotero note requests, call note_write instead of returning note-ready text in chat.";
+
+/** The part of MCP_WRITE_GUIDANCE each write tool needs on its own. */
+const MCP_WRITE_TOOL_NOTE =
+  "Your client's own approval covers this write; Zotero validates and verifies it before reporting success.";
+
+/** What the server tells a client once, when it connects. */
+export const ZOTERO_MCP_SERVER_INSTRUCTIONS = [
+  MCP_SCOPE_GUIDANCE,
+  MCP_WRITE_GUIDANCE,
+].join("\n\n");
+
 function decorateMcpToolDescription(
   toolName: string,
   description: string,
   mutability: "read" | "write",
 ): string {
-  const scopeGuidance =
-    "Zotero MCP scope: omit libraryID to use the exact turn-scoped chat library when a scope header is present, or the library currently selected in Zotero for a standalone MCP client. Omit activeItemId and activeContextItemId to use the current turn-scoped chat item when available. Use library_search with explicit entity and mode, for example library_search({ entity:'items', mode:'search', text:'...' }) or library_search({ entity:'collections', mode:'list', view:'tree' }), to discover Zotero items. Use library_retrieve for broad folder/library evidence search across a scoped resource pool: intent:'enumerate' for comprehensive quality-first local evidence search including which/all/how-many/list questions, intent:'summarize' for taxonomy/theme/commonality/comparison synthesis with body-evidence coverage in bounded selected pools, and intent:'verify' for exact presence/absence. Use library_read for structured item state, and paper_read for close reading one known paper: mode:'overview' for summaries/main message, mode:'outline' for the section list with ids and chunk ranges, then mode:'targeted' with sectionIds to read a named section, mode:'targeted' for textual evidence/sections/pages, mode:'full' only for explicit exhaustive full-text requests with a coverage receipt, mode:'figures' for precise extracted PDF figures from Zotero library PDFs, mode:'visual' for rendered PDF pages/layout, and mode:'capture' for the currently visible reader page. Use literature_search for scholarly online search: workflow:'answer' returns scholarly results for source-cited answers, while workflow:'review' opens Zotero import/review-card workflows. No general web-search MCP tool is available. For counting questions, prefer library_search totalCount/returnedCount/limited metadata or library_retrieve intent:'enumerate' coverage instead of hand-counting listed results.";
   const writeGuidance =
     toolName === "zotero_script"
       ? "The calling agent owns approval for zotero_script. Zotero applies its facade, integrity, and recovery checks. Write scripts must call env.snapshot(item) before mutating existing items, env.recordCreatedItem(item) after creating items, or env.addInverse(data) for supported custom changes so durable recovery can describe the operation."
       : mutability === "write"
-        ? "The calling agent owns write approval through its native runtime permission profile or external client settings; Original Agent permission modes do not apply. Zotero validates and verifies operations before reporting success. For Zotero note requests, call note_write instead of returning note-ready text in chat."
+        ? MCP_WRITE_TOOL_NOTE
         : "";
   return [
     description,
-    scopeGuidance,
+    // The discovery tool every client lists carries the scope guidance the
+    // server instructions also give; the schemas say how to omit scope.
+    toolName === "library_search" ? MCP_SCOPE_GUIDANCE : "",
     writeGuidance,
     toolName === "undo"
       ? "Standalone clients must supply explicit actionId/actionIds from write receipts; there is no shared external conversation history for relative undo."
@@ -1557,7 +2276,7 @@ function decorateMcpToolDescription(
     .join("\n\n");
 }
 
-function decorateMcpToolSchema(inputSchema: object): object {
+function decorateMcpToolSchema(inputSchema: object, toolName: string): object {
   if (
     !inputSchema ||
     typeof inputSchema !== "object" ||
@@ -1566,7 +2285,20 @@ function decorateMcpToolSchema(inputSchema: object): object {
     return inputSchema;
   }
   const record = inputSchema as Record<string, unknown>;
-  const rawProperties = normalizeRecord(record.properties);
+  const rawProperties = { ...recordOrEmpty(record.properties) };
+  const refused = MCP_REFUSED_TOOL_ARGUMENTS.get(toolName);
+  if (refused?.value === undefined) {
+    if (refused) delete rawProperties[refused.argument];
+  } else {
+    const property = recordOrEmpty(rawProperties[refused.argument]);
+    if (Array.isArray(property.enum))
+      rawProperties[refused.argument] = {
+        ...property,
+        enum: property.enum.filter((entry) => entry !== refused.value),
+      };
+    for (const name of refused.valueOnlyProperties || [])
+      delete rawProperties[name];
+  }
   return {
     ...record,
     properties: {
@@ -1574,17 +2306,16 @@ function decorateMcpToolSchema(inputSchema: object): object {
       libraryID: {
         type: "number",
         description:
-          "Optional Zotero library ID. Omit to use the exact turn-scoped chat library when available, otherwise the library currently selected in Zotero.",
+          "Optional Zotero library ID. Omit for the current scoped/selected library.",
       },
       activeItemId: {
         type: "number",
-        description:
-          "Optional active Zotero parent item ID. Omit to use the active paper/item for the current Codex Zotero chat.",
+        description: "Optional parent item ID. Omit for the active item.",
       },
       activeContextItemId: {
         type: "number",
         description:
-          "Optional active Zotero attachment/context item ID. Omit to use the active paper attachment for the current Codex Zotero chat.",
+          "Optional attachment item ID. Omit for the active attachment.",
       },
     },
   };
@@ -1602,8 +2333,10 @@ function resolveScopePaperContext(
   }
   const paperContext = normalizePaperContext(scope.paperContext);
   if (paperContext) return paperContext;
-  const itemId = normalizePositiveInt(scope.paperItemID || scope.activeItemId);
-  const contextItemId = normalizePositiveInt(scope.activeContextItemId);
+  const itemId = positiveIntOrUndefined(
+    scope.paperItemID || scope.activeItemId,
+  );
+  const contextItemId = positiveIntOrUndefined(scope.activeContextItemId);
   if (!itemId || !contextItemId) return undefined;
   return {
     itemId,
@@ -1615,7 +2348,7 @@ function resolveScopePaperContext(
 function resolveScopeActiveNoteContext(
   scope: ZoteroMcpActiveScope | null,
 ): AgentRuntimeRequest["activeNoteContext"] {
-  const noteId = normalizePositiveInt(scope?.activeNoteId);
+  const noteId = positiveIntOrUndefined(scope?.activeNoteId);
   if (!noteId) return undefined;
   const noteItem =
     (
@@ -1630,7 +2363,7 @@ function resolveScopeActiveNoteContext(
       title: snapshot.title,
       noteKind: snapshot.noteKind,
       parentItemId: snapshot.parentItemId,
-      noteText: snapshot.text,
+      noteText: noteHtmlToModelText(snapshot.html),
       noteHtml: /<[^>]+\bstyle\s*=/i.test(snapshot.html)
         ? snapshot.html.slice(0, 10_000)
         : undefined,
@@ -1640,7 +2373,7 @@ function resolveScopeActiveNoteContext(
     noteId,
     title: normalizeText(scope?.activeNoteTitle) || `Note ${noteId}`,
     noteKind: normalizeNoteKind(scope?.activeNoteKind) || "standalone",
-    parentItemId: normalizePositiveInt(scope?.activeNoteParentItemId),
+    parentItemId: positiveIntOrUndefined(scope?.activeNoteParentItemId),
     noteText: "",
   };
 }
@@ -1707,30 +2440,38 @@ function getMcpToolPresentationLabel(
   return resolveAgentToolPresentationLabel(deps.toolRegistry.getTool(toolName));
 }
 
-function buildMcpToolActivityEvent(params: {
-  id: string | number | null | undefined;
-  phase: "started" | "completed";
-  toolName: string;
-  toolLabel?: string;
-  args?: unknown;
-  ok?: boolean;
-  error?: string;
-  quoteCitations?: QuoteCitation[];
-  artifacts?: AgentToolArtifact[];
-  actionReceipts?: AgentActionReceipt[];
-  workCategory?: import("../types").AgentWorkCategory;
-  verifiedReadSources?: VerifiedReadSource[];
-  readObservations?: readonly TrustedReadObservation[];
-  paperLedgerDelta?: TaskPaperLedgerDelta;
-  mutability?: "read" | "write";
-  scope: ZoteroMcpActiveScope | null;
-  libraryID: number;
-}): ZoteroMcpToolActivityEvent {
+function buildMcpToolActivityEvent(
+  params: {
+    id: string | number | null | undefined;
+    toolName: string;
+    toolLabel?: string;
+    args?: unknown;
+    ok?: boolean;
+    error?: string;
+    quoteCitations?: QuoteCitation[];
+    artifacts?: AgentToolArtifact[];
+    actionReceipts?: AgentActionReceipt[];
+    workCategory?: import("../types").AgentWorkCategory;
+    verifiedReadSources?: VerifiedReadSource[];
+    readObservations?: readonly TrustedReadObservation[];
+    outsidePapers?: readonly OutsidePaperRecord[];
+    publishedDocumentId?: string;
+    paperLedgerDelta?: TaskPaperLedgerDelta;
+    mutability?: "read" | "write";
+    scope: ZoteroMcpActiveScope | null;
+    libraryID: number;
+  } & (
+    | { phase: "started" | "completed" }
+    | { phase: "progress"; progress: AgentToolProgress }
+  ),
+): ZoteroMcpToolActivityEvent {
   return {
     requestId: formatMcpToolActivityRequestId(params.id),
     runId: params.scope?.runId,
     conversationGeneration: params.scope?.conversationGeneration,
-    phase: params.phase,
+    ...(params.phase === "progress"
+      ? { phase: params.phase, progress: params.progress }
+      : { phase: params.phase }),
     toolName: params.toolName,
     toolLabel: params.toolLabel,
     serverName: ZOTERO_MCP_SERVER_NAME,
@@ -1744,6 +2485,12 @@ function buildMcpToolActivityEvent(params: {
     quoteCitations: params.quoteCitations,
     verifiedReadSources: params.verifiedReadSources,
     readObservations: params.readObservations,
+    ...(params.outsidePapers?.length
+      ? { outsidePapers: params.outsidePapers }
+      : {}),
+    ...(params.publishedDocumentId
+      ? { publishedDocumentId: params.publishedDocumentId }
+      : {}),
     ...(params.paperLedgerDelta
       ? { paperLedgerDelta: params.paperLedgerDelta }
       : {}),
@@ -1759,6 +2506,8 @@ function createToolContext(
   rawArgs: unknown,
   callScope: ResolvedMcpCallScope,
   zoteroGateway?: ZoteroGateway,
+  /** This call's own abort signal, so a client can cancel it. */
+  abortSignal?: AbortSignal,
 ): AgentToolContext {
   const { scope, libraryID, activeItemId, activeContextItemId } = callScope;
   const runId = scope?.runId || scopelessRunIdentity();
@@ -1790,10 +2539,9 @@ function createToolContext(
     pinnedPaperContexts?.length,
   );
   const activeNoteContext = resolveScopeActiveNoteContext(scope);
-  const exhaustiveReadBackend =
-    scope?.exhaustiveReadBackend === "codex_responses"
-      ? ("codex_responses" as const)
-      : ("unavailable" as const);
+  const exhaustiveReadBackend = normalizeScopeExhaustiveReadBackend(
+    scope?.exhaustiveReadBackend,
+  );
   const requestBase = {
     conversationKey: scope?.conversationKey || 0,
     conversationGeneration: scope?.conversationGeneration,
@@ -1817,10 +2565,28 @@ function createToolContext(
     clarificationHistory: scope?.clarificationHistory,
     documentReadObservations: scope?.documentReadObservations,
     documentArtifactObservations: scope?.documentArtifactObservations,
+    outsidePaperRecords: scope?.outsidePaperRecords,
+    outsidePaperSelection: scope?.outsidePaperSelection,
+    outsidePaperLookupCache: scope?.outsidePaperLookupCache,
+    // past_chat_read checks every chat against this list and the call's
+    // library (an explicit libraryID other than the scope's is refused). A
+    // copy: past_chat_attach extends the scope's own list only through
+    // extendScopedMcpAttachedConversationScope.
+    attachedConversationScope: scope?.attachedConversationScope?.length
+      ? [...scope.attachedConversationScope]
+      : undefined,
     exhaustiveReadBackend,
+    ...(scope?.readerLevel ? { readerLevel: scope.readerLevel } : {}),
+    ...(scope?.readerSelection
+      ? { readerSelection: scope.readerSelection }
+      : {}),
     activeNoteContext,
     metadata: {
       sourceMessageTimestamp: scope?.sourceMessageTimestamp,
+      // context_read pages the results this conversation's calls stored.
+      ...(mcpScopeStoresToolResults(scope)
+        ? { agentToolResultReadAvailable: true }
+        : {}),
     },
   };
   const request: AgentRuntimeRequest = scope?.turnPaperScope
@@ -1988,7 +2754,11 @@ function createToolContext(
       standalone: !scope?.runtimeAuthority,
     },
     isToolVisible: (spec) => isMcpToolVisibleInScope(spec, scope),
-    signal: scope?.signal,
+    readTurnCitations: () => scope?.turnQuoteCitations || [],
+    conversationSystem: scope?.runtimeAuthority
+      ? CONVERSATION_SYSTEM_BY_RUNTIME_AUTHORITY[scope.runtimeAuthority]
+      : undefined,
+    signal: abortSignal || scope?.signal,
     runId,
     item,
     currentAnswerText: "",
@@ -1998,40 +2768,188 @@ function createToolContext(
   };
 }
 
-function formatToolResult(
-  execution: Extract<PreparedToolExecution, { kind: "result" }>["execution"],
-): McpToolCallResult {
+/**
+ * A read observation as the result names it. The model cites the short ref,
+ * as the plugin Agent's model does; submit_document expands it to the
+ * observation of the conversation it names.
+ */
+function documentEvidenceRef(
+  observation: TrustedReadObservation,
+): Record<string, unknown> {
+  return {
+    evidenceRef: shortEvidenceRef(observation.observationId),
+    libraryID: observation.libraryID,
+    itemKey: observation.itemKey,
+    capabilities: observation.capabilities,
+    attachmentItemKey: observation.attachmentItemKey,
+    pageIndex: observation.pageIndex,
+    sourceFingerprint: observation.sourceFingerprint,
+  };
+}
+
+/**
+ * Keeps a call's whole result for the scope's conversation under a
+ * tool-result handle, as the plugin Agent keeps its own, with the
+ * conversation's local document paths redacted. Undefined when nothing
+ * holds it: the conversation is being deleted, or the store refused it.
+ */
+async function storeMcpToolResult(params: {
+  conversationKey: number;
+  toolName: string;
+  callId: string;
+  input: unknown;
+  content: unknown;
+}): Promise<string | undefined> {
+  if (areConversationWritesFrozen(params.conversationKey)) return undefined;
+  const record = createAgentToolResultHandleRecord({
+    conversationKey: params.conversationKey,
+    toolName: params.toolName,
+    toolCallId: params.callId,
+    inputDigest: `sha256:${await sha256Text(canonicalJson(params.input))}`,
+    content: params.content,
+    createdAt: Date.now(),
+  });
+  if (!record) return undefined;
+  await upsertAgentToolResultHandles([
+    new LocalDocumentPathStreamRedactor(
+      params.conversationKey,
+    ).redactTerminalValue(record),
+  ]);
+  const stored = await getAgentToolResultHandle({
+    conversationKey: params.conversationKey,
+    handle: record.handle,
+  });
+  return stored ? stored.handle : undefined;
+}
+
+/**
+ * The call's result as the client's model reads it, as the plugin Agent's
+ * model reads it. A tool that sizes its results (`buildModelView`) is sent
+ * its view when the client can page the rest (`storeResult`): the whole
+ * result is stored under a handle that context_read pages, and the view
+ * carries the handle and the evidence refs of the rows it shows. A client
+ * that cannot page reads the whole result. A tool that keeps fields from the
+ * model (`modelContent`: a digest's citation records) is sent its model
+ * content. The activity event, the citations and the read observations come
+ * from the whole result.
+ */
+async function formatToolResult(params: {
+  execution: Extract<PreparedToolExecution, { kind: "result" }>["execution"];
+  tool:
+    | Pick<AgentToolDefinition<any, any>, "buildModelView" | "modelContent">
+    | undefined;
+  observations: readonly TrustedReadObservation[];
+  context: AgentToolContext;
+  storeResult?: (stored: unknown) => Promise<string | undefined>;
+  /** What the calling runtime's model reads, from its MCP scope. */
+  contentInputs?: AgentContentInputCapabilities;
+  modelName?: string;
+}): Promise<McpToolCallResult> {
+  const { execution, tool } = params;
   const { result } = execution;
+  const refs = params.observations.map(documentEvidenceRef);
+  const paged =
+    result.ok && tool?.buildModelView && params.storeResult
+      ? await buildPagedModelView({
+          toolDefinition: tool,
+          toolName: result.name,
+          input: execution.input,
+          result: result.content,
+          context: params.context,
+          documentEvidenceRefs: refs,
+          storeResult: params.storeResult,
+        })
+      : undefined;
+  let content: unknown;
+  let documentEvidenceRefs: unknown[] = refs;
+  if (paged) {
+    const { documentEvidenceRefs: keptRefs, ...view } = paged;
+    content = view;
+    documentEvidenceRefs = Array.isArray(keptRefs) ? keptRefs : [];
+  } else {
+    content =
+      result.ok && tool?.modelContent
+        ? tool.modelContent(result.content, execution.input)
+        : result.content;
+  }
   return {
     content: [
       {
         type: "text",
-        text: JSON.stringify(
-          {
-            ok: result.ok,
-            result: result.content,
-            effect: result.effect,
-            ...(result.actionReceipts.length
-              ? { actionReceipts: result.actionReceipts }
-              : {}),
-            artifacts: result.artifacts,
-          },
-          null,
-          2,
-        ),
+        text: JSON.stringify({
+          ok: result.ok,
+          result: content,
+          ...(result.effect && result.effect !== "none"
+            ? { effect: result.effect }
+            : {}),
+          ...(result.actionReceipts.length
+            ? { actionReceipts: result.actionReceipts }
+            : {}),
+          ...(result.artifacts?.length ? { artifacts: result.artifacts } : {}),
+          ...(documentEvidenceRefs.length ? { documentEvidenceRefs } : {}),
+        }),
       },
+      ...(await buildMcpImageArtifactContent(
+        result,
+        params.contentInputs,
+        params.modelName,
+      )),
     ],
     ...(result.ok ? {} : { isError: true }),
   };
 }
 
-function rememberDocumentReadObservations(
+/**
+ * A call's image artifacts as the client's model sees them: the follow-up
+ * message the plugin Agent's model gets (buildArtifactFollowupMessage), in
+ * MCP parts. A model that reads images gets each image as an image part; one
+ * that does not gets the message's note saying so. A scope that declares no
+ * content inputs (a standalone client) gets neither: the JSON names the
+ * images' paths, as it always has.
+ */
+async function buildMcpImageArtifactContent(
+  result: AgentToolResult,
+  contentInputs: AgentContentInputCapabilities | undefined,
+  modelName: string | undefined,
+): Promise<McpToolCallResult["content"]> {
+  if (!contentInputs) return [];
+  const images = (result.artifacts || []).filter(
+    (artifact) => artifact.kind === "image",
+  );
+  if (!images.length) return [];
+  const message = await buildArtifactFollowupMessage(
+    { ...result, artifacts: images },
+    { contentInputs, modelName },
+  );
+  if (!message) return [];
+  if (typeof message.content === "string") {
+    return [{ type: "text", text: message.content }];
+  }
+  const parts: McpToolCallResult["content"] = [];
+  for (const part of message.content) {
+    if (part.type === "text") {
+      parts.push({ type: "text", text: part.text });
+    } else if (part.type === "image_url") {
+      const image = parseDataUrl(part.image_url.url);
+      if (image) parts.push({ type: "image", ...image });
+    }
+  }
+  return parts;
+}
+
+function rememberScopeReadEvidence(
   headers: Record<string, string> | undefined,
   observations: readonly TrustedReadObservation[],
+  citations: readonly QuoteCitation[],
 ): void {
-  if (!observations.length) return;
   const scope = resolveScopedMcpScope(headers);
   if (!scope?.runtimeAuthority) return;
+  if (citations.length)
+    scope.turnQuoteCitations = mergeQuoteCitations(
+      scope.turnQuoteCitations,
+      citations,
+    );
+  if (!observations.length) return;
   const merged = new Map(
     (scope.documentReadObservations || []).map((entry) => [
       entry.observationId,
@@ -2044,6 +2962,22 @@ function rememberDocumentReadObservations(
   scope.documentReadObservations = cloneTrustedReadObservations([
     ...merged.values(),
   ]);
+}
+
+/**
+ * Adds a call's outside papers to the scope's record of the run, and starts
+ * the background DOI lookups of papers read past their metadata on the
+ * scope's lookup cache, which every call of the turn shares.
+ */
+function rememberScopeOutsidePapers(
+  headers: Record<string, string> | undefined,
+  records: readonly OutsidePaperRecord[],
+): void {
+  if (!records.length) return;
+  const scope = resolveScopedMcpScope(headers);
+  if (!scope?.runtimeAuthority) return;
+  rememberOutsidePapers(scope, records);
+  prefetchOutsidePaperLookups(scope, records);
 }
 
 function rememberDocumentArtifacts(
@@ -2063,39 +2997,43 @@ function rememberDocumentArtifacts(
   scope.documentArtifactObservations = cloneToolArtifacts([...merged.values()]);
 }
 
-function appendDocumentEvidenceRefs(
-  result: McpToolCallResult,
-  observations: readonly TrustedReadObservation[],
-): McpToolCallResult {
-  if (!observations.length || !result.content.length) return result;
-  const content = result.content.map((part, index) => {
-    if (index !== 0 || part.type !== "text") return part;
-    try {
-      const parsed = JSON.parse(part.text) as Record<string, unknown>;
-      return {
-        ...part,
-        text: JSON.stringify(
-          {
-            ...parsed,
-            documentEvidenceRefs: observations.map((observation) => ({
-              evidenceRef: observation.observationId,
-              libraryID: observation.libraryID,
-              itemKey: observation.itemKey,
-              capabilities: observation.capabilities,
-              attachmentItemKey: observation.attachmentItemKey,
-              pageIndex: observation.pageIndex,
-              sourceFingerprint: observation.sourceFingerprint,
-            })),
-          },
-          null,
-          2,
-        ),
-      };
-    } catch {
-      return part;
+/**
+ * The observations an earlier paper_digest call of this scope already
+ * recorded for the papers whose digest this call repeats (`alreadyReturned`).
+ * A repeat reads nothing, so it records nothing new; this only lets its
+ * body carry the same evidence refs as the first call.
+ */
+function rememberedDigestObservations(
+  toolName: string,
+  content: unknown,
+  remembered: readonly TrustedReadObservation[] | undefined,
+  current: readonly TrustedReadObservation[],
+): TrustedReadObservation[] {
+  if (toolName !== "paper_digest" || !remembered?.length) return [];
+  const rows = (content as { papers?: unknown } | null)?.papers;
+  if (!Array.isArray(rows)) return [];
+  const items = globalThis.Zotero?.Items;
+  if (!items?.get) return [];
+  const seen = new Set(current.map((entry) => entry.observationId));
+  const out: TrustedReadObservation[] = [];
+  for (const row of rows) {
+    const value = row as { alreadyReturned?: unknown; itemId?: unknown };
+    if (value?.alreadyReturned !== true) continue;
+    const item = items.get(Number(value.itemId));
+    if (!item?.key || !item.libraryID) continue;
+    for (const entry of remembered) {
+      if (
+        entry.toolName === "paper_digest" &&
+        entry.libraryID === item.libraryID &&
+        entry.itemKey === item.key &&
+        !seen.has(entry.observationId)
+      ) {
+        seen.add(entry.observationId);
+        out.push(entry);
+      }
     }
-  });
-  return { ...result, content };
+  }
+  return out;
 }
 
 function extractArtifactsFromMcpToolCallResult(
@@ -2120,6 +3058,7 @@ function extractToolCallErrorText(
 ): string | undefined {
   if (!result.isError) return undefined;
   for (const part of result.content) {
+    if (part.type !== "text") continue;
     const text = normalizeText(part.text, 1000);
     if (!text) continue;
     try {
@@ -2139,20 +3078,58 @@ function extractToolCallErrorText(
   return undefined;
 }
 
+/**
+ * The document version a successful library_import call published: only
+ * kind:'document_citations' returns a documentId.
+ */
+function publishedDocumentIdOf(
+  toolName: string,
+  result: McpToolCallResult,
+  content: unknown,
+): string | undefined {
+  if (toolName !== "library_import" || result.isError) return undefined;
+  const documentId = (content as { documentId?: unknown } | null)?.documentId;
+  return typeof documentId === "string" && documentId ? documentId : undefined;
+}
+
 async function handleToolsCall(
   params: McpToolCallParams,
   deps: McpServerDeps,
   headers?: Record<string, string>,
   id?: string | number | null,
 ): Promise<McpToolCallResult> {
-  const { name, arguments: rawArgs } = params;
+  const { arguments: rawArgs } = params;
+  const name = params.name;
 
+  // A standalone client sees the groups, so it must not reach a tool outside
+  // them by name either.
   const callScope = resolveMcpCallScope({
     toolName: name,
     rawArgs,
     headers,
   });
   const { scopeArgs, scope } = callScope;
+  if (!scope && !isToolExposedByGroup(name)) {
+    return {
+      content: [
+        {
+          type: "text",
+          text: `Zotero MCP tool ${name} belongs to a tool group that is off. Turn it on under Zotero Settings -> llm-for-zotero -> Agent -> Zotero MCP -> What other apps can do.`,
+        },
+      ],
+      isError: true,
+    };
+  }
+
+  const callKey = id === null || id === undefined ? "" : String(id);
+  const callAbort = createAbortController();
+  const linkedSignal = linkAbortSignals(scope?.signal, callAbort.signal);
+  if (callKey) {
+    inFlightMcpCalls.set(callKey, {
+      controller: callAbort,
+      dispose: linkedSignal.dispose,
+    });
+  }
   const tool = deps.toolRegistry.getTool(name);
   const toolLabel = getMcpToolPresentationLabel(deps, name);
   const workCategory = tool
@@ -2179,6 +3156,8 @@ async function handleToolsCall(
     actionReceipts?: AgentActionReceipt[];
     verifiedReadSources?: VerifiedReadSource[];
     readObservations?: readonly TrustedReadObservation[];
+    outsidePapers?: readonly OutsidePaperRecord[];
+    publishedDocumentId?: string;
     paperLedgerDelta?: TaskPaperLedgerDelta | null;
   }) => {
     emitZoteroMcpToolActivity(
@@ -2195,6 +3174,8 @@ async function handleToolsCall(
         workCategory,
         verifiedReadSources: result.verifiedReadSources,
         readObservations: result.readObservations,
+        outsidePapers: result.outsidePapers,
+        publishedDocumentId: result.publishedDocumentId,
         paperLedgerDelta: result.paperLedgerDelta || undefined,
         mutability:
           tool?.spec.executionClass === "external_effect" ? "write" : "read",
@@ -2222,12 +3203,41 @@ async function handleToolsCall(
     };
   }
 
+  const refusedArgument = MCP_REFUSED_TOOL_ARGUMENTS.get(name);
+  if (
+    refusedArgument &&
+    usesRefusedArgument(refusedArgument, scopeArgs.toolArgs)
+  ) {
+    completeActivity({ ok: false, error: refusedArgument.message });
+    return {
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify({ ok: false, error: refusedArgument.message }),
+        },
+      ],
+      isError: true,
+    };
+  }
+
   const scopeConversationKey = scope?.conversationKey || 0;
   const scopeGeneration = scopeConversationKey
     ? Number.isFinite(scope?.conversationGeneration)
       ? Number(scope?.conversationGeneration)
       : getConversationWriteGeneration(scopeConversationKey)
     : 0;
+  if (callScope.libraryMismatch) {
+    completeActivity({ ok: false, error: callScope.libraryMismatch });
+    return {
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify({ ok: false, error: callScope.libraryMismatch }),
+        },
+      ],
+      isError: true,
+    };
+  }
   const nativeFilesystemViolation = getRawPdfNativeFilesystemViolation({
     toolName: name,
     scope,
@@ -2283,16 +3293,19 @@ async function handleToolsCall(
         : null;
     const cachedReadResult = getCachedMcpReadResult(readDedupeKey);
     if (cachedReadResult) {
-      rememberDocumentReadObservations(headers, cachedReadResult.observations);
+      rememberScopeReadEvidence(
+        headers,
+        cachedReadResult.observations,
+        cachedReadResult.quoteCitations,
+      );
+      rememberScopeOutsidePapers(headers, cachedReadResult.outsidePapers);
       rememberDocumentArtifacts(
         headers,
         extractArtifactsFromMcpToolCallResult(cachedReadResult.result) || [],
       );
       completeActivity({
         ok: true,
-        quoteCitations: extractQuoteCitationsFromToolContent(
-          cachedReadResult.result,
-        ),
+        quoteCitations: cachedReadResult.quoteCitations,
         artifacts: extractArtifactsFromMcpToolCallResult(
           cachedReadResult.result,
         ),
@@ -2312,6 +3325,7 @@ async function handleToolsCall(
           }),
         ),
         readObservations: cachedReadResult.observations,
+        outsidePapers: cachedReadResult.outsidePapers,
       });
       return cachedReadResult.result;
     }
@@ -2320,10 +3334,35 @@ async function handleToolsCall(
       rawArgs,
       callScope,
       deps.zoteroGateway,
+      linkedSignal.signal,
     );
+    toolContext.extendAttachedConversationScope = (ref) =>
+      extendScopedMcpAttachedConversationScope(headers, ref);
+    const callId = `mcp-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    toolContext.toolCallId = callId;
+    // A paper's Task progress row as it lands, through the turn's own event
+    // channel; the call's full record follows when it returns.
+    toolContext.publishPaperLedgerDelta = async (delta) => {
+      await scope?.publishHostEvent?.(buildPaperLedgerUpdateEvent(delta));
+    };
+    // The call's counted work reaches its row while it runs: MCP itself
+    // answers a call once, so progress travels as the call's own activity.
+    toolContext.reportProgress = async (progress) =>
+      emitZoteroMcpToolActivity(
+        buildMcpToolActivityEvent({
+          id,
+          phase: "progress",
+          toolName: name,
+          toolLabel,
+          workCategory,
+          progress,
+          scope,
+          libraryID: callScope.libraryID,
+        }),
+      );
     let prepared = await deps.toolRegistry.prepareExecution(
       {
-        id: `mcp-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+        id: callId,
         name,
         arguments: scopeArgs.toolArgs,
       },
@@ -2366,12 +3405,14 @@ async function handleToolsCall(
     }
     if (scope)
       scope.clarificationHistory = toolContext.request.clarificationHistory;
-    let result = formatToolResult(prepared.execution);
+    const executionOk = prepared.execution.result.ok;
     // One attestation site, one recorder: the read's trusted observations and
     // its Task progress delta come from the same call. Without a
-    // conversation there is nothing to record the delta in.
+    // conversation there is nothing to record the delta in. A call that is
+    // not a read may state paper decisions; the same recorder makes their
+    // delta, which rides on the activity as a read's does.
     const { observations: readObservations, paperLedgerDelta } =
-      tool.spec.executionClass === "read" && !result.isError
+      tool.spec.executionClass === "read" && executionOk
         ? await attestAndRecordRead({
             toolName: name,
             callId: prepared.execution.result.callId,
@@ -2381,19 +3422,75 @@ async function handleToolsCall(
             libraryID: callScope.libraryID,
             runId: scope?.runId,
           })
-        : { observations: [], paperLedgerDelta: null };
-    rememberDocumentReadObservations(headers, readObservations);
+        : {
+            observations: [],
+            paperLedgerDelta: !executionOk
+              ? null
+              : recordTaskPaperDecisions({
+                  toolName: name,
+                  callId: prepared.execution.result.callId,
+                  decisions: prepared.execution.result.paperDecisions,
+                  conversationKey: scopeConversationKey,
+                  runId: scope?.runId,
+                }),
+          };
+    const quoteCitations = executionOk
+      ? extractQuoteCitationsFromToolContent(prepared.execution.result.content)
+      : [];
+    rememberScopeReadEvidence(headers, readObservations, quoteCitations);
+    // The outside papers a document of this run may cite: what
+    // literature_search and literature_read returned.
+    const outsidePapers = !executionOk
+      ? []
+      : outsidePaperRecordsFromToolResult(
+          name,
+          prepared.execution.result.content,
+        );
+    rememberScopeOutsidePapers(headers, outsidePapers);
     rememberDocumentArtifacts(
       headers,
       prepared.execution.result.artifacts || [],
     );
-    result = appendDocumentEvidenceRefs(result, readObservations);
+    // A client that can page a stored result reads a sized view, as the
+    // plugin Agent does; the whole result stays under a handle.
+    const contextReadTool = deps.toolRegistry.getTool("context_read");
+    const storeConversationKey = positiveIntOrUndefined(scope?.conversationKey);
+    const pagesResults = Boolean(
+      storeConversationKey &&
+      contextReadTool &&
+      isMcpToolVisibleInScope(contextReadTool.spec, scope),
+    );
+    const result = await formatToolResult({
+      execution: prepared.execution,
+      tool,
+      context: toolContext,
+      contentInputs: scope?.contentInputs,
+      modelName: scope?.model,
+      storeResult: pagesResults
+        ? (stored) =>
+            storeMcpToolResult({
+              conversationKey: storeConversationKey!,
+              toolName: name,
+              callId: prepared.execution.result.callId,
+              input: prepared.execution.input,
+              content: stored,
+            })
+        : undefined,
+      observations: [
+        ...readObservations,
+        ...rememberedDigestObservations(
+          name,
+          prepared.execution.result.content,
+          scope?.documentReadObservations,
+          readObservations,
+        ),
+      ],
+    });
+    // From the whole result: the text the model reads may leave them out.
     completeActivity({
       ok: !result.isError,
       error: extractToolCallErrorText(result),
-      quoteCitations: extractQuoteCitationsFromToolContent(
-        prepared.execution.result.content,
-      ),
+      quoteCitations,
       artifacts: prepared.execution.result.artifacts,
       actionReceipts: prepared.execution.result.actionReceipts,
       verifiedReadSources: readObservations.map(
@@ -2412,10 +3509,22 @@ async function handleToolsCall(
         }),
       ),
       readObservations,
+      outsidePapers,
+      publishedDocumentId: publishedDocumentIdOf(
+        name,
+        result,
+        prepared.execution.result.content,
+      ),
       paperLedgerDelta,
     });
     clearMcpReadDedupeCacheAfterToolResult(tool.spec, result);
-    rememberMcpReadResult(readDedupeKey, result, readObservations);
+    rememberMcpReadResult(
+      readDedupeKey,
+      result,
+      readObservations,
+      outsidePapers,
+      quoteCitations,
+    );
     return result;
   } catch (error) {
     completeActivity({
@@ -2426,30 +3535,29 @@ async function handleToolsCall(
   }
 }
 
+/** True for one JSON-RPC 2.0 request object. */
+function isJsonRpcRequest(value: unknown): value is JsonRpcRequest {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as { jsonrpc?: unknown }).jsonrpc === "2.0" &&
+    typeof (value as { method?: unknown }).method === "string"
+  );
+}
+
+/**
+ * One HTTP body: a single JSON-RPC request, or a JSON array of them, which
+ * some clients send as a batch. A batch answers every request it carried and
+ * nothing for the notifications in it.
+ */
 async function handleRequest(
   body: string,
   deps: McpServerDeps,
   headers?: Record<string, string>,
 ): Promise<McpHttpResponse> {
-  let request: JsonRpcRequest;
-
+  let parsed: unknown;
   try {
-    const parsed = JSON.parse(body);
-    if (
-      typeof parsed !== "object" ||
-      parsed === null ||
-      parsed.jsonrpc !== "2.0" ||
-      typeof parsed.method !== "string"
-    ) {
-      return makeJsonRpcHttpResponse(
-        makeError(
-          null,
-          RPC_ERRORS.INVALID_REQUEST.code,
-          RPC_ERRORS.INVALID_REQUEST.message,
-        ),
-      );
-    }
-    request = parsed as JsonRpcRequest;
+    parsed = JSON.parse(body);
   } catch {
     return makeJsonRpcHttpResponse(
       makeError(
@@ -2460,16 +3568,88 @@ async function handleRequest(
     );
   }
 
+  if (Array.isArray(parsed)) {
+    if (parsed.length === 0) {
+      return makeJsonRpcHttpResponse(
+        makeError(
+          null,
+          RPC_ERRORS.INVALID_REQUEST.code,
+          RPC_ERRORS.INVALID_REQUEST.message,
+        ),
+      );
+    }
+    const responses: unknown[] = [];
+    for (const entry of parsed) {
+      if (!isJsonRpcRequest(entry)) {
+        responses.push(
+          makeError(
+            null,
+            RPC_ERRORS.INVALID_REQUEST.code,
+            RPC_ERRORS.INVALID_REQUEST.message,
+          ),
+        );
+        continue;
+      }
+      const single = await handleSingleRequest(entry, deps, headers);
+      if (single.status === 202) continue;
+      try {
+        responses.push(JSON.parse(single.body));
+      } catch {
+        // A body that is not JSON cannot belong to a JSON-RPC batch.
+      }
+    }
+    if (responses.length === 0) return makeJsonRpcNotificationResponse();
+    return makeJsonRpcHttpResponse(responses);
+  }
+
+  if (!isJsonRpcRequest(parsed)) {
+    return makeJsonRpcHttpResponse(
+      makeError(
+        null,
+        RPC_ERRORS.INVALID_REQUEST.code,
+        RPC_ERRORS.INVALID_REQUEST.message,
+      ),
+    );
+  }
+
+  return handleSingleRequest(parsed, deps, headers);
+}
+
+async function handleSingleRequest(
+  request: JsonRpcRequest,
+  deps: McpServerDeps,
+  headers?: Record<string, string>,
+): Promise<McpHttpResponse> {
   const { id, method, params } = request;
   const isNotification = !hasJsonRpcId(request);
 
   try {
     if (method === MCP_METHODS.INITIALIZE) {
-      const result = await handleInitialize();
+      const clientProtocolVersion =
+        params && typeof params === "object" && "protocolVersion" in params
+          ? String(
+              (params as { protocolVersion?: unknown }).protocolVersion || "",
+            )
+          : undefined;
+      const result = await handleInitialize(clientProtocolVersion);
       return makeJsonRpcHttpResponse(makeResult(id ?? null, result));
     }
 
     if (method === MCP_METHODS.INITIALIZED) {
+      return makeJsonRpcNotificationResponse();
+    }
+
+    // A client cancels a slow read instead of waiting for it. The tool call
+    // aborts at its next checkpoint, which is what the plugin's own runtime
+    // already does when a turn is stopped.
+    if (method === "notifications/cancelled") {
+      const requestId =
+        params && typeof params === "object"
+          ? (params as { requestId?: unknown }).requestId
+          : undefined;
+      if (requestId !== undefined && requestId !== null) {
+        inFlightMcpCalls.get(String(requestId))?.controller.abort();
+      }
       return makeJsonRpcNotificationResponse();
     }
 
@@ -2500,13 +3680,21 @@ async function handleRequest(
           ),
         );
       }
-      const result = await handleToolsCall(
-        params as McpToolCallParams,
-        deps,
-        headers,
-        id ?? null,
-      );
-      return makeJsonRpcHttpResponse(makeResult(id ?? null, result));
+      try {
+        const result = await handleToolsCall(
+          params as McpToolCallParams,
+          deps,
+          headers,
+          id ?? null,
+        );
+        return makeJsonRpcHttpResponse(makeResult(id ?? null, result));
+      } finally {
+        if (id !== null && id !== undefined) {
+          const entry = inFlightMcpCalls.get(String(id));
+          entry?.dispose();
+          inFlightMcpCalls.delete(String(id));
+        }
+      }
     }
 
     if (isNotification) {
@@ -2550,18 +3738,28 @@ export function registerMcpServer(deps: McpServerDeps): void {
   scopelessRunId = null;
 
   class McpEndpoint {
-    supportedMethods = ["POST"];
+    supportedMethods = ["POST", "GET"];
     supportedDataTypes = ["application/json"];
 
     init = async (
       options: EndpointOptions,
     ): Promise<[number, string, string]> => {
-      if (!isAuthorized(options.headers)) {
+      if (options.method === "GET") {
         return [
-          401,
+          200,
           "application/json",
-          JSON.stringify({ error: "unauthorized" }),
+          JSON.stringify({
+            status: "ok",
+            name: "llm-for-zotero",
+            version: SERVER_VERSION,
+            protocolVersion: MCP_PROTOCOL_VERSION,
+            description: "Zotero Built-in MCP Server",
+            endpoint: ZOTERO_MCP_ENDPOINT_PATH,
+          }),
         ];
+      }
+      if (!authorizeCaller(options.headers)) {
+        return [401, "application/json", JSON.stringify(MCP_UNAUTHORIZED_BODY)];
       }
       const body =
         typeof options.data === "string"
@@ -2569,6 +3767,9 @@ export function registerMcpServer(deps: McpServerDeps): void {
           : JSON.stringify(options.data);
 
       const response = await handleRequest(body, capturedDeps, options.headers);
+      if (response.status === 200 && wantsEventStream(options.headers)) {
+        return [200, "text/event-stream", toEventStreamBody(response.body)];
+      }
       return [response.status, response.contentType, response.body];
     };
   }
@@ -2581,14 +3782,17 @@ export async function invokeRegisteredZoteroMcpEndpoint(
 ): Promise<[number, string, string] | null> {
   const deps = registeredMcpDeps;
   if (!deps) return null;
-  if (!isAuthorized(options.headers)) {
-    return [401, "application/json", JSON.stringify({ error: "unauthorized" })];
+  if (!authorizeCaller(options.headers)) {
+    return [401, "application/json", JSON.stringify(MCP_UNAUTHORIZED_BODY)];
   }
   const body =
     typeof options.data === "string"
       ? options.data
       : JSON.stringify(options.data);
   const response = await handleRequest(body, deps, options.headers);
+  if (response.status === 200 && wantsEventStream(options.headers)) {
+    return [200, "text/event-stream", toEventStreamBody(response.body)];
+  }
   return [response.status, response.contentType, response.body];
 }
 

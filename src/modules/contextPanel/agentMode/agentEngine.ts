@@ -1,16 +1,20 @@
-import { isAnnotationReplyTurn } from "../../../services/pdf/annotationReplyService";
 import { scheduleChatContentScroll } from "../chatScrollSnapshots";
 import {
   applyTaskDocumentCitations,
+  applyTaskOutsideEvent,
   applyTaskPaperUpdate,
+  setTaskReading,
   beginTaskRun,
   completeTaskRun,
   endTaskRun,
   markTaskAnswering,
   markTaskWaiting,
+  setTaskChecklist,
   setTaskOutcomes,
+  syncTaskAnswerCitations,
   taskTurnIndexFor,
 } from "../taskProgress/store";
+import { readPermissionModeWithdrawal } from "../../../agent/steering/livePermissionMode";
 /**
  * Agent mode execution engine.
  *
@@ -20,13 +24,21 @@ import {
  * mode can be read and edited without opening chat.ts.
  */
 import type { AgentRuntime } from "../../../agent/runtime";
+import {
+  injectAttachedPastChatsIntoAgentHistory,
+  resolveCurrentTurnDeliveredPastChats,
+} from "./pastChatHistory";
 import { ExecutionCheckpointFold } from "../../../agent/execution/checkpointEvents";
+import { unansweredTurnError } from "../../../agent/execution/unansweredTurn";
+import { taskProgressEffect } from "../taskProgress/runFold";
+import { recordTurnMemoryEdits } from "../memoryChangeNote";
 import type {
   AgentEvent,
   AgentPendingAction,
   AgentRunEventRecord,
   AgentRuntimeOutcome,
   AgentRuntimeRequestInput as AgentRuntimeRequest,
+  AgentRuntimeUnansweredOutcome,
 } from "../../../agent/types";
 import { consumePendingRetentionEvents } from "../../../claudeCode/runtimeRetention";
 import {
@@ -38,12 +50,19 @@ import {
   resolveDisplayConversationKind,
 } from "../portalScope";
 import { mergeCitationPaperContexts } from "../citationContexts";
+import { toStoredUserRowPatch } from "../storedUserRow";
 import { filterMessagesInPendingTurns } from "../turnMessageUtils";
 import { resolveStreamInterruptionOutcome } from "../streamInterruption";
 import {
   restoreRetryUserSnapshot,
   takeRetryUserSnapshot,
 } from "../retryUserSnapshot";
+import { t } from "../../../utils/i18n";
+import {
+  failedAnswerStatus,
+  footerStatusForAgentEvent,
+  preparingStatus,
+} from "../footerStatus";
 import {
   isGenericAgentStatusText,
   renderPendingActionCard,
@@ -101,11 +120,9 @@ function applyResolvedClaudeEffortDisplay(
 ): void {
   if (event.type !== "provider_event") return;
   if (event.providerType !== "runtime_config") return;
-  const applyResolvedEffort = (body as any).__llmApplyResolvedClaudeEffort as
-    | ((effort: unknown) => void)
-    | undefined;
-  if (typeof applyResolvedEffort !== "function") return;
-  applyResolvedEffort(event.payload?.resolvedEffort);
+  getPanelHandle(body)?.applyResolvedClaudeEffort(
+    event.payload?.resolvedEffort,
+  );
 }
 import type {
   AdvancedModelParams,
@@ -119,15 +136,24 @@ import type {
   SelectedTextContext,
   SelectedTextSource,
   TagContextRef,
+  AttachedConversationRef,
 } from "../../../shared/types";
 import type { ResolvedContextSource } from "../types";
-import type { UsageStats } from "../../../shared/llm";
+import {
+  toAgentRuntimeRequestParams,
+  type BuildAgentRuntimeRequestParams,
+  type EffectiveRequestConfig,
+} from "../requestContext";
 import type { ReasoningConfig as LLMReasoningConfig } from "../../../utils/llmClient";
 import type { ChatMessage } from "../../../utils/llmClient";
 import type { StoredChatMessage } from "../../../utils/chatStore";
 import type { Message } from "../types";
 import { isClaudeBlockStreamingEnabled } from "../../../claudeCode/prefs";
-import { recordContextCacheTelemetry } from "../../../contextCache/manager";
+import {
+  isRuntimeConversationSystem,
+  isRuntimeProviderLabel,
+  sendsLocalPdfFiles,
+} from "../../../core/conversations/conversationSystems";
 import {
   buildSelectedTextQuoteCitations,
   extractQuoteCitationsFromToolContent,
@@ -136,62 +162,8 @@ import {
 } from "../../../services/quotes/quoteCitations";
 import { synthesizeSelectedTextContexts } from "../../../services/context/normalizers";
 import { resolveSelectedTextAnchors } from "../selectedTextAnchors";
-
-function readUsageNumber(record: Record<string, unknown>, key: string): number {
-  const value = record[key];
-  return typeof value === "number" && Number.isFinite(value)
-    ? Math.max(0, value)
-    : 0;
-}
-
-function normalizeAgentUsageForCacheTelemetry(
-  event: Extract<AgentEvent, { type: "usage" }>,
-): UsageStats {
-  const record = event as unknown as Record<string, unknown>;
-  const promptTokens =
-    readUsageNumber(record, "promptTokens") ||
-    readUsageNumber(record, "inputTokens") ||
-    readUsageNumber(record, "contextTokens");
-  const completionTokens =
-    readUsageNumber(record, "completionTokens") ||
-    readUsageNumber(record, "outputTokens");
-  const totalTokens =
-    readUsageNumber(record, "totalTokens") || promptTokens + completionTokens;
-  return {
-    promptTokens,
-    completionTokens,
-    totalTokens,
-    cacheReadTokens:
-      typeof record.cacheReadTokens === "number"
-        ? Math.max(0, record.cacheReadTokens)
-        : undefined,
-    cacheWriteTokens:
-      typeof record.cacheWriteTokens === "number"
-        ? Math.max(0, record.cacheWriteTokens)
-        : undefined,
-    cacheMissTokens:
-      typeof record.cacheMissTokens === "number"
-        ? Math.max(0, record.cacheMissTokens)
-        : undefined,
-    cacheHitRatio:
-      typeof record.cacheHitRatio === "number"
-        ? Math.max(0, Math.min(1, record.cacheHitRatio))
-        : undefined,
-    cacheProvider:
-      typeof record.cacheProvider === "string"
-        ? record.cacheProvider
-        : undefined,
-    contextTokens:
-      typeof record.contextTokens === "number"
-        ? Math.max(0, record.contextTokens)
-        : undefined,
-    contextWindow:
-      typeof record.contextWindow === "number"
-        ? Math.max(0, record.contextWindow)
-        : undefined,
-    contextWindowIsAuthoritative: record.contextWindowIsAuthoritative === true,
-  };
-}
+import { getPanelHandle } from "../panelHandle";
+import { flushPendingChatRender } from "../progressiveChatRender";
 
 function shouldSyncVisibleRollbackText(message: Message): boolean {
   return (
@@ -211,37 +183,14 @@ function appendPendingFinalText(
 }
 
 /**
- * The stored-row patch for a turn's user message. Shared by the onStart and
- * tool_result persistence in both the send and retry paths, which previously
- * hand-copied these fields four times.
+ * The stored-row patch for a turn's user message, written by the onStart and
+ * tool_result persistence in both the send and retry paths and by the retry
+ * restore. Every field is named, so no update NULLs one.
  */
 function buildStoredUserMessagePatch(
   message: Message,
 ): Parameters<AgentEngineDeps["updateStoredLatestUserMessage"]>[1] {
-  return {
-    text: message.text,
-    timestamp: message.timestamp,
-    runMode: "agent",
-    agentRunId: message.agentRunId,
-    selectedText: message.selectedText,
-    selectedTextContexts: message.selectedTextContexts,
-    selectedTexts: message.selectedTexts,
-    selectedTextSources: message.selectedTextSources,
-    selectedTextPaperContexts: message.selectedTextPaperContexts,
-    selectedTextNoteContexts: message.selectedTextNoteContexts,
-    screenshotImages: message.screenshotImages,
-    paperContexts: message.paperContexts,
-    pdfPaperContexts: message.pdfPaperContexts,
-    fullTextPaperContexts: message.fullTextPaperContexts,
-    citationPaperContexts: message.citationPaperContexts,
-    selectedCollectionContexts: message.selectedCollectionContexts,
-    selectedTagContexts: message.selectedTagContexts,
-    attachments: message.attachments,
-    modelAttachments: message.modelAttachments,
-    modelName: message.modelName,
-    modelEntryId: message.modelEntryId,
-    modelProviderLabel: message.modelProviderLabel,
-  };
+  return toStoredUserRowPatch(message, { runMode: "agent" });
 }
 
 type AgentTurnEventContext = {
@@ -316,6 +265,10 @@ export function createAgentTurnEventHandler(
   // Task progress follows the run: working from its start, the paper ledger
   // as reads land, answering at the first answer text, ✓ at final.
   let taskRunBegun = false;
+  // Approvals already settled. The card's second, delayed paint must not
+  // bring back a card settled before it ran (the same chat open in another
+  // surface can approve it at once).
+  const settledConfirmationIds = new Set<string>();
   // The run's outcome ledger, folded from its whole and delta events.
   const outcomeLedger = new ExecutionCheckpointFold();
   const ensureTaskRun = () => {
@@ -327,11 +280,73 @@ export function createAgentTurnEventHandler(
       text: pairedUserMessage.text,
     });
   };
+  // What the event does to Task progress, read by the one fold the rebuild
+  // of a stored conversation shares, applied here as the event arrives.
+  const applyTaskProgress = (event: AgentEvent): void => {
+    const effect = taskProgressEffect(event);
+    if (!effect) return;
+    const runId = assistantMessage.agentRunId;
+    switch (effect.kind) {
+      case "paper_delta":
+        applyTaskPaperUpdate(conversationKey, effect.delta, runId);
+        return;
+      case "document_citations":
+        // The papers a submitted document cites, under their sections.
+        if (effect.citations?.length) {
+          applyTaskDocumentCitations(conversationKey, runId, effect.citations);
+        }
+        return;
+      case "outcomes": {
+        // The run's outcomes, as its ledger stands, are its Task progress steps.
+        const checkpoint = outcomeLedger.apply(effect.event);
+        if (runId && checkpoint) {
+          setTaskOutcomes(conversationKey, runId, checkpoint);
+        }
+        return;
+      }
+      case "reading":
+        setTaskReading(conversationKey, runId, effect.callId, effect.itemIds);
+        return;
+      case "answering":
+        markTaskAnswering(conversationKey, runId);
+        return;
+      case "waiting":
+        markTaskWaiting(conversationKey, runId, effect.waiting);
+        return;
+      case "final":
+        completeTaskRun(conversationKey, {
+          runId,
+          quoteCitations: selectUsedQuoteCitations({
+            text: assistantMessage.text,
+            quoteCitations: assistantMessage.quoteCitations,
+          }),
+          libraryID: runtimeRequest.libraryID,
+        });
+        syncTaskAnswerCitations(conversationKey, { runId }, assistantMessage);
+        return;
+      case "codex_checklist":
+        // Claude Code's steps arrive as the event Codex's plan uses.
+        if (runId) {
+          setTaskChecklist(conversationKey, {
+            source: effect.source,
+            runId,
+            steps: effect.steps,
+          });
+        }
+        return;
+      default:
+        // A retired plan event never reaches this engine's Task progress.
+        return;
+    }
+  };
   return async (event: AgentEvent): Promise<void> => {
     ensureTaskRun();
     if (assistantMessage.agentRunId) {
       pushTraceEvent(assistantMessage.agentRunId, event);
     }
+    // Searches, reads and markers of outside sources (and library searches)
+    // fill the question's groups in Task progress.
+    applyTaskOutsideEvent(conversationKey, assistantMessage.agentRunId, event);
     if (event.type !== "message_delta") {
       flushMessageDeltas(event.type === "final" ? "final" : "event");
     }
@@ -343,10 +358,6 @@ export function createAgentTurnEventHandler(
         break;
       case "usage": {
         const usageEvent = event as Extract<AgentEvent, { type: "usage" }>;
-        recordContextCacheTelemetry(
-          runtimeRequest.contextCache,
-          normalizeAgentUsageForCacheTelemetry(usageEvent),
-        );
         if (ui.tokenUsageEl) {
           const previous = deps.getContextUsageSnapshot?.(conversationKey);
           const usageRecord = usageEvent as unknown as Record<string, unknown>;
@@ -440,6 +451,16 @@ export function createAgentTurnEventHandler(
         }
         break;
       }
+      case "codex_tool_activity":
+        // A Zotero MCP call Claude Code made: its passage citations join the
+        // answer's, as the Codex panel merges them from the same activity.
+        if (event.phase === "completed" && event.ok && event.quoteCitations) {
+          assistantMessage.quoteCitations = mergeQuoteCitations(
+            assistantMessage.quoteCitations,
+            event.quoteCitations,
+          );
+        }
+        break;
       case "tool_result": {
         if (!event.ok) break;
         mergeAgentToolResultQuoteCitations(assistantMessage, event);
@@ -465,6 +486,8 @@ export function createAgentTurnEventHandler(
       }
       case "status": {
         const isCompactingStatus = /compacting context/i.test(event.text);
+        // A status can come before the run starts: the wait for a stopped
+        // run, and the Claude bridge adapter's session-resume retry notice.
         if (
           !isCompactingStatus &&
           !assistantMessage.agentRunId &&
@@ -478,10 +501,12 @@ export function createAgentTurnEventHandler(
             createdAt: Date.now(),
           });
         }
-        setStatusSafely(
-          isGenericAgentStatusText(event.text) ? "Working" : event.text,
-          "sending",
-        );
+        if (isGenericAgentStatusText(event.text)) {
+          setStatusSafely("Working", "sending");
+        } else {
+          const footer = footerStatusForAgentEvent(event.text);
+          if (footer) setStatusSafely(footer.text, footer.variant);
+        }
         if (isCompactingStatus) {
           assistantMessage.pendingAgentTraceEvents = undefined;
         }
@@ -502,6 +527,8 @@ export function createAgentTurnEventHandler(
           );
         }
         reasoningRefreshes.push(`${event.summary || ""}${event.details || ""}`);
+        if (event.summary || event.details)
+          setStatusSafely("Thinking…", "sending");
         return;
       }
       case "fallback":
@@ -512,62 +539,72 @@ export function createAgentTurnEventHandler(
         break;
       case "confirmation_required":
         // The run waits on the user's decision until the card resolves.
-        markTaskWaiting(conversationKey, assistantMessage.agentRunId, true);
-        showInlineConfirmationCard(body, ui, event.requestId, event.action);
+        applyTaskProgress(event);
+        showInlineConfirmationCard(
+          body,
+          ui,
+          event.requestId,
+          event.action,
+          assistantMessage.quoteCitations,
+        );
         queueRefresh();
         body.ownerDocument?.defaultView?.setTimeout(() => {
-          showInlineConfirmationCard(body, ui, event.requestId, event.action);
+          if (settledConfirmationIds.has(event.requestId)) return;
+          showInlineConfirmationCard(
+            body,
+            ui,
+            event.requestId,
+            event.action,
+            assistantMessage.quoteCitations,
+          );
         }, 90);
-        setStatusSafely("Approval required", "sending");
+        setStatusSafely(t("Approval needed"), "attention");
         return;
       case "confirmation_resolved":
-        markTaskWaiting(conversationKey, assistantMessage.agentRunId, false);
+        applyTaskProgress(event);
+        settledConfirmationIds.add(event.requestId);
         closeInlineConfirmationCard(body, ui, event.requestId);
         queueRefresh();
-        setStatusSafely(
-          event.approved ? "Approval sent" : "Action denied",
-          "sending",
-        );
+        {
+          // A card a mode change withdrew or allowed is no refusal.
+          const modeChange = readPermissionModeWithdrawal(event);
+          setStatusSafely(
+            modeChange
+              ? `Re-checking under ${modeChange.modeLabel}`
+              : event.approved
+                ? "Approval sent"
+                : "Action denied",
+            "sending",
+          );
+        }
         return;
       case "message_delta": {
         // The answer is streaming: the row says so and an open overlay
         // collapses, back to the chat the answer arrives in.
-        markTaskAnswering(conversationKey, assistantMessage.agentRunId);
+        applyTaskProgress(event);
         messageDeltaCoalescer.pushText(deps.sanitizeText(event.text));
         return;
       }
       case "paper_ledger_update":
-        applyTaskPaperUpdate(
-          conversationKey,
-          event.delta,
-          assistantMessage.agentRunId,
-        );
+        applyTaskProgress(event);
         return;
       case "material_finalized":
-        // The papers a submitted document cites, under their sections.
-        if (event.citedSources?.length) {
-          applyTaskDocumentCitations(
-            conversationKey,
-            assistantMessage.agentRunId,
-            event.citedSources,
-          );
-        }
+        applyTaskProgress(event);
         // As before: the assistant refreshes after the event (the store
         // repaints the Task progress view on its own).
         break;
       case "execution_checkpoint":
-      case "execution_checkpoint_delta": {
-        // The run's outcomes, as its ledger stands, are its Task progress steps.
-        const checkpoint = outcomeLedger.apply(event);
-        if (assistantMessage.agentRunId && checkpoint) {
-          setTaskOutcomes(
-            conversationKey,
-            assistantMessage.agentRunId,
-            checkpoint,
-          );
-        }
+      case "execution_checkpoint_delta":
+        applyTaskProgress(event);
         break;
-      }
+      case "codex_progress":
+        // Claude Code's steps; the trace shows no row for them.
+        applyTaskProgress(event);
+        break;
+      case "tool_progress":
+        // The papers a running call is on, for Task progress's paper map.
+        applyTaskProgress(event);
+        break;
       case "message_rollback":
         if (typeof event.length === "number" && event.length > 0) {
           assistantMessage.pendingFinalText = (
@@ -639,14 +676,7 @@ export function createAgentTurnEventHandler(
         assistantMessage.pendingFinalText = assistantMessage.text;
         assistantMessage.waitingAnimationStartedAt = undefined;
         assistantMessage.streaming = false;
-        completeTaskRun(conversationKey, {
-          runId: assistantMessage.agentRunId,
-          quoteCitations: selectUsedQuoteCitations({
-            text: assistantMessage.text,
-            quoteCitations: assistantMessage.quoteCitations,
-          }),
-          libraryID: runtimeRequest.libraryID,
-        });
+        applyTaskProgress(event);
         break;
       default:
         break;
@@ -654,6 +684,105 @@ export function createAgentTurnEventHandler(
     ctx.refreshAssistant();
     await deps.waitForUiStep();
   };
+}
+
+/**
+ * The callbacks a turn's run reports through, shared by send and retry. At
+ * its start the run is bound to the assistant and the paired user message,
+ * its Task progress row begins, and its trace opens; its events are handled
+ * by {@link createAgentTurnEventHandler}. The wait for a stopped run, before
+ * the run starts, shows as the run's status did.
+ */
+function startAgentTurnRun(
+  ctx: Omit<AgentTurnEventContext, "pushTraceEvent">,
+): {
+  onStart: (runId: string) => Promise<void>;
+  onEvent: (event: AgentEvent) => Promise<void>;
+  onWaiting: (text: string) => Promise<void>;
+} {
+  const {
+    deps,
+    conversationKey,
+    assistantMessage,
+    pairedUserMessage,
+    history,
+    isCompactCommand,
+    refreshChatSafely,
+  } = ctx;
+  const pushTraceEvent = (runId: string, event: AgentEvent) => {
+    const list = deps.agentRunTraceCache.get(runId) || [];
+    list.push({
+      runId,
+      seq: list.length + 1,
+      eventType: event.type,
+      payload: event,
+      createdAt: Date.now(),
+    });
+    deps.agentRunTraceCache.set(runId, list);
+  };
+  const onEvent = createAgentTurnEventHandler({ ...ctx, pushTraceEvent });
+  return {
+    onStart: async (runId) => {
+      assistantMessage.agentRunId = runId;
+      pairedUserMessage.agentRunId = runId;
+      beginTaskRun(conversationKey, {
+        runId,
+        turnIndex: taskTurnIndexFor(history, pairedUserMessage) || undefined,
+        text: pairedUserMessage.text,
+      });
+      deps.agentRunTraceCache.set(runId, []);
+      refreshChatSafely();
+      if (!isCompactCommand) {
+        await deps.updateStoredLatestUserMessage(
+          conversationKey,
+          buildStoredUserMessagePatch(pairedUserMessage),
+        );
+      }
+    },
+    onEvent,
+    onWaiting: (text) => onEvent({ type: "status", text }),
+  };
+}
+
+/**
+ * How a turn ends once its run has: an answered or fallback outcome is
+ * finalized; a cancelled one ends as the user's Stop; a failed one, or a
+ * thrown error, ends as a failure. Shared by send and retry.
+ *
+ * What the cancelled or failed ending throws is not a second failure: it
+ * leaves the turn, as it did when the run threw instead of returning.
+ */
+async function settleAgentTurn(ctx: {
+  conversationKey: number;
+  run: () => Promise<AgentRuntimeOutcome>;
+  finalize: (
+    outcome: Exclude<AgentRuntimeOutcome, AgentRuntimeUnansweredOutcome>,
+  ) => Promise<void>;
+  reasoningRefreshes: Pick<ReasoningRefreshCoalescer, "flushNow">;
+  markCancelled: () => Promise<void>;
+  failTurn: (err: unknown) => Promise<void>;
+}): Promise<void> {
+  let unanswered: AgentRuntimeUnansweredOutcome | undefined;
+  try {
+    // However the run ended, the agent's memory edits are recorded as its
+    // own before the reply is finalized and shown.
+    const outcome = await ctx
+      .run()
+      .finally(() => recordTurnMemoryEdits(ctx.conversationKey));
+    if (outcome.kind === "cancelled" || outcome.kind === "failed") {
+      unanswered = outcome;
+    } else {
+      // A run can end without a final event; nothing it streamed may
+      // repaint after the outcome below finalizes the message.
+      ctx.reasoningRefreshes.flushNow();
+      await ctx.finalize(outcome);
+    }
+  } catch (err) {
+    await ctx.failTurn(err);
+    return;
+  }
+  if (unanswered?.kind === "cancelled") await ctx.markCancelled();
+  else if (unanswered) await ctx.failTurn(unansweredTurnError(unanswered));
 }
 
 /**
@@ -666,7 +795,7 @@ async function finalizeAgentTurnOutcome(ctx: {
   item: Zotero.Item;
   conversationKey: number;
   thisRequestId: number;
-  outcome: AgentRuntimeOutcome;
+  outcome: Exclude<AgentRuntimeOutcome, AgentRuntimeUnansweredOutcome>;
   assistantMessage: Message;
   pairedUserMessage: Message;
   runtimeRequest: AgentRuntimeRequest;
@@ -676,7 +805,6 @@ async function finalizeAgentTurnOutcome(ctx: {
   uiRelease: RequestUiReleaseController;
   /** Send skips the assistant persist when a /compact turn already handled it. */
   skipAssistantPersist: boolean;
-  onAnnotationReplyComplete?: import("../types").SendQuestionOptions["onAnnotationReplyComplete"];
 }): Promise<void> {
   const {
     deps,
@@ -721,6 +849,12 @@ async function finalizeAgentTurnOutcome(ctx: {
     assistantMessage.pendingFinalText ||
     assistantMessage.text ||
     "No response.";
+  if (outcome.kind === "completed" && outcome.quoteCitations?.length) {
+    assistantMessage.quoteCitations = mergeQuoteCitations(
+      assistantMessage.quoteCitations,
+      outcome.quoteCitations,
+    );
+  }
   await deps.finalizeAssistantQuoteCitations(
     assistantMessage,
     pairedUserMessage,
@@ -740,6 +874,11 @@ async function finalizeAgentTurnOutcome(ctx: {
     quoteCitations: assistantMessage.quoteCitations,
     libraryID: runtimeRequest.libraryID,
   });
+  syncTaskAnswerCitations(
+    conversationKey,
+    { runId: assistantMessage.agentRunId },
+    assistantMessage,
+  );
   if (!skipAssistantPersist) {
     await persistAssistantOnce();
   }
@@ -766,31 +905,6 @@ async function finalizeAgentTurnOutcome(ctx: {
       }),
       runtimeRequest.conversationGeneration,
     ).catch(() => null);
-  }
-  if (runtimeRequest.annotationReply && ctx.onAnnotationReplyComplete) {
-    // The final event may arrive before persistence, cancellation or a run
-    // failure. Only the terminal outcome for this exact batch can write.
-    if (
-      !deps.isRequestOwner(conversationKey, thisRequestId) ||
-      deps.cancelledRequestId(conversationKey) >= thisRequestId ||
-      deps.currentAbortController(conversationKey)?.signal.aborted
-    )
-      return;
-    if (
-      outcome.kind !== "completed" ||
-      outcome.annotationReplyBatchId !== runtimeRequest.annotationReply.batchId
-    ) {
-      uiRelease.releaseReady("批注回答未完整结束，未回写。", "error");
-      return;
-    }
-    try {
-      await ctx.onAnnotationReplyComplete(outcome.text, true);
-      uiRelease.releaseReady("批注已写回", "ready");
-    } catch (error) {
-      uiRelease.releaseReady(`批注未回写：${String(error)}`, "error");
-    }
-    refreshChatSafely();
-    return;
   }
   uiRelease.releaseReady();
 }
@@ -888,7 +1002,7 @@ async function handleAgentTurnFailure(ctx: {
     restorePreviousAssistant();
     await restorePairedUser?.();
     refreshChatSafely();
-    setStatusSafely(`Error: ${userFacingError.slice(0, 40)}`, "error");
+    setStatusSafely(failedAnswerStatus(userFacingError, false), "error");
     return;
   }
   assistantMessage.text = outcome.text;
@@ -901,7 +1015,10 @@ async function handleAgentTurnFailure(ctx: {
     await persistAssistantOnce();
     refreshChatSafely();
   } finally {
-    setStatusSafely(`Error: ${userFacingError.slice(0, 40)}`, "error");
+    setStatusSafely(
+      failedAnswerStatus(userFacingError, !finalText && !outcome.interrupted),
+      "error",
+    );
   }
 }
 
@@ -958,7 +1075,7 @@ type PanelRequestUIShape = {
   tokenUsageEl: HTMLElement | null;
 };
 
-type StatusKind = "ready" | "sending" | "error" | "warning";
+type StatusKind = "ready" | "sending" | "attention" | "error" | "warning";
 
 type PanelUpdateHelpers = {
   refreshChatSafely: () => void;
@@ -985,6 +1102,8 @@ function findRenderedPendingActionCard(
   chatBox: HTMLElement,
   requestId: string,
 ): HTMLElement | null {
+  // The card's message may still be waiting to be drawn.
+  flushPendingChatRender(chatBox);
   const cards = Array.from(
     chatBox.querySelectorAll(".llm-agent-hitl-card[data-request-id]"),
   ) as HTMLElement[];
@@ -996,6 +1115,7 @@ function showInlineConfirmationCard(
   ui: PanelRequestUIShape,
   requestId: string,
   action: AgentPendingAction,
+  quoteCitations?: QuoteCitation[],
 ): void {
   const chatBox = ui.chatBox;
   const ownerDoc = body.ownerDocument;
@@ -1010,7 +1130,9 @@ function showInlineConfirmationCard(
   const wrapper = ownerDoc.createElement("div");
   wrapper.className = "llm-action-inline-card llm-action-inline-card-review";
   wrapper.dataset.requestId = requestId;
-  wrapper.appendChild(renderPendingActionCard(ownerDoc, { requestId, action }));
+  wrapper.appendChild(
+    renderPendingActionCard(ownerDoc, { requestId, action, quoteCitations }),
+  );
   chatBox.appendChild(wrapper);
   scheduleChatContentScroll(chatBox);
   syncInlineActionCardState(body, ui);
@@ -1087,60 +1209,6 @@ function extractPaperContextCandidatesFromToolContent(
   return out;
 }
 
-export const extractPaperContextCandidatesFromToolContentForTests =
-  extractPaperContextCandidatesFromToolContent;
-
-type EffectiveRequestConfigShape = {
-  model: string;
-  apiBase: string;
-  apiKey: string;
-  authMode:
-    | "api_key"
-    | "codex_auth"
-    | "codex_app_server"
-    | "copilot_auth"
-    | "webchat";
-  providerProtocol?:
-    | "codex_responses"
-    | "responses_api"
-    | "openai_chat_compat"
-    | "anthropic_messages"
-    | "gemini_native"
-    | "ollama_native"
-    | "web_sync";
-  modelEntryId?: string;
-  modelProviderLabel?: string;
-  reasoning: LLMReasoningConfig | undefined;
-  advanced: AdvancedModelParams | undefined;
-};
-
-type BuildAgentRuntimeRequestParamsShape = {
-  conversationKey: number;
-  conversationGeneration?: number;
-  sourceMessageTimestamp?: number;
-  item: Zotero.Item;
-  activePaperContext?: PaperContextRef;
-  userText: string;
-  selectedTextContexts?: SelectedTextContext[];
-  resolvedSelectedTextAnchors?: ResolvedSelectedTextAnchor[];
-  selectedTexts: string[];
-  selectedTextSources?: SelectedTextSource[];
-  selectedTextPaperContexts?: (PaperContextRef | undefined)[];
-  selectedTextNoteContexts?: (NoteContextRef | undefined)[];
-  paperContexts: PaperContextRef[];
-  pdfPaperContexts?: PaperContextRef[];
-  fullTextPaperContexts: PaperContextRef[];
-  citationPaperContexts?: PaperContextRef[];
-  selectedCollectionContexts?: CollectionContextRef[];
-  selectedTagContexts?: TagContextRef[];
-  attachments: ChatAttachment[] | undefined;
-  localDocuments?: readonly LocalDocumentResource[];
-  screenshots: string[] | undefined;
-  forcedSkillIds?: string[];
-  effectiveRequestConfig: EffectiveRequestConfigShape;
-  history: ChatMessage[];
-};
-
 type LatestRetryPairShape = {
   userIndex: number;
   userMessage: Message;
@@ -1180,6 +1248,7 @@ export type AgentEngineDeps = {
     conversationKey: number,
     requestId: number,
     abortController: AbortController | null,
+    startingBody?: Element | null,
   ) => boolean;
   isRequestOwner: (conversationKey: number, requestId: number) => boolean;
   finishRequest: (conversationKey: number, requestId: number) => boolean;
@@ -1266,7 +1335,7 @@ export type AgentEngineDeps = {
   getConversationKey: (item: Zotero.Item) => number;
   buildLLMHistoryMessages: (history: Message[]) => ChatMessage[];
   buildAgentRuntimeRequest: (
-    params: BuildAgentRuntimeRequestParamsShape,
+    params: BuildAgentRuntimeRequestParams,
   ) => AgentRuntimeRequest | Promise<AgentRuntimeRequest>;
   resolveLocalPdfResources: (
     paperContexts: PaperContextRef[],
@@ -1295,7 +1364,7 @@ export type AgentEngineDeps = {
     modelProviderLabel?: string;
     reasoning?: LLMReasoningConfig;
     advanced?: AdvancedModelParams;
-  }) => EffectiveRequestConfigShape;
+  }) => EffectiveRequestConfig;
   normalizeSelectedTexts: (
     selectedTexts: unknown,
     legacySelectedText?: unknown,
@@ -1325,6 +1394,11 @@ export type AgentEngineDeps = {
     activePaperContext?: PaperContextRef;
   };
   findLatestRetryPair: (history: Message[]) => LatestRetryPairShape | null;
+  /**
+   * Detaches the conversation's runtime session before a retry re-sends the
+   * turn it holds (runtimeSessionReset.ts); false when it could not be.
+   */
+  detachRuntimeSessionForResend: (conversationKey: number) => Promise<boolean>;
   reconstructRetryPayload: (userMessage: Message) => ReconstructedRetryPayload;
   isReasoningExpandedByDefault: () => boolean;
   createQueuedRefresh: (refresh: () => void) => () => void;
@@ -1369,7 +1443,7 @@ export type AgentEngineDeps = {
 };
 
 type RequestUiReleaseController = {
-  releaseReady: (message?: string, kind?: StatusKind) => void;
+  releaseReady: () => void;
   isReleased: () => boolean;
 };
 
@@ -1382,7 +1456,7 @@ function createRequestUiReleaseController(params: {
   setStatusSafely: (text: string, kind: StatusKind) => void;
 }): RequestUiReleaseController {
   let released = false;
-  const releaseReady = (message = "Ready", kind: StatusKind = "ready") => {
+  const releaseReady = () => {
     if (released) return;
     released = true;
     if (!params.deps.finishRequest(params.conversationKey, params.requestId)) {
@@ -1393,7 +1467,7 @@ function createRequestUiReleaseController(params: {
       params.conversationKey,
       params.requestId,
     );
-    params.setStatusSafely(message, kind);
+    params.setStatusSafely("Ready", "ready");
     params.scheduleQueueDrain();
   };
   return {
@@ -1448,7 +1522,53 @@ function quoteCitationsForAgentPersistence(
 // ---------------------------------------------------------------------------
 
 export async function sendAgentTurn(
-  opts: import("../types").SendQuestionOptions,
+  opts: Pick<import("../types").SendQuestionOptions, "annotationReply" | "onAnnotationReplyComplete"> & {
+    body: Element;
+    item: Zotero.Item;
+    requestId?: number;
+    onProviderDispatch?: () => void;
+    contextSource?: ResolvedContextSource | null;
+    question: string;
+    images?: string[];
+    model?: string;
+    apiBase?: string;
+    apiKey?: string;
+    authMode?:
+      | "api_key"
+      | "codex_auth"
+      | "codex_app_server"
+      | "copilot_auth"
+      | "webchat";
+    providerProtocol?:
+      | "codex_responses"
+      | "responses_api"
+      | "openai_chat_compat"
+      | "anthropic_messages"
+      | "gemini_native"
+      | "ollama_native"
+      | "web_sync";
+    modelEntryId?: string;
+    modelProviderLabel?: string;
+    reasoning?: LLMReasoningConfig;
+    advanced?: AdvancedModelParams;
+    displayQuestion?: string;
+    selectedTextContexts?: SelectedTextContext[];
+    resolvedSelectedTextAnchors?: ResolvedSelectedTextAnchor[];
+    selectedTexts?: string[];
+    selectedTextSources?: SelectedTextSource[];
+    selectedTextPaperContexts?: (PaperContextRef | undefined)[];
+    selectedTextNoteContexts?: (NoteContextRef | undefined)[];
+    paperContexts?: PaperContextRef[];
+    pdfPaperContexts?: PaperContextRef[];
+    fullTextPaperContexts?: PaperContextRef[];
+    selectedCollectionContexts?: CollectionContextRef[];
+    selectedTagContexts?: TagContextRef[];
+    attachedConversations?: AttachedConversationRef[];
+    attachments?: ChatAttachment[];
+    modelAttachments?: ChatAttachment[];
+    localDocuments?: readonly LocalDocumentResource[];
+    forcedSkillIds?: string[];
+  },
   deps: AgentEngineDeps,
 ): Promise<void> {
   const {
@@ -1478,6 +1598,7 @@ export async function sendAgentTurn(
     fullTextPaperContexts,
     selectedCollectionContexts,
     selectedTagContexts,
+    attachedConversations,
     attachments,
     modelAttachments,
     localDocuments,
@@ -1495,12 +1616,13 @@ export async function sendAgentTurn(
         conversationKey,
         thisRequestId,
         AbortControllerCtor ? new AbortControllerCtor() : null,
+        body,
       )
     ) {
       return;
     }
   }
-  deps.setRequestUIBusy(body, ui, conversationKey, "Preparing agent...");
+  deps.setRequestUIBusy(body, ui, conversationKey, preparingStatus());
   if (ui.inputBox) ui.inputBox.disabled = true;
 
   const selectedTextContextsForMessage = synthesizeSelectedTextContexts({
@@ -1546,9 +1668,19 @@ export async function sendAgentTurn(
         .slice(0, deps.maxSelectedImages)
     : [];
 
+  // The turn's messages must live in the array chatHistory holds: later
+  // writers of the user row (and past_chat_attach, which finds the message
+  // there) use that array. A conversation not in memory yet is loaded first,
+  // so the load cannot replace the array after the message is pushed.
+  if (!deps.chatHistory.has(conversationKey)) {
+    await deps.ensureConversationLoaded(item);
+  }
+  // When the load left nothing in memory (a frozen write generation, a web
+  // chat shown elsewhere), keep the earlier behaviour: a local array, so the
+  // load below still reads the stored history. past_chat_attach then
+  // refuses, as the message is not in chatHistory.
   const historyForRun = deps.chatHistory.get(conversationKey) || [];
-  const isCompactCommand =
-    !opts.annotationReply && /^\/compact(?:\s|$)/i.test(question.trim());
+  const isCompactCommand = /^\/compact(?:\s|$)/i.test(question.trim());
   const userMessage: Message = {
     role: "user",
     text: shownQuestion,
@@ -1595,6 +1727,9 @@ export async function sendAgentTurn(
     selectedTagContexts: selectedTagContexts?.length
       ? selectedTagContexts
       : undefined,
+    attachedConversations: attachedConversations?.length
+      ? attachedConversations
+      : undefined,
     forcedSkillIds: forcedSkillIds?.length ? forcedSkillIds.slice() : undefined,
   };
   if (modelAttachments !== undefined) {
@@ -1618,6 +1753,7 @@ export async function sendAgentTurn(
       pdfPaperContexts: userMessage.pdfPaperContexts,
       selectedCollectionContexts: userMessage.selectedCollectionContexts,
       selectedTagContexts: userMessage.selectedTagContexts,
+      attachedConversations: userMessage.attachedConversations,
       screenshotImages: userMessage.screenshotImages,
       attachments: userMessage.attachments,
       modelAttachments: userMessage.modelAttachments,
@@ -1648,16 +1784,16 @@ export async function sendAgentTurn(
     modelEntryId: effectiveRequestConfig.modelEntryId,
     modelProviderLabel: effectiveRequestConfig.modelProviderLabel,
     streaming: true,
-    waitingAnimationStartedAt:
-      effectiveRequestConfig.modelProviderLabel === "Claude Code" ||
-      effectiveRequestConfig.modelProviderLabel === "Codex"
-        ? Date.now()
-        : undefined,
-    pendingAgentTraceEvents:
-      effectiveRequestConfig.modelProviderLabel === "Claude Code" ||
-      effectiveRequestConfig.modelProviderLabel === "Codex"
-        ? buildPendingAgentTraceEvents(body)
-        : undefined,
+    waitingAnimationStartedAt: isRuntimeProviderLabel(
+      effectiveRequestConfig.modelProviderLabel,
+    )
+      ? Date.now()
+      : undefined,
+    pendingAgentTraceEvents: isRuntimeProviderLabel(
+      effectiveRequestConfig.modelProviderLabel,
+    )
+      ? buildPendingAgentTraceEvents(body)
+      : undefined,
     reasoningOpen: deps.isReasoningExpandedByDefault(),
     quoteCitations: selectedTextQuoteCitationsForMessage.length
       ? selectedTextQuoteCitationsForMessage
@@ -1701,19 +1837,33 @@ export async function sendAgentTurn(
     scheduleQueueDrain,
     setStatusSafely,
   });
-  setStatusSafely(
-    "Checking the request against the attached context.",
-    "sending",
-  );
+  setStatusSafely(preparingStatus(), "sending");
   refreshChatSafely();
 
   await deps.ensureConversationLoaded(item);
   const history = deps.chatHistory.get(conversationKey) || [];
   // A turn queued for deletion is hidden from the user; a failed finalize
   // must not leak it into the prompt (see filterMessagesInPendingTurns).
-  const llmHistory = deps.buildLLMHistoryMessages(
-    filterMessagesInPendingTurns(conversationKey, history.slice(0, -2)),
+  const llmHistorySource = filterMessagesInPendingTurns(
+    conversationKey,
+    history.slice(0, -2),
   );
+  const llmHistory = await injectAttachedPastChatsIntoAgentHistory({
+    conversationKey,
+    conversationSystem: deps.getConversationSystem(),
+    libraryID: item.libraryID,
+    messages: llmHistorySource,
+    history: deps.buildLLMHistoryMessages(llmHistorySource),
+    effectiveRequestConfig,
+  });
+  const deliveredConversations = resolveCurrentTurnDeliveredPastChats({
+    conversationSystem: deps.getConversationSystem(),
+    history: llmHistorySource,
+    current: {
+      text: question,
+      attachedConversations: userMessage.attachedConversations,
+    },
+  });
   const normalizedPaperContexts = deps.normalizePaperContexts([
     ...(paperContexts || []),
   ]);
@@ -1767,6 +1917,7 @@ export async function sendAgentTurn(
       citationPaperContexts: userMessage.citationPaperContexts,
       selectedCollectionContexts: userMessage.selectedCollectionContexts,
       selectedTagContexts: userMessage.selectedTagContexts,
+      attachedConversations: userMessage.attachedConversations,
       screenshotImages: userMessage.screenshotImages,
       attachments: userMessage.attachments,
       modelAttachments: userMessage.modelAttachments,
@@ -1775,42 +1926,61 @@ export async function sendAgentTurn(
       modelProviderLabel: userMessage.modelProviderLabel,
     });
   }
-  const runtimeRequest = await deps.buildAgentRuntimeRequest({
-    conversationKey,
-    conversationGeneration: deps.conversationGeneration,
-    sourceMessageTimestamp: userMessage.timestamp,
-    item,
-    activePaperContext,
-    userText: question,
-    selectedTextContexts: selectedTextContextsForMessage,
-    resolvedSelectedTextAnchors,
-    selectedTexts: selectedTextsForMessage,
-    selectedTextSources: selectedTextSourcesForMessage,
-    selectedTextPaperContexts: selectedTextPaperContextsForMessage,
-    selectedTextNoteContexts: selectedTextNoteContextsForMessage,
-    paperContexts: paperContextsForMessage,
-    pdfPaperContexts: pdfPaperContextsForMessage,
-    fullTextPaperContexts: fullTextPaperContextsForMessage,
-    citationPaperContexts: userMessage.citationPaperContexts,
-    selectedCollectionContexts,
-    selectedTagContexts,
-    attachments: modelAttachments ?? attachments,
-    localDocuments,
-    screenshots: images,
-    forcedSkillIds,
-    effectiveRequestConfig,
-    history: llmHistory,
-  });
-  if (opts.annotationReply)
+  const runtimeRequest = await deps.buildAgentRuntimeRequest(
+    toAgentRuntimeRequestParams(
+      {
+        activePaperContext,
+        selectedTextContexts: selectedTextContextsForMessage,
+        resolvedSelectedTextAnchors,
+        selectedTexts: selectedTextsForMessage,
+        selectedTextSources: selectedTextSourcesForMessage,
+        selectedTextPaperContexts: selectedTextPaperContextsForMessage,
+        selectedTextNoteContexts: selectedTextNoteContextsForMessage,
+        selectedPaperContexts: paperContextsForMessage,
+        pdfPaperContexts: pdfPaperContextsForMessage,
+        fullTextPaperContexts: fullTextPaperContextsForMessage,
+        citationPaperContexts: userMessage.citationPaperContexts,
+        selectedCollectionContexts,
+        selectedTagContexts,
+        attachedConversations: userMessage.attachedConversations,
+        // Claude Code only; other turns keep the request shape they had.
+        ...(deliveredConversations ? { deliveredConversations } : {}),
+        attachments: modelAttachments ?? attachments,
+        localDocuments,
+        screenshots: images,
+        forcedSkillIds,
+      },
+      {
+        conversationKey,
+        conversationGeneration: deps.conversationGeneration,
+        sourceMessageTimestamp: userMessage.timestamp,
+        item,
+        userText: question,
+        effectiveRequestConfig,
+        history: llmHistory,
+      },
+    ),
+  );
+  if (opts.annotationReply) {
     runtimeRequest.annotationReply = opts.annotationReply;
+    runtimeRequest.history = [];
+    runtimeRequest.attachments = [];
+    runtimeRequest.screenshots = images;
+  }
   const agentRuntime = deps.getAgentRuntime();
   const capabilities = agentRuntime.getCapabilities(runtimeRequest);
-  if (!capabilities.toolCalls && !opts.annotationReply) {
+  if (opts.annotationReply && (!capabilities.toolCalls || runtimeRequest.providerProtocol !== "responses_api"))
+    throw new Error("批注 Agent 需要支持工具调用的 Responses API。");
+  if (!capabilities.toolCalls) {
     if (ui.inputBox) ui.inputBox.disabled = false;
     opts.onProviderDispatch?.();
     const fallback = await agentRuntime.runTurn({
       request: runtimeRequest,
     });
+    // The probe has no Stop and no turn of its own to end: a run it could not
+    // finish leaves the send as a thrown error, as it always has.
+    if (fallback.kind === "cancelled" || fallback.kind === "failed")
+      throw unansweredTurnError(fallback);
     if (fallback.kind === "fallback") {
       historyForRun.pop();
       await deps.sendChatFallback({
@@ -1840,6 +2010,7 @@ export async function sendAgentTurn(
         fullTextPaperContexts,
         selectedCollectionContexts,
         selectedTagContexts,
+        attachedConversations: userMessage.attachedConversations,
         attachments,
         modelAttachments,
         runtimeMode: "agent",
@@ -1893,116 +2064,77 @@ export async function sendAgentTurn(
   };
 
   try {
-    const pushTraceEvent = (runId: string, event: AgentEvent) => {
-      const list = deps.agentRunTraceCache.get(runId) || [];
-      list.push({
-        runId,
-        seq: list.length + 1,
-        eventType: event.type,
-        payload: event,
-        createdAt: Date.now(),
-      });
-      deps.agentRunTraceCache.set(runId, list);
-    };
     let compactEventHandled = false;
-
-    if (ui.inputBox) ui.inputBox.disabled = false;
-    if (opts.annotationReply) {
-      if (
-        runtimeRequest.providerProtocol !== "responses_api" ||
-        !capabilities.toolCalls ||
-        !capabilities.contentInputs?.images ||
-        !images?.length ||
-        opts.annotationReplyBatchId !== opts.annotationReply.batchId
-      ) {
-        throw new Error(
-          "批注任务需要支持图片和工具调用的 Responses API 模型。",
-        );
-      }
-    } else {
-      opts.onProviderDispatch?.();
-    }
-    const outcome = await agentRuntime.runTurn({
-      request: runtimeRequest,
-      onProviderDispatch: opts.annotationReply
-        ? opts.onProviderDispatch
-        : undefined,
-      signal: deps.currentAbortController(conversationKey)?.signal,
-      onStart: async (runId) => {
-        assistantMessage.agentRunId = runId;
-        userMessage.agentRunId = runId;
-        beginTaskRun(conversationKey, {
-          runId,
-          turnIndex: taskTurnIndexFor(historyForRun, userMessage) || undefined,
-          text: userMessage.text,
-        });
-        deps.agentRunTraceCache.set(runId, []);
-        refreshChatSafely();
-        if (!isCompactCommand) {
-          await deps.updateStoredLatestUserMessage(
+    await settleAgentTurn({
+      conversationKey,
+      run: () => {
+        if (ui.inputBox) ui.inputBox.disabled = false;
+        opts.onProviderDispatch?.();
+        return agentRuntime.runTurn({
+          request: runtimeRequest,
+          signal: deps.currentAbortController(conversationKey)?.signal,
+          ...startAgentTurnRun({
+            deps,
+            body,
+            ui,
             conversationKey,
-            buildStoredUserMessagePatch(userMessage),
-          );
-        }
+            runtimeRequest,
+            assistantMessage,
+            pairedUserMessage: userMessage,
+            history: historyForRun,
+            isCompactCommand,
+            compactStyle: "replace-assistant",
+            onContextCompacted: () => {
+              compactEventHandled = true;
+            },
+            messageDeltaCoalescer,
+            flushMessageDeltas,
+            reasoningRefreshes,
+            queueRefresh,
+            refreshAssistant: () =>
+              refreshAssistantMessageSafely(assistantMessage),
+            refreshChatSafely,
+            setStatusSafely,
+            scheduleQueueDrain,
+          }),
+        });
       },
-      onEvent: createAgentTurnEventHandler({
-        deps,
-        body,
-        ui,
-        conversationKey,
-        runtimeRequest,
-        assistantMessage,
-        pairedUserMessage: userMessage,
-        history: historyForRun,
-        isCompactCommand,
-        compactStyle: "replace-assistant",
-        onContextCompacted: () => {
-          compactEventHandled = true;
-        },
-        messageDeltaCoalescer,
-        flushMessageDeltas,
-        reasoningRefreshes,
-        queueRefresh,
-        refreshAssistant: () => refreshAssistantMessageSafely(assistantMessage),
-        refreshChatSafely,
-        setStatusSafely,
-        pushTraceEvent,
-        scheduleQueueDrain,
-      }),
-    });
-
-    // A run can end without a final event; nothing it streamed may repaint
-    // after the outcome below finalizes the message.
-    reasoningRefreshes.flushNow();
-    await finalizeAgentTurnOutcome({
-      deps,
-      item,
-      conversationKey,
-      thisRequestId,
-      outcome,
-      assistantMessage,
-      pairedUserMessage: userMessage,
-      runtimeRequest,
-      refreshChatSafely,
-      markCancelled,
-      persistAssistantOnce,
-      uiRelease,
-      skipAssistantPersist: isCompactCommand && compactEventHandled,
-      onAnnotationReplyComplete: opts.onAnnotationReplyComplete,
-    });
-  } catch (err) {
-    await handleAgentTurnFailure({
-      err,
-      deps,
-      conversationKey,
-      thisRequestId,
-      assistantMessage,
-      messageDeltaCoalescer,
+      finalize: async (outcome) => {
+        if (opts.onAnnotationReplyComplete && outcome.kind === "completed") {
+          await opts.onAnnotationReplyComplete(outcome.text, true);
+        }
+        return finalizeAgentTurnOutcome({
+          deps,
+          item,
+          conversationKey,
+          thisRequestId,
+          outcome,
+          assistantMessage,
+          pairedUserMessage: userMessage,
+          runtimeRequest,
+          refreshChatSafely,
+          markCancelled,
+          persistAssistantOnce,
+          uiRelease,
+          skipAssistantPersist: isCompactCommand && compactEventHandled,
+        });
+      },
       reasoningRefreshes,
-      refreshChatSafely,
-      setStatusSafely,
       markCancelled,
-      persistAssistantOnce,
+      failTurn: (err) =>
+        handleAgentTurnFailure({
+          err,
+          deps,
+          conversationKey,
+          thisRequestId,
+          assistantMessage,
+          messageDeltaCoalescer,
+          reasoningRefreshes,
+          refreshChatSafely,
+          setStatusSafely,
+          markCancelled,
+          persistAssistantOnce,
+        }),
     });
   } finally {
     if (!uiRelease.isReleased()) {
@@ -2012,6 +2144,21 @@ export async function sendAgentTurn(
       }
     }
   }
+}
+
+/**
+ * Whether a retry sends the turn's PDFs as local files to its runtime, as
+ * the first send does (sendsLocalPdfFiles). A Codex conversation runs on
+ * the Codex runtime only through the app server.
+ */
+function runtimeUsesLocalPdfTransport(
+  conversationSystem: string,
+  authMode: string | undefined,
+): boolean {
+  if (!isRuntimeConversationSystem(conversationSystem)) return false;
+  if (conversationSystem === "codex" && authMode !== "codex_app_server")
+    return false;
+  return sendsLocalPdfFiles(conversationSystem);
 }
 
 // ---------------------------------------------------------------------------
@@ -2062,17 +2209,13 @@ export async function retryAgentTurn(
         initialConversationKey,
         thisRequestId,
         AbortControllerCtor ? new AbortControllerCtor() : null,
+        body,
       )
     ) {
       return;
     }
   }
-  deps.setRequestUIBusy(
-    body,
-    ui,
-    initialConversationKey,
-    "Preparing agent retry...",
-  );
+  deps.setRequestUIBusy(body, ui, initialConversationKey, preparingStatus());
   if (ui.inputBox) ui.inputBox.disabled = true;
   try {
     await deps.ensureConversationLoaded(item);
@@ -2128,11 +2271,20 @@ export async function retryAgentTurn(
     releaseRequest();
     return;
   }
-  if (isAnnotationReplyTurn(retryPair.userMessage.text)) {
-    releaseRequest();
-    if (ui.status)
+  // The runtime's session holds the turn this retry replaces.
+  if (
+    isRuntimeConversationSystem(deps.getConversationSystem()) &&
+    !(await deps.detachRuntimeSessionForResend(conversationKey))
+  ) {
+    if (ui.status) {
       ui.status.textContent =
-        "批注批次不会重发，请在批注问答中重新解析已存答案。";
+        "Could not reset the conversation's session for the retry.";
+    }
+    releaseRequest();
+    return;
+  }
+  if (!requestIsActive()) {
+    releaseRequest();
     return;
   }
   const reconstructedRetryPayload = deps.reconstructRetryPayload(
@@ -2151,10 +2303,10 @@ export async function retryAgentTurn(
     advanced,
   });
   const conversationSystem = deps.getConversationSystem();
-  const usesLocalPdfTransport =
-    conversationSystem === "claude_code" ||
-    (conversationSystem === "codex" &&
-      effectiveRequestConfig.authMode === "codex_app_server");
+  const usesLocalPdfTransport = runtimeUsesLocalPdfTransport(
+    conversationSystem,
+    effectiveRequestConfig.authMode,
+  );
 
   let retryLocalDocuments: readonly LocalDocumentResource[] | undefined;
   try {
@@ -2236,19 +2388,19 @@ export async function retryAgentTurn(
   assistantMessage.modelEntryId = effectiveRequestConfig.modelEntryId;
   assistantMessage.modelProviderLabel =
     effectiveRequestConfig.modelProviderLabel;
-  assistantMessage.waitingAnimationStartedAt =
-    assistantMessage.modelProviderLabel === "Claude Code" ||
-    assistantMessage.modelProviderLabel === "Codex"
-      ? Date.now()
-      : undefined;
+  assistantMessage.waitingAnimationStartedAt = isRuntimeProviderLabel(
+    assistantMessage.modelProviderLabel,
+  )
+    ? Date.now()
+    : undefined;
   assistantMessage.reasoningSummary = undefined;
   assistantMessage.reasoningDetails = undefined;
   assistantMessage.reasoningOpen = deps.isReasoningExpandedByDefault();
-  assistantMessage.pendingAgentTraceEvents =
-    assistantMessage.modelProviderLabel === "Claude Code" ||
-    assistantMessage.modelProviderLabel === "Codex"
-      ? buildPendingAgentTraceEvents(body)
-      : undefined;
+  assistantMessage.pendingAgentTraceEvents = isRuntimeProviderLabel(
+    assistantMessage.modelProviderLabel,
+  )
+    ? buildPendingAgentTraceEvents(body)
+    : undefined;
 
   const { refreshChatSafely, refreshAssistantMessageSafely, setStatusSafely } =
     deps.createPanelUpdateHelpers(body, item, conversationKey, ui);
@@ -2382,9 +2534,23 @@ export async function retryAgentTurn(
     assistantMessage.quoteDisplayOverride = undefined;
   }
 
-  const historyForLLM = deps.buildLLMHistoryMessages(
-    history.slice(0, retryPair.userIndex),
-  );
+  const historyForLLMSource = history.slice(0, retryPair.userIndex);
+  const historyForLLM = await injectAttachedPastChatsIntoAgentHistory({
+    conversationKey,
+    conversationSystem,
+    libraryID: item.libraryID,
+    messages: historyForLLMSource,
+    history: deps.buildLLMHistoryMessages(historyForLLMSource),
+    effectiveRequestConfig,
+  });
+  const deliveredConversations = resolveCurrentTurnDeliveredPastChats({
+    conversationSystem,
+    history: historyForLLMSource,
+    current: {
+      text: question,
+      attachedConversations: retryPair.userMessage.attachedConversations,
+    },
+  });
   if (modelAttachmentsOverride !== undefined) {
     retryPair.userMessage.modelAttachments = modelAttachmentsOverride;
   }
@@ -2397,32 +2563,45 @@ export async function retryAgentTurn(
     retryPair.userMessage.modelAttachments ??
     retryPair.userMessage.attachments?.filter((a) => a.category !== "image");
 
-  const runtimeRequest = await deps.buildAgentRuntimeRequest({
-    conversationKey,
-    conversationGeneration: deps.conversationGeneration,
-    sourceMessageTimestamp: retryPair.userMessage.timestamp,
-    item,
-    activePaperContext:
-      activePaperContextOverride ?? retryPaperContext.activePaperContext,
-    userText: question,
-    selectedTextContexts: selectedTextContextsRaw,
-    resolvedSelectedTextAnchors,
-    selectedTexts: selectedTextsRaw,
-    selectedTextSources: selectedTextSourcesRaw,
-    selectedTextPaperContexts: selectedTextPaperContextsRaw,
-    selectedTextNoteContexts: retryPair.userMessage.selectedTextNoteContexts,
-    paperContexts,
-    pdfPaperContexts,
-    fullTextPaperContexts,
-    citationPaperContexts: retryPair.userMessage.citationPaperContexts,
-    selectedCollectionContexts,
-    selectedTagContexts,
-    attachments: retryModelAttachments,
-    localDocuments: retryLocalDocuments,
-    screenshots: screenshotImages,
-    effectiveRequestConfig,
-    history: historyForLLM,
-  });
+  // The retry hands over the forced skills the turn stored, as the plain-chat
+  // retry does.
+  const runtimeRequest = await deps.buildAgentRuntimeRequest(
+    toAgentRuntimeRequestParams(
+      {
+        activePaperContext:
+          activePaperContextOverride ?? retryPaperContext.activePaperContext,
+        selectedTextContexts: selectedTextContextsRaw,
+        resolvedSelectedTextAnchors,
+        selectedTexts: selectedTextsRaw,
+        selectedTextSources: selectedTextSourcesRaw,
+        selectedTextPaperContexts: selectedTextPaperContextsRaw,
+        selectedTextNoteContexts:
+          retryPair.userMessage.selectedTextNoteContexts,
+        selectedPaperContexts: paperContexts,
+        pdfPaperContexts,
+        fullTextPaperContexts,
+        citationPaperContexts: retryPair.userMessage.citationPaperContexts,
+        selectedCollectionContexts,
+        selectedTagContexts,
+        attachedConversations: retryPair.userMessage.attachedConversations,
+        // Claude Code only; other turns keep the request shape they had.
+        ...(deliveredConversations ? { deliveredConversations } : {}),
+        attachments: retryModelAttachments,
+        localDocuments: retryLocalDocuments,
+        screenshots: screenshotImages,
+        forcedSkillIds: retryPair.userMessage.forcedSkillIds,
+      },
+      {
+        conversationKey,
+        conversationGeneration: deps.conversationGeneration,
+        sourceMessageTimestamp: retryPair.userMessage.timestamp,
+        item,
+        userText: question,
+        effectiveRequestConfig,
+        history: historyForLLM,
+      },
+    ),
+  );
   if (!requestIsActive()) {
     restorePreviousAssistant();
     restoreRetryUserSnapshot(retryPair.userMessage, userSnapshot);
@@ -2474,98 +2653,74 @@ export async function retryAgentTurn(
 
   const agentRuntime = deps.getAgentRuntime();
   try {
-    const pushTraceEvent = (runId: string, event: AgentEvent) => {
-      const list = deps.agentRunTraceCache.get(runId) || [];
-      list.push({
-        runId,
-        seq: list.length + 1,
-        eventType: event.type,
-        payload: event,
-        createdAt: Date.now(),
-      });
-      deps.agentRunTraceCache.set(runId, list);
-    };
-
-    if (ui.inputBox) ui.inputBox.disabled = false;
-    onProviderDispatch?.();
-    const outcome = await agentRuntime.runTurn({
-      request: runtimeRequest,
-      signal: deps.currentAbortController(conversationKey)?.signal,
-      // A retry re-answers a question the usage ledger already counted; its
-      // tokens are recorded, the question tally is not moved again.
-      usageCountsAsQuestion: false,
-      onStart: async (runId) => {
-        assistantMessage.agentRunId = runId;
-        retryPair.userMessage.agentRunId = runId;
-        beginTaskRun(conversationKey, {
-          runId,
-          turnIndex:
-            taskTurnIndexFor(history, retryPair.userMessage) || undefined,
-          text: retryPair.userMessage.text,
+    await settleAgentTurn({
+      conversationKey,
+      run: () => {
+        if (ui.inputBox) ui.inputBox.disabled = false;
+        onProviderDispatch?.();
+        return agentRuntime.runTurn({
+          request: runtimeRequest,
+          signal: deps.currentAbortController(conversationKey)?.signal,
+          // A retry re-answers a question the usage ledger already counted;
+          // its tokens are recorded, the question tally is not moved again.
+          usageCountsAsQuestion: false,
+          ...startAgentTurnRun({
+            deps,
+            body,
+            ui,
+            conversationKey,
+            runtimeRequest,
+            assistantMessage,
+            pairedUserMessage: retryPair.userMessage,
+            history,
+            isCompactCommand: false,
+            compactStyle: "keep-assistant",
+            messageDeltaCoalescer,
+            flushMessageDeltas,
+            reasoningRefreshes,
+            queueRefresh,
+            refreshAssistant: () =>
+              refreshAssistantMessageSafely(assistantMessage),
+            refreshChatSafely,
+            setStatusSafely,
+            scheduleQueueDrain,
+          }),
         });
-        deps.agentRunTraceCache.set(runId, []);
-        refreshChatSafely();
-        await deps.updateStoredLatestUserMessage(
-          conversationKey,
-          buildStoredUserMessagePatch(retryPair.userMessage),
-        );
       },
-      onEvent: createAgentTurnEventHandler({
-        deps,
-        body,
-        ui,
-        conversationKey,
-        runtimeRequest,
-        assistantMessage,
-        pairedUserMessage: retryPair.userMessage,
-        history,
-        isCompactCommand: false,
-        compactStyle: "keep-assistant",
-        messageDeltaCoalescer,
-        flushMessageDeltas,
-        reasoningRefreshes,
-        queueRefresh,
-        refreshAssistant: () => refreshAssistantMessageSafely(assistantMessage),
-        refreshChatSafely,
-        setStatusSafely,
-        pushTraceEvent,
-        scheduleQueueDrain,
-      }),
-    });
-
-    // A run can end without a final event; nothing it streamed may repaint
-    // after the outcome below finalizes the message.
-    reasoningRefreshes.flushNow();
-    await finalizeAgentTurnOutcome({
-      deps,
-      item,
-      conversationKey,
-      thisRequestId,
-      outcome,
-      assistantMessage,
-      pairedUserMessage: retryPair.userMessage,
-      runtimeRequest,
-      refreshChatSafely,
-      markCancelled,
-      persistAssistantOnce,
-      uiRelease,
-      skipAssistantPersist: false,
-    });
-  } catch (err) {
-    await handleAgentTurnFailure({
-      err,
-      deps,
-      conversationKey,
-      thisRequestId,
-      assistantMessage,
-      messageDeltaCoalescer,
+      finalize: (outcome) =>
+        finalizeAgentTurnOutcome({
+          deps,
+          item,
+          conversationKey,
+          thisRequestId,
+          outcome,
+          assistantMessage,
+          pairedUserMessage: retryPair.userMessage,
+          runtimeRequest,
+          refreshChatSafely,
+          markCancelled,
+          persistAssistantOnce,
+          uiRelease,
+          skipAssistantPersist: false,
+        }),
       reasoningRefreshes,
-      refreshChatSafely,
-      setStatusSafely,
       markCancelled,
-      persistAssistantOnce,
-      restorePreviousAssistant,
-      restorePairedUser,
+      failTurn: (err) =>
+        handleAgentTurnFailure({
+          err,
+          deps,
+          conversationKey,
+          thisRequestId,
+          assistantMessage,
+          messageDeltaCoalescer,
+          reasoningRefreshes,
+          refreshChatSafely,
+          setStatusSafely,
+          markCancelled,
+          persistAssistantOnce,
+          restorePreviousAssistant,
+          restorePairedUser,
+        }),
     });
   } finally {
     if (!uiRelease.isReleased()) {

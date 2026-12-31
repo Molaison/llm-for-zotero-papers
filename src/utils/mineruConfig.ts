@@ -7,16 +7,19 @@ const MINERU_CLOUD_MODEL_KEY = `${config.prefsPrefix}.mineruCloudModel`;
 const MINERU_LOCAL_API_BASE_KEY = `${config.prefsPrefix}.mineruLocalApiBase`;
 const MINERU_LOCAL_BACKEND_KEY = `${config.prefsPrefix}.mineruLocalBackend`;
 const MINERU_FORCE_OCR_KEY = `${config.prefsPrefix}.mineruForceOcr`;
-const MINERU_AUTO_WATCH_KEY = `${config.prefsPrefix}.mineruAutoWatchCollections`;
 const MINERU_GLOBAL_AUTO_PARSE_KEY = `${config.prefsPrefix}.mineruGlobalAutoParse`;
 const MINERU_SYNC_ENABLED_KEY = `${config.prefsPrefix}.mineruSyncEnabled`;
+const SYNC_ENABLED_KEY = `${config.prefsPrefix}.syncEnabled`;
 const MINERU_MAX_AUTO_PAGES_KEY = `${config.prefsPrefix}.mineruMaxAutoPages`;
 const MINERU_EXCLUDE_PATTERNS_KEY = `${config.prefsPrefix}.mineruExcludePatterns`;
+const MINERU_LOCAL_SERVER_COMMAND_KEY = `${config.prefsPrefix}.mineruLocalServerCommand`;
+const MINERU_LOCAL_SERVER_IDLE_MINUTES_KEY = `${config.prefsPrefix}.mineruLocalServerIdleMinutes`;
 
 export const DEFAULT_MINERU_LOCAL_API_BASE = "http://127.0.0.1:8000";
 export const DEFAULT_MINERU_CLOUD_MODEL: MineruCloudModel = "vlm";
 export const DEFAULT_MINERU_LOCAL_BACKEND: MineruLocalBackend = "pipeline";
 export const DEFAULT_MINERU_FORCE_OCR = false;
+export const DEFAULT_MINERU_LOCAL_SERVER_IDLE_MINUTES = 10;
 export const DEFAULT_MINERU_MAX_AUTO_PAGES = 200;
 export const MAX_MINERU_FILENAME_PATTERN_LENGTH = 256;
 
@@ -191,6 +194,49 @@ export function setMineruLocalApiBase(value: string): void {
   );
 }
 
+export function normalizeMineruLocalServerCommand(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+export function getMineruLocalServerCommand(): string {
+  return normalizeMineruLocalServerCommand(
+    Zotero.Prefs.get(MINERU_LOCAL_SERVER_COMMAND_KEY, true),
+  );
+}
+
+export function setMineruLocalServerCommand(value: string): void {
+  Zotero.Prefs.set(
+    MINERU_LOCAL_SERVER_COMMAND_KEY,
+    normalizeMineruLocalServerCommand(value),
+    true,
+  );
+}
+
+export function normalizeMineruLocalServerIdleMinutes(value: unknown): number {
+  const num =
+    typeof value === "number"
+      ? value
+      : Number.parseInt(String(value ?? ""), 10);
+  if (!Number.isFinite(num) || num < 1) {
+    return DEFAULT_MINERU_LOCAL_SERVER_IDLE_MINUTES;
+  }
+  return Math.floor(num);
+}
+
+export function getMineruLocalServerIdleMinutes(): number {
+  return normalizeMineruLocalServerIdleMinutes(
+    Zotero.Prefs.get(MINERU_LOCAL_SERVER_IDLE_MINUTES_KEY, true),
+  );
+}
+
+export function setMineruLocalServerIdleMinutes(value: number): void {
+  Zotero.Prefs.set(
+    MINERU_LOCAL_SERVER_IDLE_MINUTES_KEY,
+    normalizeMineruLocalServerIdleMinutes(value),
+    true,
+  );
+}
+
 export function normalizeMineruLocalBackend(
   value: unknown,
 ): MineruLocalBackend {
@@ -269,48 +315,23 @@ export function setMineruMaxAutoPages(value: number): void {
 
 // ── Zotero File Sync Configuration ──────────────────────────────────────────
 
-export function isMineruSyncEnabled(): boolean {
+/**
+ * Whether the user chose to sync MinerU results. The choice is kept while
+ * sync is off, so turning sync on again offers it as it was.
+ */
+export function isMineruSyncChosen(): boolean {
   const value = Zotero.Prefs.get(MINERU_SYNC_ENABLED_KEY, true);
   return value === true || `${value || ""}`.toLowerCase() === "true";
 }
 
-export function setMineruSyncEnabled(value: boolean): void {
-  Zotero.Prefs.set(MINERU_SYNC_ENABLED_KEY, value, true);
+/** MinerU results sync: chosen, and sync is on. */
+export function isMineruSyncEnabled(): boolean {
+  return (
+    isMineruSyncChosen() && Zotero.Prefs.get(SYNC_ENABLED_KEY, true) !== false
+  );
 }
 
 // ── Auto-Watch Collections Configuration ─────────────────────────────────────
-
-export function getAutoWatchCollectionIds(): Set<number> {
-  const value = Zotero.Prefs.get(MINERU_AUTO_WATCH_KEY, true);
-  const str = typeof value === "string" ? value : "";
-  if (!str) return new Set();
-  const ids = str
-    .split(",")
-    .map((s) => parseInt(s.trim(), 10))
-    .filter((id) => Number.isFinite(id) && id > 0);
-  return new Set(ids);
-}
-
-export function setAutoWatchCollectionIds(ids: Set<number>): void {
-  const str = Array.from(ids).join(",");
-  Zotero.Prefs.set(MINERU_AUTO_WATCH_KEY, str, true);
-}
-
-export function addAutoWatchCollection(collectionId: number): void {
-  const ids = getAutoWatchCollectionIds();
-  ids.add(collectionId);
-  setAutoWatchCollectionIds(ids);
-}
-
-export function removeAutoWatchCollection(collectionId: number): void {
-  const ids = getAutoWatchCollectionIds();
-  ids.delete(collectionId);
-  setAutoWatchCollectionIds(ids);
-}
-
-export function isAutoWatchCollection(collectionId: number): boolean {
-  return getAutoWatchCollectionIds().has(collectionId);
-}
 
 // ── Filename Exclusion Patterns ─────────────────────────────────────────────
 
@@ -373,8 +394,4 @@ export function buildMineruFilenameMatcher(
       return false;
     },
   };
-}
-
-export function isFilenameExcluded(filename: string): boolean {
-  return buildMineruFilenameMatcher().matches(filename);
 }

@@ -1,7 +1,9 @@
-import { buildSafeSvgMarkup } from "../../utils/markdown";
+import { buildSafeSvgMarkup, encodeBase64Utf8 } from "../../utils/markdown";
 import { escapeNoteHtml } from "../../utils/textSanitization";
+import { buildSvgExportMarkup } from "../../utils/previewTheme";
 import {
   importNoteImageAsset,
+  noteImageHtml,
   type NoteImageImporter,
   type NoteImageImportInput,
 } from "../../services/notes/noteImages";
@@ -31,18 +33,6 @@ const FIGURE_EXPORT_MIN_DIMENSION = 1;
 const FIGURE_EXPORT_MIN_LONG_EDGE = 1600;
 const FIGURE_EXPORT_BASE_SCALE = 2;
 const PNG_DATA_URL_PREFIX = "data:image/png;base64,";
-
-function encodeBase64Utf8(value: string): string {
-  const bytes = new TextEncoder().encode(value);
-  let binary = "";
-  const chunkSize = 0x8000;
-  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
-    binary += String.fromCharCode(
-      ...bytes.subarray(offset, offset + chunkSize),
-    );
-  }
-  return btoa(binary);
-}
 
 function decodeBase64Bytes(base64: string): Uint8Array | null {
   try {
@@ -151,6 +141,7 @@ function createSvgDataUrl(svgMarkup: string): string {
 export async function defaultRasterizeSvgToPngBytes(
   doc: Document,
   svgMarkup: string,
+  options?: { background?: string },
 ): Promise<Uint8Array | null> {
   const safeSvg = svgMarkup.trim();
   if (!safeSvg || !/^<svg\b[\s\S]*(?:<\/svg>|\/>)\s*$/i.test(safeSvg)) {
@@ -172,6 +163,11 @@ export async function defaultRasterizeSvgToPngBytes(
   const context = canvas.getContext("2d");
   if (!context) return null;
   context.clearRect(0, 0, width, height);
+  if (options?.background) {
+    // A transparent diagram with light text would vanish on a white page.
+    context.fillStyle = options.background;
+    context.fillRect(0, 0, width, height);
+  }
   context.drawImage(image, 0, 0, width, height);
 
   try {
@@ -235,7 +231,9 @@ async function resolveFigureFenceSvgMarkup(params: {
 }): Promise<string | null> {
   const lang = normalizeFigureFenceLanguage(params.lang);
   if (lang === "svg") {
-    return buildSafeSvgMarkup(params.source);
+    // A note image leaves the plugin: light sheet on white.
+    const svgMarkup = buildSafeSvgMarkup(params.source);
+    return svgMarkup ? buildSvgExportMarkup(svgMarkup) : null;
   }
   if (!isMermaidFigureFenceLanguage(lang)) return null;
   const doc = params.options.doc || null;
@@ -269,7 +267,7 @@ export async function buildSvgFigureHtmlForNote(params: {
     saveOptions: params.saveOptions,
   });
   if (!imported?.key) return "";
-  return `<p><img data-attachment-key="${escapeNoteHtml(imported.key)}" alt="${escapeNoteHtml(params.alt)}" /></p>`;
+  return `<p>${noteImageHtml(imported, params.alt)}</p>`;
 }
 
 export async function replaceVisualFigureFencesWithNoteImages(

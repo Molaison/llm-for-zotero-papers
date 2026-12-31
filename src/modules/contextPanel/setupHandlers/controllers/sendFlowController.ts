@@ -1,3 +1,4 @@
+import { MAX_WEBCHAT_PDF_COUNT } from "../../../../webchat/types";
 import { buildAnnotationReplyContext } from "../../../../agent/context/annotationReply";
 import { isChatOnlyProfile } from "../../modeBehavior";
 import type { AnnotationReplyBatch, AnnotationReplyPage, AnnotationReplyTarget } from "../../../../shared/types";
@@ -9,7 +10,14 @@ import {
   completeAnnotationReplyBatch,
   settleAnnotationReplyBatch,
 } from "../../../../services/pdf/annotationReplyService";
+import { preparingStatus } from "../../footerStatus";
+import { PENDING_RESET_REFUSAL } from "../../runtimeSessionReset";
+import { isAutoCompactCommandText } from "../../autoCompactCommand";
 import { appLogger } from "../../../../core/logging";
+import {
+  usesExternalTurnHost,
+  type RuntimeConversationSystem,
+} from "../../../../core/conversations/conversationSystems";
 import { MAX_SELECTED_IMAGES } from "../../constants";
 import type {
   LocalDocumentResource,
@@ -28,6 +36,7 @@ import type {
   ResolvedContextSource,
   SelectedTextContext,
   TagContextRef,
+  AttachedConversationRef,
 } from "../../types";
 import type { SelectedTextSource } from "../../types";
 import type { EditLatestTurnMarker, EditLatestTurnResult } from "../../chat";
@@ -43,10 +52,6 @@ import {
   prependNativeSkillMention,
   resolveSkillDirectiveText,
 } from "../../../../agent/skills";
-import { buildNoteEditingTurnContext } from "../../noteEditing";
-import { resolveNoteEditingScope } from "../../../../services/notes/scope";
-import { readNoteSnapshot } from "../../../../services/notes/noteSnapshot";
-import { MAX_WEBCHAT_PDF_COUNT } from "../../../../webchat/types";
 
 type StatusLevel = "ready" | "warning" | "error";
 
@@ -124,7 +129,15 @@ type SendFlowControllerDeps = {
     conversationKey: number,
     requestId: number,
   ) => boolean;
-  queueFollowUpInput: (text: string) => void;
+  /**
+   * Queues `text` as a follow-up. Returns false when nothing was queued. With
+   * preserveInputDraft the text did not come from the composer, so the queue
+   * must leave the composer draft alone.
+   */
+  queueFollowUpInput: (
+    text: string,
+    options: { preserveInputDraft: boolean },
+  ) => boolean;
   resolveContextSource: () => Promise<ResolvedContextSource | null>;
   closeSlashMenu: () => void;
   closePaperPicker: () => void;
@@ -136,6 +149,9 @@ type SendFlowControllerDeps = {
   getSelectedPaperContexts: (itemId: number) => PaperContextRef[];
   getSelectedCollectionContexts: (itemId: number) => CollectionContextRef[];
   getSelectedTagContexts: (itemId: number) => TagContextRef[];
+  getAttachedConversations: (itemId: number) => AttachedConversationRef[];
+  /** Past chats are one-shot: the composer drops them once a message is sent. */
+  clearAttachedConversations: (itemId: number) => void;
   getFullTextPaperContexts: (
     item: Zotero.Item,
     paperContexts: PaperContextRef[],
@@ -177,6 +193,7 @@ type SendFlowControllerDeps = {
     text: string,
     selectedText: string,
     hasAttachmentContext: boolean,
+    selectedTextContexts?: readonly SelectedTextContext[],
   ) => string;
   buildQuestionWithSelectedTextContexts: (
     selectedTexts: string[],
@@ -198,29 +215,18 @@ type SendFlowControllerDeps = {
   isGlobalMode: () => boolean;
   isClaudeConversationSystem: () => boolean;
   isCodexConversationSystem: () => boolean;
-  normalizeConversationTitleSeed: (raw: unknown) => string;
+  /** The panel's runtime, or null for the plugin's own systems. */
+  getRuntimeConversationSystem: () => RuntimeConversationSystem | null;
+  /**
+   * Finishes a reset an earlier Retry or Edit of the chat could not complete
+   * (runtimeSessionReset.finishPendingRuntimeSessionResets); false when the
+   * runtime still cannot be reached, and the send must not start.
+   */
+  finishPendingRuntimeSessionResets?: (
+    conversationKey: number,
+    system: RuntimeConversationSystem,
+  ) => Promise<boolean>;
   getConversationKey: (item: Zotero.Item) => number;
-  getConversationWriteGeneration?: (conversationKey: number) => number;
-  touchClaudeConversationTitle: (
-    conversationKey: number,
-    title: string,
-    generation?: number,
-  ) => Promise<void>;
-  touchCodexConversationTitle: (
-    conversationKey: number,
-    title: string,
-    generation?: number,
-  ) => Promise<void>;
-  touchGlobalConversationTitle: (
-    conversationKey: number,
-    title: string,
-    generation?: number,
-  ) => Promise<void>;
-  touchPaperConversationTitle: (
-    conversationKey: number,
-    title: string,
-    generation?: number,
-  ) => Promise<void>;
   getSelectedProfile: () => SelectedProfile | null;
   getCurrentModelName: () => string;
   isScreenshotUnsupportedModel: (
@@ -243,6 +249,13 @@ type SendFlowControllerDeps = {
   sendQuestion: (
     opts: import("../../types").SendQuestionOptions,
   ) => Promise<void>;
+  /** Runs `/autocompact …` for the chat; no turn starts. */
+  runAutoCompactCommand?: (params: {
+    item: Zotero.Item;
+    text: string;
+    profile: SelectedProfile | null;
+    advanced: AdvancedModelParams | undefined;
+  }) => Promise<void>;
   retainClaudeRuntime?: (body: Element, item: Zotero.Item) => Promise<void>;
   retainPinnedImageState: (itemId: number) => void;
   retainPaperState: (itemId: number) => void;
@@ -300,6 +313,11 @@ export function createSendFlowController(deps: SendFlowControllerDeps): {
       (deps.requireCurrentOwnership &&
         !deps.requireCurrentOwnership(item, "send"))
     ) {
+      // The composer arm leaves its draft in place; the preserve arm's text
+      // lives nowhere else, so hand it back.
+      if (options?.preserveInputDraft && options.overrideText.trim()) {
+        options.restoreQueuedInput();
+      }
       return;
     }
 
@@ -312,13 +330,16 @@ export function createSendFlowController(deps: SendFlowControllerDeps): {
     const capturedDraft = deps.inputBox.value;
     const draftText = capturedDraft.trim();
     const rawSubmittedText = (options?.overrideText ?? draftText).trim();
-    const request = deps.beginRequest(
-      deps.body,
-      item,
-      "Preparing attached context…",
-    );
+    const request = deps.beginRequest(deps.body, item, preparingStatus());
     if (!request) {
-      if (rawSubmittedText) deps.queueFollowUpInput(rawSubmittedText);
+      const preserveInputDraft = Boolean(options?.preserveInputDraft);
+      const queued = rawSubmittedText
+        ? deps.queueFollowUpInput(rawSubmittedText, { preserveInputDraft })
+        : false;
+      // A refused queue (no thread key) drops the text; hand it back.
+      if (!queued && rawSubmittedText && options?.preserveInputDraft) {
+        options.restoreQueuedInput();
+      }
       return;
     }
     // Only a user cancel (or a superseding request) stops preparation.
@@ -339,20 +360,27 @@ export function createSendFlowController(deps: SendFlowControllerDeps): {
       isGlobalMode: deps.isGlobalMode(),
       isClaudeConversationSystem: deps.isClaudeConversationSystem(),
       isCodexConversationSystem: deps.isCodexConversationSystem(),
+      runtimeSystem: deps.getRuntimeConversationSystem(),
       selectedProfile: panelSelectedProfile,
       currentModelName: deps.getCurrentModelName(),
       selectedReasoning: deps.getSelectedReasoning(),
       advancedModelParams: deps.getAdvancedModelParams(
         panelSelectedProfile?.entryId,
       ),
-      activeEditSession: deps.getActiveEditSession(),
+      // A queued drain is always a new turn, never an edit.
+      activeEditSession: options?.preserveInputDraft
+        ? null
+        : deps.getActiveEditSession(),
     };
     const shouldClearDraft = !options?.preserveInputDraft;
     let submittedInputRestored = false;
     let providerDispatchStarted = false;
     let annotationBatch: AnnotationReplyBatch | undefined;
+    // A command the panel ran itself: its text is used, not given back.
+    let commandRan = false;
     const restoreSubmittedInput = () => {
-      if (providerDispatchStarted || submittedInputRestored) return;
+      if (providerDispatchStarted || submittedInputRestored || commandRan)
+        return;
       submittedInputRestored = true;
       if (options?.preserveInputDraft) {
         options.restoreQueuedInput();
@@ -363,6 +391,40 @@ export function createSendFlowController(deps: SendFlowControllerDeps): {
       deps.onComposerDraftRestored?.();
     };
     try {
+      // The runtime may still hold a session a failed reset should have
+      // dropped, with the turns it replaced. The send waits for that reset,
+      // before it clears the draft or takes the composer's one-shot state, so
+      // a refused send leaves all of it in place.
+      if (panel.runtimeSystem && deps.finishPendingRuntimeSessionResets) {
+        const ready = await deps
+          .finishPendingRuntimeSessionResets(
+            request.conversationKey,
+            panel.runtimeSystem,
+          )
+          .catch(() => false);
+        // Any exit here comes before the send used the composer: its draft
+        // is untouched, so nothing is written back into it (the panel may
+        // show another chat by now), and a queued follow-up goes back to the
+        // queue it came from (restoreQueuedInput keeps its thread).
+        const leaveComposer = () => {
+          submittedInputRestored = true;
+          if (options?.preserveInputDraft) options.restoreQueuedInput();
+        };
+        if (!requestIsActive()) {
+          leaveComposer();
+          return;
+        }
+        const shownItem = deps.getItem() || item;
+        if (deps.getConversationKey(shownItem) !== request.conversationKey) {
+          leaveComposer();
+          return;
+        }
+        if (!ready) {
+          leaveComposer();
+          deps.setStatusMessage?.(PENDING_RESET_REFUSAL, "error");
+          return;
+        }
+      }
       if (shouldClearDraft) {
         deps.inputBox.value = "";
         deps.onComposerDraftCleared?.();
@@ -371,6 +433,21 @@ export function createSendFlowController(deps: SendFlowControllerDeps): {
       deps.closeSlashMenu();
       deps.closePaperPicker();
       deps.autoLockGlobalChat();
+      // A setting, not a turn: the composer's chips and files stay for the
+      // next message.
+      if (
+        deps.runAutoCompactCommand &&
+        isAutoCompactCommandText(rawSubmittedText)
+      ) {
+        commandRan = true;
+        await deps.runAutoCompactCommand({
+          item,
+          text: rawSubmittedText,
+          profile: panel.selectedProfile,
+          advanced: panel.advancedModelParams,
+        });
+        return;
+      }
 
       const earlyProfile = panel.selectedProfile;
       const codexNativeSkillText =
@@ -399,9 +476,9 @@ export function createSendFlowController(deps: SendFlowControllerDeps): {
         item.id,
       );
       const selectedTagContexts = deps.getSelectedTagContexts(item.id);
+      const attachedConversations = deps.getAttachedConversations(item.id);
       const usesPluginAgentMode =
-        ((panel.isAgentMode && !isChatOnlyProfile(earlyProfile)) ||
-          panel.isClaudeConversationSystem) &&
+        ((panel.isAgentMode && !isChatOnlyProfile(earlyProfile)) || usesExternalTurnHost(panel.runtimeSystem)) &&
         !panel.isCodexConversationSystem;
       // Plugin Agent mode uses text/MinerU pipeline by default, but if the user
       // explicitly forced PDF mode on a paper, honour that choice.
@@ -629,6 +706,13 @@ export function createSendFlowController(deps: SendFlowControllerDeps): {
         );
         return;
       }
+      if (isWebChat && attachedConversations.length) {
+        deps.setStatusMessage?.(
+          "Web chat does not support past chats as context. Remove the past chat chip and try again.",
+          "error",
+        );
+        return;
+      }
       const hasPaperComposeState =
         allSelectedPaperContexts.length > 0 ||
         selectedCollectionContexts.length > 0 ||
@@ -642,6 +726,7 @@ export function createSendFlowController(deps: SendFlowControllerDeps): {
         !selectedCollectionContexts.length &&
         !selectedTagContexts.length &&
         !papersOwnsPdfUpload &&
+        !attachedConversations.length &&
         !selectedFiles.length &&
         !localDocuments.length &&
         !hasImageInputs &&
@@ -656,7 +741,8 @@ export function createSendFlowController(deps: SendFlowControllerDeps): {
         selectedPaperContexts.length > 0 ||
         papersOwnsPdfUpload ||
         selectedCollectionContexts.length > 0 ||
-        selectedTagContexts.length > 0;
+        selectedTagContexts.length > 0 ||
+        attachedConversations.length > 0;
 
       let resolvedPromptText =
         !text && !primarySelectedText && localDocuments.length
@@ -667,6 +753,7 @@ export function createSendFlowController(deps: SendFlowControllerDeps): {
               text,
               primarySelectedText,
               hasNonImageAttachments,
+              selectedContexts,
             );
       if (!resolvedPromptText && hasImageInputs) {
         resolvedPromptText = "Please analyze the attached images.";
@@ -679,7 +766,8 @@ export function createSendFlowController(deps: SendFlowControllerDeps): {
         selectedPaperContexts.length +
         (papersOwnsPdfUpload ? pdfModePaperContexts.length : 0) +
         selectedCollectionContexts.length +
-        selectedTagContexts.length;
+        selectedTagContexts.length +
+        attachedConversations.length;
       if (
         !text &&
         !primarySelectedText &&
@@ -734,32 +822,6 @@ export function createSendFlowController(deps: SendFlowControllerDeps): {
         : primarySelectedText
           ? resolvedPromptText
           : rawSubmittedText || resolvedPromptText;
-
-      const titleSeed =
-        deps.normalizeConversationTitleSeed(rawSubmittedText) ||
-        deps.normalizeConversationTitleSeed(resolvedPromptText);
-      // [webchat] Webchat sessions are ephemeral and hidden from history;
-      // stamping their first message onto the local catalog row would leak
-      // webchat content into the normal history list.
-      if (titleSeed && !isWebChat) {
-        const titleGeneration = deps.getConversationWriteGeneration?.(
-          deps.getConversationKey(item),
-        );
-        const touchTitle = panel.isClaudeConversationSystem
-          ? deps.touchClaudeConversationTitle
-          : panel.isCodexConversationSystem
-            ? deps.touchCodexConversationTitle
-            : panel.isGlobalMode
-              ? deps.touchGlobalConversationTitle
-              : deps.touchPaperConversationTitle;
-        void touchTitle(
-          deps.getConversationKey(item),
-          titleSeed,
-          titleGeneration,
-        ).catch((err) => {
-          appLogger.warn("LLM: Failed to touch conversation title", err);
-        });
-      }
 
       const selectedProfile = panel.selectedProfile;
       const shouldRetainClaudeRuntime =
@@ -838,6 +900,7 @@ export function createSendFlowController(deps: SendFlowControllerDeps): {
           fullTextPaperContexts,
           selectedCollectionContexts,
           selectedTagContexts,
+          attachedConversations,
           attachments: selectedFiles.length ? selectedFiles : undefined,
           modelAttachments: selectedFiles.length ? modelFiles : undefined,
           localDocuments: localDocuments.length ? localDocuments : undefined,
@@ -891,6 +954,10 @@ export function createSendFlowController(deps: SendFlowControllerDeps): {
           deps.updateFilePreviewPreservingScroll();
         }
         deps.updateImagePreviewPreservingScroll();
+        if (attachedConversations.length) {
+          deps.clearAttachedConversations(item.id);
+          deps.updatePaperPreviewPreservingScroll();
+        }
         if (primarySelectedText) {
           deps.retainPinnedTextState(textContextConversationKey);
           deps.updateSelectedTextPreviewPreservingScroll();
@@ -941,11 +1008,6 @@ export function createSendFlowController(deps: SendFlowControllerDeps): {
         await deps.retainClaudeRuntime?.(deps.body, item);
         if (!requestIsActive()) return;
       }
-      const activeNoteScope = resolveNoteEditingScope(item);
-      const activeNoteContext = buildNoteEditingTurnContext({
-        scope: activeNoteScope,
-        snapshot: readNoteSnapshot(item),
-      }).activeNoteContext;
       if (!requestIsActive()) return;
       if (hasAnnotationReplies) {
         if (
@@ -1042,14 +1104,15 @@ export function createSendFlowController(deps: SendFlowControllerDeps): {
         selectedTextNoteContexts: selectedTexts.length
           ? selectedTextNoteContexts
           : undefined,
-        activeNoteContext,
         conversationKey: textContextConversationKey,
-        conversationKind: activeNoteScope?.conversationKind,
         paperContexts: selectedPaperContexts,
         pdfPaperContexts: hasAnnotationReplies ? [] : pdfModePaperContexts,
         fullTextPaperContexts: hasAnnotationReplies ? [] : fullTextPaperContexts,
         selectedCollectionContexts,
         selectedTagContexts,
+        attachedConversations: attachedConversations.length
+          ? attachedConversations
+          : undefined,
         attachments: selectedFiles.length ? selectedFiles : undefined,
         modelAttachments: selectedFiles.length ? modelFiles : undefined,
         localDocuments: localDocuments.length ? localDocuments : undefined,

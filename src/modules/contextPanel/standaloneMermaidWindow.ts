@@ -1,7 +1,22 @@
+import { getPreviewThemeKey } from "../../utils/previewTheme";
+import { installSourceTheme } from "./standaloneDocumentWindow";
+import { markStandaloneFlatScope } from "./contentChrome";
 import { config } from "../../../package.json";
 import { installStandaloneWindowTitlebar } from "./standaloneWindowTitlebar";
 import { HTML_NS } from "../../utils/domHelpers";
+import { pluginStylesheetHref } from "../../utils/pluginReload";
 import { createInlineSvgElement } from "./mermaidSvg";
+import { createSandboxedHtmlFrame } from "./htmlPreviewFrame";
+import { ZOOM_BUTTON_STEP } from "./wheelZoom";
+import { attachFigurePanZoom, inlineSvgNaturalSize } from "./figureViewer";
+import type { FigurePanel } from "../../shared/answerFigureRecipes";
+import { copyTextToClipboard } from "./clipboard";
+import { t } from "../../utils/i18n";
+import {
+  revealLocalPath,
+  revealLocalPathLabel,
+  savedToFolderLabel,
+} from "../../utils/revealLocalPath";
 
 type MermaidThemeKey = "light" | "dark";
 
@@ -21,55 +36,77 @@ export type StandaloneSvgPayload = {
   zoomTargetLabel?: string;
 };
 
+/** What a "Save as HTML" in the page window ended with. */
+export type HtmlSaveResult =
+  | { status: "saved"; path: string }
+  | { status: "cancelled" | "failed" };
+
+export type StandaloneViewerPayload =
+  | ({ kind: "svg" } & StandaloneSvgPayload)
+  | {
+      kind: "image";
+      src: string;
+      panels?: FigurePanel[];
+      title?: string;
+      alt?: string;
+      /** Shown as the window title and as a line under the picture. */
+      caption?: string;
+      themeKey?: MermaidThemeKey;
+      /**
+       * Adds buttons to the toolbar before the close button. They must build
+       * with the target document they are given.
+       */
+      appendActions?: (parent: HTMLElement, targetDoc: Document) => void;
+    }
+  | {
+      kind: "html";
+      source: string;
+      title?: string;
+      themeKey?: MermaidThemeKey;
+      /**
+       * Writes the page to a file the user picks. The dialog opens over the
+       * window whose document it is given. Without it there is no Save button.
+       */
+      saveAsHtml?: (targetDoc: Document) => Promise<HtmlSaveResult>;
+    }
+  | {
+      kind: "markdown";
+      markdown: string;
+      title?: string;
+      /** Names the content in the toolbar and Close button. */
+      contentLabel?: string;
+      themeKey?: MermaidThemeKey;
+      /** Draws into the target; it must use the target's own document. */
+      renderMarkdown: (target: HTMLElement, markdown: string) => void;
+    };
+
+type ViewerContent = {
+  /** What the toolbar shows before the close button. */
+  buttons: HTMLElement[];
+  body: HTMLElement;
+  /** Runs once the window is laid out and the stylesheet is in. */
+  afterMount?: (css: HTMLLinkElement) => void;
+};
+
+/** How long Copy and Save stay green (or red) after they ran. */
+const ACTION_STATE_RESET_MS = 1600;
+
 const MERMAID_WINDOW_MIN_WIDTH_PX = 640;
 const MERMAID_WINDOW_MIN_HEIGHT_PX = 420;
-const MERMAID_WINDOW_ZOOM_MIN = 0.5;
-const MERMAID_WINDOW_ZOOM_MAX = 4;
-const MERMAID_WINDOW_ZOOM_STEP = 0.25;
-const MERMAID_WINDOW_WHEEL_ZOOM_DELTA_MAX = 24;
-const MERMAID_WINDOW_WHEEL_ZOOM_SENSITIVITY = 0.002;
 const MERMAID_WINDOW_ROOT_ID = "llmforzotero-standalone-mermaid-root";
 const MERMAID_WINDOW_FEATURES =
   "chrome,extrachrome,menubar,resizable,scrollbars,status,centerscreen,dialog=no,dependent=no";
 
+const DEFAULT_TITLES: Record<StandaloneViewerPayload["kind"], string> = {
+  svg: "SVG Preview",
+  image: "Picture",
+  html: "Web page",
+  markdown: "Markdown note",
+};
+
 type OpenDialogWindow = Window & {
   openDialog?: (...args: unknown[]) => Window | null;
 };
-
-function clampZoom(scale: number): number {
-  return Math.min(
-    MERMAID_WINDOW_ZOOM_MAX,
-    Math.max(MERMAID_WINDOW_ZOOM_MIN, scale),
-  );
-}
-
-function getWheelZoomScale(scale: number, deltaY: number): number {
-  const boundedDelta = Math.min(
-    MERMAID_WINDOW_WHEEL_ZOOM_DELTA_MAX,
-    Math.max(-MERMAID_WINDOW_WHEEL_ZOOM_DELTA_MAX, deltaY),
-  );
-  return (
-    scale * Math.exp(-boundedDelta * MERMAID_WINDOW_WHEEL_ZOOM_SENSITIVITY)
-  );
-}
-
-function formatZoom(scale: number): string {
-  return `${Math.round(scale * 100)}%`;
-}
-
-function parsePixelValue(value: string): number {
-  const parsed = Number.parseFloat(value);
-  return Number.isFinite(parsed) ? parsed : 0;
-}
-
-function getViewportContentWidth(win: Window, viewport: HTMLElement): number {
-  const computed = win.getComputedStyle(viewport);
-  const horizontalPadding = computed
-    ? parsePixelValue(computed.paddingLeft) +
-      parsePixelValue(computed.paddingRight)
-    : 0;
-  return Math.max(1, viewport.clientWidth - horizontalPadding);
-}
 
 function createButton(
   doc: Document,
@@ -85,44 +122,270 @@ function createButton(
   return button;
 }
 
-function syncThemeVariables(sourceDoc: Document, targetDoc: Document): void {
-  const sourceWin = sourceDoc.defaultView;
-  if (!sourceWin) return;
-  const computed = sourceWin.getComputedStyle(sourceDoc.documentElement);
-  if (!computed) return;
-  const vars = [
-    "--fill-primary",
-    "--fill-secondary",
-    "--fill-tertiary",
-    "--stroke-secondary",
-    "--material-background",
-    "--material-sidepane",
-    "--color-accent",
-  ];
-  const decls = vars
-    .map((name) => {
-      const value = computed.getPropertyValue(name).trim();
-      return value ? `${name}: ${value};` : "";
-    })
-    .filter(Boolean)
-    .join("\n  ");
-  if (!decls) return;
-  const style = targetDoc.createElementNS(HTML_NS, "style") as HTMLStyleElement;
-  style.textContent = `:root {\n  ${decls}\n}`;
-  targetDoc.documentElement?.prepend(style);
+/**
+ * Pan and zoom for the svg and image kinds, the same as the old figure view:
+ * wheel or pinch zooms around the pointer, a drag moves, a double click fits.
+ * The toolbar shows − percent + fit.
+ */
+function buildZoomContent(
+  doc: Document,
+  targetWin: Window,
+  root: HTMLElement,
+  media: HTMLElement | SVGElement,
+  zoomTargetLabel: string,
+  extras: {
+    caption?: string;
+    actions?: HTMLElement[];
+    panels?: FigurePanel[];
+  } = {},
+): ViewerContent {
+  const zoomOut = createButton(doc, "−", `Zoom out ${zoomTargetLabel}`);
+  const zoomIn = createButton(doc, "+", `Zoom in ${zoomTargetLabel}`);
+  const fit = createButton(doc, "⛶", `Fit ${zoomTargetLabel} to window`);
+  const percent = doc.createElementNS(HTML_NS, "span") as HTMLSpanElement;
+  percent.className = "llm-figure-viewer-percent llm-mermaid-window-percent";
+
+  const viewport = doc.createElementNS(HTML_NS, "div") as HTMLDivElement;
+  viewport.className = "llm-mermaid-window-viewport";
+  const stage = doc.createElementNS(HTML_NS, "div") as HTMLDivElement;
+  stage.className = "llm-mermaid-window-stage";
+  if (extras.caption) stage.classList.add("llm-mermaid-window-stage-captioned");
+  stage.appendChild(media);
+  viewport.appendChild(stage);
+  if (extras.caption) {
+    const caption = doc.createElementNS(HTML_NS, "div") as HTMLDivElement;
+    caption.className = "llm-mermaid-window-caption";
+    caption.textContent = extras.caption;
+    viewport.appendChild(caption);
+  }
+
+  const isImage = media.localName.toLowerCase() === "img";
+  const panZoom = attachFigurePanZoom({
+    stage,
+    image: media,
+    panels: extras.panels,
+    naturalSize: isImage
+      ? undefined
+      : () => inlineSvgNaturalSize(media as SVGElement),
+    stateRoot: root,
+    percent,
+  });
+  stage.addEventListener("dblclick", () => panZoom.fit());
+  zoomOut.addEventListener("click", () =>
+    panZoom.zoomTo(panZoom.scale() - ZOOM_BUTTON_STEP),
+  );
+  zoomIn.addEventListener("click", () =>
+    panZoom.zoomTo(panZoom.scale() + ZOOM_BUTTON_STEP),
+  );
+  fit.addEventListener("click", () => panZoom.fit());
+  targetWin.addEventListener("resize", () => panZoom.relayout());
+
+  return {
+    buttons: [zoomOut, percent, zoomIn, fit, ...(extras.actions || [])],
+    body: viewport,
+    afterMount: (css) => {
+      css.addEventListener("load", () => panZoom.relayout(), { once: true });
+      panZoom.relayout();
+      targetWin.requestAnimationFrame?.(() => panZoom.relayout());
+    },
+  };
 }
 
-function initializeStandaloneSvgWindow(
+/** A round toolbar button drawn with one of the figure action icons. */
+function createIconButton(
+  doc: Document,
+  iconClass: string,
+  label: string,
+): HTMLButtonElement {
+  const button = doc.createElementNS(HTML_NS, "button") as HTMLButtonElement;
+  button.type = "button";
+  button.className = `llm-generated-image-action ${iconClass}`;
+  button.setAttribute("aria-label", label);
+  return button;
+}
+
+/** Green after it worked, red after it failed, then back to plain. */
+function flashActionState(
+  targetWin: Window,
+  button: HTMLElement,
+  state: "done" | "failed",
+): void {
+  button.dataset.actionState = state;
+  targetWin.setTimeout(() => {
+    delete button.dataset.actionState;
+  }, ACTION_STATE_RESET_MS);
+}
+
+/**
+ * The web page kind: the page itself, with Show code, Copy HTML and Save as
+ * HTML in the toolbar, as in the chat's hover bar. Show code hides the page
+ * without reloading it, so what the page has drawn stays. After a save, the
+ * line at the bottom names the folder and can show the file.
+ */
+function buildHtmlPageContent(
+  doc: Document,
+  targetWin: Window,
+  root: HTMLElement,
+  payload: Extract<StandaloneViewerPayload, { kind: "html" }>,
+  themeKey: MermaidThemeKey,
+): ViewerContent {
+  const frame = createSandboxedHtmlFrame(
+    doc,
+    payload.source,
+    "llm-viewer-window-frame",
+    themeKey,
+  );
+  const code = doc.createElementNS(HTML_NS, "pre") as HTMLPreElement;
+  code.className = "llm-viewer-window-code";
+  code.textContent = payload.source;
+  code.hidden = true;
+  const body = doc.createElementNS(HTML_NS, "div") as HTMLDivElement;
+  body.className = "llm-viewer-window-page";
+  body.append(frame, code);
+
+  const showCode = createIconButton(
+    doc,
+    "llm-viewer-window-action-source",
+    t("Show code"),
+  );
+  const setCodeShown = (shown: boolean) => {
+    code.hidden = !shown;
+    frame.hidden = shown;
+    const label = shown ? t("Hide code") : t("Show code");
+    showCode.setAttribute("aria-label", label);
+    showCode.setAttribute("aria-pressed", shown ? "true" : "false");
+  };
+  setCodeShown(false);
+  showCode.addEventListener("click", () => setCodeShown(code.hidden));
+
+  const copy = createIconButton(
+    doc,
+    "llm-generated-image-action-copy",
+    t("Copy HTML"),
+  );
+  copy.addEventListener("click", () => {
+    void copyTextToClipboard(copy, payload.source).then(
+      () => flashActionState(targetWin, copy, "done"),
+      () => flashActionState(targetWin, copy, "failed"),
+    );
+  });
+
+  const buttons: HTMLElement[] = [showCode, copy];
+  const saveAsHtml = payload.saveAsHtml;
+  if (saveAsHtml) {
+    const save = createIconButton(
+      doc,
+      "llm-generated-image-action-save",
+      t("Save as HTML"),
+    );
+    save.addEventListener("click", () => {
+      save.disabled = true;
+      void saveAsHtml(doc).then((result) => {
+        save.disabled = false;
+        if (result.status === "cancelled") return;
+        flashActionState(
+          targetWin,
+          save,
+          result.status === "saved" ? "done" : "failed",
+        );
+        if (result.status === "saved") showSavedCaption(doc, root, result.path);
+      });
+    });
+    buttons.push(save);
+  }
+  return { buttons, body };
+}
+
+/** "Saved to Downloads · Show in Finder" along the bottom of the window. */
+function showSavedCaption(doc: Document, root: HTMLElement, path: string) {
+  root.querySelector(":scope > .llm-mermaid-window-caption")?.remove();
+  const caption = doc.createElementNS(HTML_NS, "div") as HTMLDivElement;
+  caption.className = "llm-mermaid-window-caption";
+  caption.textContent = `${savedToFolderLabel(path)} · `;
+  const reveal = doc.createElementNS(HTML_NS, "button") as HTMLButtonElement;
+  reveal.type = "button";
+  reveal.className = "llm-mermaid-window-caption-link";
+  reveal.textContent = revealLocalPathLabel();
+  reveal.addEventListener("click", () => void revealLocalPath(path));
+  caption.appendChild(reveal);
+  root.appendChild(caption);
+  root.classList.add("llm-viewer-window-captioned");
+}
+
+function buildViewerContent(
+  doc: Document,
+  targetWin: Window,
+  root: HTMLElement,
+  payload: StandaloneViewerPayload,
+  themeKey: MermaidThemeKey,
+): { content: ViewerContent; label: string } | null {
+  if (payload.kind === "svg") {
+    const zoomTargetLabel = payload.zoomTargetLabel || "SVG preview";
+    const svg = createInlineSvgElement(
+      doc,
+      payload.svgMarkup,
+      "llm-mermaid-window-media",
+      payload.ariaLabel || "SVG preview",
+    );
+    if (!svg) return null;
+    // Diagram SVGs carry an inline max-width that would stop the zoom.
+    svg.style.maxWidth = "none";
+    return {
+      content: buildZoomContent(doc, targetWin, root, svg, zoomTargetLabel),
+      label: zoomTargetLabel,
+    };
+  }
+  if (payload.kind === "image") {
+    const img = doc.createElementNS(HTML_NS, "img") as HTMLImageElement;
+    img.className = "llm-mermaid-window-media";
+    img.alt = payload.alt || payload.title || payload.caption || "";
+    img.src = payload.src;
+    const actionHost = doc.createElementNS(HTML_NS, "div") as HTMLDivElement;
+    payload.appendActions?.(actionHost, doc);
+    return {
+      content: buildZoomContent(doc, targetWin, root, img, "picture", {
+        caption: payload.caption,
+        panels: payload.panels,
+        actions: Array.from(actionHost.children) as HTMLElement[],
+      }),
+      label: "picture",
+    };
+  }
+  if (payload.kind === "html") {
+    return {
+      content: buildHtmlPageContent(doc, targetWin, root, payload, themeKey),
+      label: "page",
+    };
+  }
+  const scroller = doc.createElementNS(HTML_NS, "div") as HTMLDivElement;
+  scroller.className = "llm-viewer-window-document";
+  const article = doc.createElementNS(HTML_NS, "div") as HTMLDivElement;
+  article.className =
+    "llm-viewer-window-markdown llm-standalone-side-panel-item-rendered";
+  markStandaloneFlatScope(article);
+  scroller.appendChild(article);
+  payload.renderMarkdown(article, payload.markdown);
+  return {
+    content: { buttons: [], body: scroller },
+    label: payload.contentLabel || "note",
+  };
+}
+
+function initializeStandaloneViewerWindow(
   sourceDoc: Document,
   targetWin: Window,
-  payload: StandaloneSvgPayload,
+  payload: StandaloneViewerPayload,
 ): boolean {
   if (targetWin.closed) return false;
   const doc = targetWin.document;
   const root = doc.getElementById(MERMAID_WINDOW_ROOT_ID) as HTMLElement | null;
   if (!root) return false;
 
-  doc.title = payload.title || "SVG Preview";
+  const themeKey = payload.themeKey || getPreviewThemeKey(sourceDoc);
+  doc.title =
+    payload.title ||
+    (payload.kind === "image" && payload.caption) ||
+    DEFAULT_TITLES[payload.kind];
   doc.documentElement?.setAttribute(
     "minwidth",
     `${MERMAID_WINDOW_MIN_WIDTH_PX}`,
@@ -131,102 +394,48 @@ function initializeStandaloneSvgWindow(
     "minheight",
     `${MERMAID_WINDOW_MIN_HEIGHT_PX}`,
   );
-  syncThemeVariables(sourceDoc, doc);
+  installSourceTheme(sourceDoc, doc);
 
   const css = doc.createElementNS(HTML_NS, "link") as HTMLLinkElement;
   css.rel = "stylesheet";
   css.type = "text/css";
-  css.href = `chrome://${config.addonRef}/content/zoteroPane.css`;
+  css.href = pluginStylesheetHref("zoteroPane.css");
   doc.documentElement?.appendChild(css);
+  if (payload.kind === "markdown") {
+    const katex = doc.createElementNS(HTML_NS, "link") as HTMLLinkElement;
+    katex.rel = "stylesheet";
+    katex.href = pluginStylesheetHref("vendor/katex/katex.min.css");
+    doc.documentElement?.appendChild(katex);
+  }
 
   root.className = [
     "llm-mermaid-window-root",
-    payload.themeKey === "dark"
-      ? "llm-mermaid-theme-dark"
-      : "llm-mermaid-theme-light",
+    themeKey === "dark" ? "llm-mermaid-theme-dark" : "llm-mermaid-theme-light",
+    `llm-viewer-window-${payload.kind}`,
   ].join(" ");
-  root.dataset.llmMermaidTheme = payload.themeKey;
+  root.dataset.llmMermaidTheme = themeKey;
+
+  const built = buildViewerContent(doc, targetWin, root, payload, themeKey);
+  if (!built) return false;
+  const { content, label } = built;
 
   const toolbar = doc.createElementNS(HTML_NS, "div") as HTMLDivElement;
   toolbar.className = "llm-mermaid-window-toolbar";
   toolbar.setAttribute("role", "toolbar");
   toolbar.setAttribute(
     "aria-label",
-    payload.toolbarLabel || "SVG preview controls",
+    (payload.kind === "svg" && payload.toolbarLabel) ||
+      `${label} window controls`,
   );
+  const close = createButton(doc, "×", `Close ${label} window`);
+  toolbar.append(...content.buttons, close);
 
-  const zoomTargetLabel = payload.zoomTargetLabel || "SVG preview";
-  const zoomOut = createButton(doc, "−", `Zoom out ${zoomTargetLabel}`);
-  const zoomIn = createButton(doc, "+", `Zoom in ${zoomTargetLabel}`);
-  const fit = createButton(doc, "⛶", `Fit ${zoomTargetLabel} to window`);
-  const close = createButton(doc, "×", `Close ${zoomTargetLabel} window`);
-  toolbar.append(zoomOut, zoomIn, fit, close);
-
-  const viewport = doc.createElementNS(HTML_NS, "div") as HTMLDivElement;
-  viewport.className = "llm-mermaid-window-viewport";
-
-  const stage = doc.createElementNS(HTML_NS, "div") as HTMLDivElement;
-  stage.className = "llm-mermaid-window-stage";
-
-  const svg = createInlineSvgElement(
-    doc,
-    payload.svgMarkup,
-    "llm-mermaid-window-svg",
-    payload.ariaLabel || "SVG preview",
-  );
-  if (!svg) return false;
-  stage.appendChild(svg);
-  viewport.appendChild(stage);
-  root.replaceChildren(toolbar, viewport);
+  root.replaceChildren(toolbar, content.body);
   // Inside the root, so the strip inherits the canvas surface colour.
   installStandaloneWindowTitlebar(doc, root);
 
-  let scale = 1;
-  let baseFitWidth = 0;
-  const getBaseFitWidth = () => {
-    const nextWidth = getViewportContentWidth(targetWin, viewport);
-    if (nextWidth > 0) baseFitWidth = nextWidth;
-    return baseFitWidth || 1;
-  };
-  const applyZoom = (nextScale: number) => {
-    const previousWidth = stage.scrollWidth || stage.clientWidth || 1;
-    const centerX = viewport.scrollLeft + viewport.clientWidth / 2;
-    const centerRatio = previousWidth > 0 ? centerX / previousWidth : 0.5;
-    scale = clampZoom(nextScale);
-    const baseWidth = getBaseFitWidth();
-    const displayWidth = Math.max(1, Math.round(baseWidth * scale));
-    const stageWidth = Math.max(baseWidth, displayWidth);
-    stage.style.width = `${stageWidth}px`;
-    svg.style.width = `${displayWidth}px`;
-    root.dataset.mermaidZoom = formatZoom(scale);
-    zoomOut.disabled = scale <= MERMAID_WINDOW_ZOOM_MIN;
-    zoomIn.disabled = scale >= MERMAID_WINDOW_ZOOM_MAX;
-    targetWin.requestAnimationFrame?.(() => {
-      viewport.scrollLeft = Math.max(
-        0,
-        Math.round(stage.scrollWidth * centerRatio - viewport.clientWidth / 2),
-      );
-    });
-  };
   const closeWindow = () => targetWin.close();
-
-  zoomOut.addEventListener("click", () =>
-    applyZoom(scale - MERMAID_WINDOW_ZOOM_STEP),
-  );
-  zoomIn.addEventListener("click", () =>
-    applyZoom(scale + MERMAID_WINDOW_ZOOM_STEP),
-  );
-  fit.addEventListener("click", () => {
-    applyZoom(1);
-    viewport.scrollTop = 0;
-    viewport.scrollLeft = 0;
-  });
   close.addEventListener("click", closeWindow);
-  viewport.addEventListener("wheel", (event: WheelEvent) => {
-    if (!event.metaKey && !event.ctrlKey) return;
-    event.preventDefault();
-    applyZoom(getWheelZoomScale(scale, event.deltaY));
-  });
   doc.addEventListener("keydown", (event: KeyboardEvent) => {
     if (event.key === "Escape") {
       closeWindow();
@@ -238,17 +447,18 @@ function initializeStandaloneSvgWindow(
       closeWindow();
     }
   });
-  css.addEventListener("load", () => applyZoom(scale), { once: true });
-  targetWin.addEventListener("resize", () => applyZoom(scale));
-
-  applyZoom(1);
-  targetWin.requestAnimationFrame?.(() => applyZoom(scale));
+  content.afterMount?.(css);
   return true;
 }
 
-export function openStandaloneSvgWindow(
+/**
+ * The one full-view window for what the chat makes: a diagram, an SVG, a web
+ * page, a Markdown note or a picture. Returns false when the host cannot open
+ * a dialog, so the caller can fall back.
+ */
+export function openStandaloneViewerWindow(
   doc: Document,
-  payload: StandaloneSvgPayload,
+  payload: StandaloneViewerPayload,
 ): boolean {
   const opener = doc.defaultView as OpenDialogWindow | null;
   const openDialog = opener?.openDialog;
@@ -257,7 +467,7 @@ export function openStandaloneSvgWindow(
   const newWin = openDialog.call(
     opener,
     `chrome://${config.addonRef}/content/standaloneMermaid.xhtml`,
-    `llmforzotero-standalone-svg-${Date.now()}`,
+    `llmforzotero-standalone-${payload.kind}-${Date.now()}`,
     MERMAID_WINDOW_FEATURES,
   ) as Window | null;
   if (!newWin) return false;
@@ -266,7 +476,7 @@ export function openStandaloneSvgWindow(
   let initialized = false;
   const tryInitialize = () => {
     if (initialized || newWin.closed) return;
-    if (initializeStandaloneSvgWindow(doc, newWin, payload)) {
+    if (initializeStandaloneViewerWindow(doc, newWin, payload)) {
       initialized = true;
       return;
     }
@@ -278,6 +488,13 @@ export function openStandaloneSvgWindow(
   newWin.addEventListener("load", tryInitialize, { once: true });
   newWin.setTimeout(tryInitialize, 0);
   return true;
+}
+
+export function openStandaloneSvgWindow(
+  doc: Document,
+  payload: StandaloneSvgPayload,
+): boolean {
+  return openStandaloneViewerWindow(doc, { kind: "svg", ...payload });
 }
 
 export function openStandaloneMermaidWindow(

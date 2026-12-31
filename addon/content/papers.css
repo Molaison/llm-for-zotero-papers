@@ -1,0 +1,998 @@
+.llm-panel {
+  --bui-surface: var(--llm-slate1, Canvas);
+  --bui-field: var(--llm-slate2, Canvas);
+  --bui-inset: var(--llm-slate3);
+  --bui-hover: var(--llm-slate4);
+  --bui-line: var(--llm-slate6);
+  --bui-line-strong: var(--llm-slate8);
+  --bui-ink: var(--llm-slate12);
+  --bui-ink-2: var(--llm-slate11);
+  --bui-accent-tint: var(--llm-indigo3);
+  --bui-accent-ink: var(--llm-indigo11);
+  --bui-radius-card: 10px;
+  --bui-radius-chip: 6px;
+  --bui-radius-control: 6px;
+  --llm-ui-control-height: 28px;
+  --llm-ui-space-1: 4px;
+  --llm-text-small: 12px;
+  --llm-text-control: 13px;
+  --llm-text-body: 14px;
+  --llm-ui-border: var(--bui-line);
+  --llm-ui-muted: var(--bui-ink-2);
+}
+/* Research context: comment first, source second, one focused detail. */
+.llm-annotation-drawer {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  box-sizing: border-box;
+  margin: 0;
+  border: none;
+  border-radius: 0;
+  background: var(--bui-surface);
+  color: var(--bui-ink);
+  font: inherit;
+  overflow: hidden;
+  flex: 1 1 0;
+}
+.llm-annotation-summary {
+  display: none;
+}
+.llm-actions-left > .llm-annotation-toggle {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 34px;
+  min-width: 34px;
+  margin: 0;
+  padding: 4px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--llm-slate11);
+  font: inherit;
+  cursor: pointer;
+}
+.llm-toolbar-icon::before {
+  content: "";
+  display: block;
+  flex: 0 0 18px;
+  width: 18px;
+  height: 18px;
+  background: currentColor;
+  mask: url("icons/action-note.svg") center / contain no-repeat;
+}
+.llm-source-toggle::before {
+  mask-image: url("icons/action-paper.svg");
+}
+.llm-paper-bar {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  padding: 0;
+  background: transparent;
+  border: none;
+}
+.llm-paper-bar[hidden] {
+  display: none;
+}
+.llm-source-control {
+  position: static;
+  min-width: 0;
+  max-width: 100%;
+  border-radius: var(--bui-radius-control);
+}
+.llm-paper-heading {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 400;
+}
+.llm-paper-mode {
+  margin-inline-start: auto;
+  color: var(--bui-ink-2);
+  font-size: var(--llm-text-small);
+}
+.llm-source-shortcut::before {
+  mask-image: url("icons/action-paper.svg");
+}
+.llm-actions .llm-source-shortcut {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  min-width: 34px;
+  height: 34px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--llm-slate11);
+}
+#llm-source-shortcut {
+  display: none;
+}
+.llm-source-control[hidden] {
+  display: none;
+}
+.llm-source-toggle:hover {
+  background: var(--bui-hover);
+}
+.llm-source-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  list-style: none;
+  min-height: 32px;
+  padding: 4px 8px;
+  color: var(--bui-ink-2);
+  cursor: pointer;
+  font-size: var(--llm-text-small);
+  border-radius: var(--bui-radius-control);
+  background: var(--bui-field);
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 260px;
+}
+.llm-source-control[open] > .llm-source-toggle {
+  background: var(--bui-accent-tint);
+  color: var(--bui-accent-ink);
+}
+.llm-source-body {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  box-sizing: border-box;
+  width: min(320px, 100%);
+  max-width: 100%;
+  max-height: 40vh;
+  overflow: auto;
+  padding: 8px;
+  border: 0.5px solid var(--bui-line-strong);
+  border-radius: var(--bui-radius-card);
+  background: var(--bui-surface);
+  box-shadow: var(--bui-shadow-overlay);
+}
+#llm-source-control #llm-paper-context-preview,
+#llm-source-control .llm-paper-context-chip {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+#llm-source-control .llm-paper-context-chip {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.llm-source-paper-title {
+  margin: 0;
+  min-width: 0;
+  max-width: 100%;
+  color: var(--bui-ink);
+  font-size: var(--llm-text-control);
+  font-weight: 500;
+  line-height: 1.5;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.llm-source-paper-title:empty {
+  display: none;
+}
+
+.llm-source-toggle:focus-visible,
+.llm-status-toggle:focus-visible {
+  outline: 2px solid var(--llm-indigo8);
+  outline-offset: -1px;
+}
+.llm-annotation-toggle:hover {
+  background: var(--bui-hover);
+}
+.llm-annotation-toggle[aria-expanded="true"] {
+  border-radius: var(--bui-radius-control);
+  background: var(--bui-accent-tint);
+  color: var(--bui-accent-ink);
+}
+.llm-annotation-drawer-content {
+  /* Anchor to the workspace-sized drawer rather than Gecko's disclosure
+     content wrapper, which can report a shorter percentage height. */
+  position: absolute;
+  inset: 0;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  gap: 0;
+}
+/* Zotero's fixed native button height must not clip multi-line rows or PNGs. */
+.llm-annotation-drawer button {
+  height: auto;
+  box-sizing: border-box;
+}
+.llm-annotation-drawer p,
+.llm-annotation-answers p {
+  margin: 4px 0;
+}
+.llm-annotation-help,
+.llm-annotation-meta,
+.llm-annotation-status {
+  color: var(--llm-ui-muted);
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+.llm-annotation-meta {
+  font-weight: 400;
+  font-size: var(--llm-text-small);
+}
+.llm-annotation-status:empty {
+  display: none;
+}
+.llm-annotation-status[data-kind="error"],
+.llm-annotation-error {
+  color: var(--llm-status-error-text);
+  overflow-wrap: anywhere;
+}
+.llm-annotation-status[data-kind="busy"] {
+  font-weight: 600;
+}
+.llm-annotation-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--llm-ui-space-1);
+  align-items: center;
+}
+.llm-annotation-button,
+.llm-annotation-filter {
+  font: inherit;
+  line-height: 1.5;
+  color: var(--bui-ink);
+  background: var(--bui-surface);
+  border: 0.5px solid var(--bui-line-strong);
+  border-radius: var(--bui-radius-control);
+  padding: 4px 8px;
+  margin: 0;
+  max-width: 100%;
+  min-width: 0;
+  min-height: var(--llm-ui-control-height);
+  white-space: normal;
+}
+.llm-annotation-button {
+  cursor: pointer;
+}
+.llm-annotation-button:hover:not(:disabled) {
+  background: var(--bui-hover);
+}
+
+#llm-annotation-preview:not(:disabled) {
+  border-color: transparent;
+  background: var(--bui-ink);
+  color: var(--bui-surface);
+}
+
+#llm-annotation-preview:hover:not(:disabled) {
+  background: var(--bui-ink-2);
+}
+.llm-annotation-list {
+  min-width: 0;
+}
+.llm-annotation-row {
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr);
+  gap: 0 8px;
+  padding: 12px 6px;
+  border-bottom: 0.5px solid var(--llm-slate6);
+  align-items: start;
+  border-bottom-color: var(--bui-line);
+  border-radius: var(--bui-radius-control);
+}
+.llm-annotation-row > input {
+  margin: 12px 0 0;
+  align-self: start;
+  accent-color: var(--bui-accent-ink);
+}
+.llm-annotation-row[data-selected="true"] {
+  background: var(--bui-accent-tint);
+}
+.llm-annotation-row-focus {
+  display: grid;
+  gap: var(--llm-ui-space-1);
+  text-align: start;
+  font: inherit;
+  line-height: 1.5;
+  color: inherit;
+  background: transparent;
+  border: 0.5px solid transparent;
+  border-radius: var(--bui-radius-chip);
+  padding: var(--llm-ui-space-1);
+  margin: 0;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+.llm-annotation-row-focus > .llm-annotation-state {
+  font-size: var(--llm-text-small);
+  color: var(--bui-ink-2);
+  background: var(--bui-field);
+  padding: 0 5px;
+  border-radius: var(--bui-radius-chip);
+}
+.llm-annotation-row-focus:hover {
+  background: var(--bui-hover);
+}
+.llm-annotation-row-focus[aria-expanded="true"] {
+  border-color: var(--bui-accent-ink);
+}
+.llm-annotation-row-comment {
+  grid-column: 1;
+  white-space: pre-wrap;
+  font-size: var(--llm-text-control);
+  font-weight: 600;
+}
+.llm-annotation-row-focus > .llm-annotation-meta {
+  display: none;
+}
+.llm-annotation-row-focus > .llm-annotation-state {
+  grid-column: 2;
+  grid-row: 1;
+  align-self: start;
+}
+.llm-annotation-state {
+  position: relative;
+  color: var(--llm-ui-muted);
+  overflow-wrap: anywhere;
+}
+/* The icon's accessible label is also visible to pointer and keyboard readers. */
+.llm-annotation-state::after {
+  content: attr(aria-label);
+  display: none;
+  position: absolute;
+  z-index: 41;
+  bottom: calc(100% + 8px);
+  inset-inline-start: 0;
+  width: max-content;
+  max-width: min(320px, 80vw);
+  padding: 8px;
+  border: 0.5px solid var(--bui-line-strong);
+  border-radius: var(--bui-radius-control);
+  background: var(--bui-surface);
+  color: var(--bui-ink);
+  font-size: var(--llm-text-small);
+  font-weight: normal;
+  line-height: 1.5;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+  box-shadow: var(--bui-shadow-overlay);
+}
+.llm-annotation-state:hover::after,
+.llm-annotation-state:focus::after,
+.llm-annotation-row-focus:hover > .llm-annotation-state::after,
+.llm-annotation-row-focus:focus > .llm-annotation-state::after {
+  display: block;
+}
+.llm-annotation-row-focus > .llm-annotation-state::after {
+  inset-inline-start: auto;
+  inset-inline-end: 0;
+}
+.llm-annotation-state:focus-visible {
+  outline: 2px solid var(--llm-indigo8);
+  outline-offset: 2px;
+}
+.llm-annotation-state[data-state="invalid"],
+.llm-annotation-state[data-state="uncertain"] {
+  color: var(--llm-status-error-text);
+}
+.llm-annotation-detail {
+  min-width: 0;
+  min-height: 0;
+  flex: 1 1 0;
+  overflow: auto;
+  padding: 16px 22px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  display: block;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+.llm-annotation-detail[hidden] {
+  display: none;
+}
+.llm-annotation-quote {
+  margin: 0;
+  padding: 8px 10px;
+  border-inline-start: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--bui-inset);
+  border: 0.5px solid var(--bui-line);
+  border-radius: var(--bui-radius-card);
+  color: var(--bui-ink-2);
+}
+.llm-annotation-question {
+  font-weight: 600;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.llm-annotation-source {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  align-items: stretch;
+}
+.llm-annotation-source > select {
+  grid-column: 1 / -1;
+}
+.llm-annotation-image-button {
+  background: var(--bui-inset);
+  border: 0.5px solid var(--bui-line);
+  border-radius: var(--bui-radius-card);
+  padding: var(--llm-ui-space-1);
+  margin: 0;
+  cursor: zoom-in;
+  min-width: 0;
+  width: 100%;
+}
+.llm-annotation-image-button img {
+  width: 100%;
+  max-height: 180px;
+  object-fit: contain;
+  display: block;
+}
+.llm-annotation-image-button[aria-expanded="true"] {
+  grid-column: 1 / -1;
+  cursor: zoom-out;
+}
+.llm-annotation-image-button[aria-expanded="true"] img {
+  max-height: none;
+}
+.llm-annotation-source-context {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.llm-annotation-source-context p,
+.llm-annotation-context {
+  white-space: pre-wrap;
+  max-height: 16em;
+  overflow: auto;
+}
+.llm-annotation-history-image {
+  width: 100%;
+  max-height: 240px;
+  object-fit: contain;
+}
+.llm-annotation-history,
+.llm-annotation-raw {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.llm-annotation-history > summary,
+.llm-annotation-raw > summary,
+.llm-annotation-source-context > summary {
+  cursor: pointer;
+  padding: 4px 0;
+  color: var(--bui-ink-2);
+}
+.llm-annotation-batch {
+  border-top: 0.5px solid var(--llm-ui-border);
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top-color: var(--bui-line);
+}
+.llm-annotation-answer {
+  margin-block: 12px;
+  padding-block: 0;
+  border-bottom: none;
+}
+.llm-annotation-answer-source > summary {
+  cursor: pointer;
+}
+.llm-annotation-answer-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: var(--llm-message-line-height, 1.5);
+}
+.llm-annotation-raw > summary,
+.llm-message-time > summary {
+  list-style: none;
+  cursor: pointer;
+  width: fit-content;
+}
+.llm-annotation-state {
+  display: inline-block;
+  margin: 4px 0;
+  cursor: help;
+}
+.llm-annotation-answer-controls {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-block: 4px;
+}
+.llm-annotation-answer-controls > .llm-annotation-state {
+  flex: none;
+  display: grid;
+  place-items: center;
+  min-width: 28px;
+  min-height: 28px;
+  margin: 0;
+}
+.llm-annotation-answer-controls > .llm-annotation-raw {
+  flex: 1;
+}
+.llm-annotation-answer-controls .llm-annotation-raw > summary {
+  display: grid;
+  place-items: center;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+}
+.llm-annotation-raw pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 16em;
+  overflow: auto;
+  font-size: inherit;
+}
+.llm-annotation-selection-summary {
+  font: inherit;
+  color: var(--llm-ui-muted);
+  overflow-wrap: anywhere;
+  min-width: 0;
+  padding: 0;
+  font-size: var(--llm-text-small);
+}
+.llm-annotation-selection-summary[hidden] {
+  display: none;
+}
+@container (max-width: 480px) {
+  .llm-annotation-source {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .llm-annotation-image-button {
+    max-width: 100%;
+  }
+  .llm-annotation-toolbar > * {
+    flex: 1 1 auto;
+  }
+}
+
+/* Only the expanded annotation workflow borrows space from the chat. The
+   stacked native host has auto height, so its actual viewport supplies the
+   budget; shrinking previews, never the compose controls, handles short panes. */
+/* Pro: one body viewport, persistent composer; no stacked annotation drawer. */
+.llm-panel[data-reading-workspace="true"] {
+  container-type: inline-size;
+  height: var(--llm-workspace-height);
+  max-height: var(--llm-workspace-height);
+  min-height: 0;
+  padding: 0;
+  gap: 0;
+}
+.llm-reading-workspace {
+  display: flex;
+  flex: 1 1 0;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  position: relative;
+}
+.llm-reading-workspace > .llm-chat-shell {
+  flex: 1 1 0;
+  height: 100%;
+  min-height: 0;
+  max-height: 100%;
+  resize: none;
+}
+.llm-reading-workspace > .llm-chat-shell[hidden],
+.llm-annotation-drawer:not([open]),
+.llm-annotation-drawer [hidden] {
+  display: none;
+}
+.llm-panel[data-reading-workspace="true"] > .llm-input-section {
+  flex: 0 0 auto;
+  padding: 0 14px 14px;
+  min-height: 0;
+}
+.llm-annotation-view-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 16px 18px 10px;
+  flex: 0 0 auto;
+  background: var(--bui-surface);
+}
+.llm-annotation-view-title {
+  margin: 0;
+  font-size: var(--llm-text-body);
+  font-weight: 600;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.llm-annotation-count {
+  color: var(--bui-ink-2);
+  font-size: var(--llm-text-small);
+  background: var(--bui-field);
+  padding: 1px 6px;
+  border-radius: var(--bui-radius-chip);
+  font-variant-numeric: tabular-nums;
+}
+.llm-annotation-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-inline-start: auto;
+  flex: none;
+}
+.llm-annotation-drawer .llm-annotation-status {
+  margin: 0;
+  padding: 0 22px 8px;
+}
+.llm-annotation-drawer .llm-annotation-nav {
+  min-height: 34px;
+  min-width: 34px;
+  padding: 4px 8px;
+  border: none;
+  background: transparent;
+  color: var(--bui-ink-2);
+  font: inherit;
+  font-size: var(--llm-text-small);
+  border-radius: var(--bui-radius-control);
+}
+.llm-annotation-nav:hover {
+  background: var(--bui-hover);
+  color: var(--bui-ink);
+}
+.llm-annotation-list-view {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-height: 0;
+}
+.llm-annotation-list {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: auto;
+  padding: 0 16px 16px;
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
+}
+.llm-annotation-filters {
+  display: flex;
+  gap: 4px;
+  padding: 0 22px;
+  border-bottom: 0.5px solid var(--llm-slate6);
+  border-bottom-color: var(--bui-line);
+}
+.llm-annotation-drawer .llm-annotation-filter-tab {
+  min-height: 42px;
+  padding: 4px 8px;
+  border: none;
+  border-bottom: 0;
+  background: var(--bui-inset);
+  font: inherit;
+  font-size: var(--llm-text-small);
+  color: var(--bui-ink-2);
+  min-width: 0;
+  border-radius: var(--bui-radius-chip);
+}
+.llm-annotation-filter-tab[aria-pressed="true"] {
+  color: var(--bui-accent-ink);
+  border-bottom-color: var(--llm-slate12);
+  font-weight: 600;
+  background: var(--bui-accent-tint);
+}
+.llm-annotation-list-view > .llm-annotation-toolbar {
+  padding: 8px 22px;
+  gap: 8px;
+}
+.llm-annotation-chosen {
+  margin-inline-end: auto;
+  color: var(--bui-ink-2);
+  font-size: var(--llm-text-small);
+}
+.llm-annotation-drawer .llm-annotation-row-page {
+  grid-column: 2;
+  justify-self: start;
+  min-height: 28px;
+  padding: 0 4px;
+  background: var(--bui-inset);
+  border: none;
+  color: var(--bui-ink-2);
+  font: inherit;
+  font-size: var(--llm-text-small);
+  border-radius: var(--bui-radius-chip);
+}
+.llm-annotation-source-answer {
+  white-space: pre-wrap;
+  font-size: var(--llm-text-control);
+  line-height: 1.7;
+}
+.llm-annotation-source-answer h3 {
+  font-size: var(--llm-text-control);
+}
+.llm-annotation-identity {
+  margin: 12px 0;
+  font-size: var(--llm-text-small);
+  color: var(--bui-ink-2);
+}
+.llm-annotation-identity pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
+}
+.llm-annotation-drawer[data-view="source"] #llm-annotation-images {
+  display: none;
+}
+.llm-annotation-drawer[data-view="preview"] .llm-annotation-question,
+.llm-annotation-drawer[data-view="preview"]
+  .llm-annotation-detail
+  > .llm-annotation-meta,
+.llm-annotation-drawer[data-view="preview"] .llm-annotation-quote,
+.llm-annotation-drawer[data-view="preview"] .llm-annotation-identity,
+.llm-annotation-drawer[data-view="preview"] .llm-annotation-source-answer,
+.llm-annotation-drawer[data-view="preview"] #llm-annotation-focus-preview {
+  display: none;
+}
+.llm-annotation-drawer .llm-annotation-history {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: auto;
+  padding: 0 22px 20px;
+  scrollbar-gutter: stable;
+}
+.llm-annotation-history > summary[hidden] {
+  display: none;
+}
+.llm-annotation-drawer .llm-annotation-image-button {
+  width: 100%;
+  max-width: 100%;
+  padding: 0;
+  background: var(--bui-inset);
+}
+.llm-annotation-drawer .llm-annotation-image-button img {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: none;
+  object-fit: contain;
+}
+.llm-annotation-drawer .llm-annotation-image-button[aria-expanded="true"] {
+  overflow: auto;
+}
+.llm-annotation-drawer .llm-annotation-image-button[aria-expanded="true"] img {
+  width: 150%;
+  max-width: none;
+}
+.llm-annotation-history-image {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+.llm-annotation-drawer .llm-annotation-frame-caption {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 0;
+  max-height: 6em;
+  overflow: auto;
+}
+
+@container (max-width: 500px) {
+  .llm-reading-workspace .llm-messages {
+    padding: 20px 18px;
+  }
+  .llm-reading-workspace .llm-message-wrapper.user {
+    margin-inline-start: 16px;
+  }
+  .llm-annotation-view-header {
+    padding-inline: 14px;
+  }
+  .llm-annotation-detail {
+    padding-inline: 16px;
+  }
+  .llm-annotation-drawer .llm-annotation-status {
+    padding-inline: 16px;
+  }
+  .llm-panel[data-reading-workspace="true"] > .llm-input-section {
+    padding-inline: 10px;
+  }
+}
+
+.llm-panel .llm-actions-left > .llm-annotation-toggle {
+  display: inline-flex;
+  min-width: max-content;
+  gap: 3px;
+  align-items: center;
+  padding: 3px 6px;
+  background: var(--bui-inset);
+  border-radius: 6px;
+  color: var(--bui-ink);
+}
+.llm-panel .llm-actions-left > .llm-annotation-toggle[aria-expanded="true"] {
+  background: var(--bui-accent-tint);
+  color: var(--bui-accent-ink);
+}
+/* Validated chart controls use UI tokens; series/heatmap encodings remain data. */
+.llm-cpr-rich-chart {
+  margin: 12px 0;
+  padding: 12px;
+  max-width: 100%;
+  overflow: hidden;
+  box-sizing: border-box;
+  background: var(--bui-surface);
+  border: 0.5px solid var(--bui-line-strong);
+  border-radius: var(--bui-radius-window);
+}
+
+.llm-cpr-chart-header,
+.llm-cpr-chart-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.llm-cpr-chart-header {
+  margin-bottom: 8px;
+}
+
+.llm-cpr-chart-title {
+  display: block;
+  flex: 1 1 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--bui-ink);
+}
+
+.llm-cpr-rich-chart > .llm-cpr-chart-controls {
+  margin-block: 6px 8px;
+}
+
+.llm-cpr-chart-plot {
+  width: 100%;
+  overflow-x: auto;
+  border-radius: var(--bui-radius-control);
+  background: var(--bui-inset);
+}
+
+.llm-cpr-chart-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--llm-text-small);
+  overflow-wrap: anywhere;
+}
+.llm-cpr-chart-table th {
+  background: var(--bui-field);
+  color: var(--bui-ink);
+}
+.llm-cpr-chart-table :is(th, td) {
+  padding: 6px 8px;
+  text-align: start;
+  border-bottom: 0.5px solid var(--llm-slate6);
+  border-bottom-color: var(--bui-line);
+}
+.llm-cpr-chart-status {
+  font-size: var(--llm-text-small);
+  color: var(--bui-ink-2);
+  margin: 6px 0;
+  background: var(--bui-inset);
+  border-radius: var(--bui-radius-chip);
+  padding: 4px 8px;
+}
+.llm-cpr-chart-status:empty {
+  display: none;
+}
+.llm-cpr-chart-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: auto;
+  padding: 4px 8px;
+  font: inherit;
+  border: 0.5px solid var(--bui-line-strong);
+  border-radius: var(--bui-radius-chip);
+  background: var(--bui-surface);
+  color: var(--bui-ink-2);
+  cursor: pointer;
+}
+.llm-cpr-chart-control:hover {
+  background: var(--bui-hover);
+  color: var(--bui-ink);
+}
+.llm-cpr-chart-control[aria-pressed="true"],
+.llm-cpr-chart-control[aria-expanded="true"] {
+  background: var(--bui-accent-tint);
+  color: var(--bui-accent-ink);
+}
+.llm-cpr-chart-swatch {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  flex: 0 0 8px;
+  border-radius: 50%;
+}
+.llm-answer-more {
+  position: relative;
+}
+.llm-answer-more > summary {
+  display: grid;
+  place-items: center;
+  list-style: none;
+  width: 32px;
+  min-height: 32px;
+  cursor: pointer;
+  color: var(--bui-ink-2);
+  border-radius: var(--bui-radius-control);
+}
+.llm-answer-more-body {
+  position: fixed;
+  z-index: 1000;
+  display: none;
+  gap: 4px;
+  width: max-content;
+  max-width: min(300px, 70vw);
+  padding: 8px;
+  border: 0.5px solid var(--bui-line-strong);
+  border-radius: var(--bui-radius-card);
+  background: var(--bui-surface);
+  box-shadow: var(--bui-shadow-overlay);
+}
+.llm-answer-more:not([open]) > .llm-answer-more-body {
+  display: none;
+}
+.llm-answer-more-body > button {
+  display: block;
+  width: 100%;
+  height: auto;
+  min-height: 34px;
+  padding: 6px 8px;
+  text-align: start;
+  font: inherit;
+  font-size: var(--llm-text-small);
+  white-space: normal;
+  border-radius: var(--bui-radius-chip);
+}
+.llm-answer-more-body > button::before {
+  display: none;
+}
+.llm-answer-more-body > button:hover {
+  background: var(--bui-hover);
+}
+.llm-bubble.assistant.llm-answer-error {
+  padding: 16px;
+  box-sizing: border-box;
+  border: 0.5px solid var(--llm-red7);
+  border-radius: var(--bui-radius-window);
+  background: var(--llm-red2);
+}
+.llm-answer-error > .llm-answer-label {
+  color: var(--llm-red11);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.llm-answer-error > .llm-answer-label::before {
+  content: "!";
+  display: inline-grid;
+  place-items: center;
+  width: 1.25em;
+  height: 1.25em;
+  border: 0.5px solid var(--llm-red7);
+  border-radius: 50%;
+  flex: none;
+}

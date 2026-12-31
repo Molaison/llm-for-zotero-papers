@@ -93,10 +93,34 @@ async function optimizeImageDataUrl(
   }
 }
 
+/** A captured region: the picture and the box drawn, in `win`'s viewport. */
+type ScreenshotCapture = {
+  dataUrl: string;
+  rect: { left: number; top: number; width: number; height: number };
+};
+
+/** Every open window: Zotero's, the chat windows, Settings and the rest. */
+function openWindows(): Window[] {
+  const { wm } = Services as unknown as {
+    wm: {
+      getEnumerator(type: string | null): {
+        hasMoreElements(): boolean;
+        getNext(): Window;
+      };
+    };
+  };
+  const windows: Window[] = [];
+  const enumerator = wm.getEnumerator(null);
+  while (enumerator.hasMoreElements()) windows.push(enumerator.getNext());
+  return windows;
+}
+
 /**
  * Screenshot selection overlay for capturing regions from the PDF reader
  */
-async function captureScreenshotSelection(win: Window): Promise<string | null> {
+async function captureScreenshotSelection(
+  win: Window,
+): Promise<ScreenshotCapture | null> {
   return new Promise((resolve) => {
     const doc = win.document;
 
@@ -121,7 +145,7 @@ async function captureScreenshotSelection(win: Window): Promise<string | null> {
       height: "100vh",
       zIndex: "10000",
       cursor: "crosshair",
-      background: "color-mix(in srgb, var(--llm-slate12) 30%, transparent)",
+      background: "rgba(0, 0, 0, 0.3)",
     });
 
     // Instructions
@@ -131,11 +155,11 @@ async function captureScreenshotSelection(win: Window): Promise<string | null> {
       top: "20px",
       left: "50%",
       transform: "translateX(-50%)",
-      background: "var(--llm-slate12)",
-      color: "var(--llm-on-solid)",
+      background: "rgba(0, 0, 0, 0.8)",
+      color: "white",
       padding: "12px 20px",
-      borderRadius: "4px",
-      fontSize: "var(--llm-text-body)",
+      borderRadius: "8px",
+      fontSize: "14px",
       fontWeight: "500",
       zIndex: "10001",
       pointerEvents: "none",
@@ -153,12 +177,12 @@ async function captureScreenshotSelection(win: Window): Promise<string | null> {
       bottom: "20px",
       left: "50%",
       transform: "translateX(-50%)",
-      background: "var(--llm-red9)",
-      color: "var(--llm-on-solid)",
+      background: "#dc2626",
+      color: "white",
       border: "none",
       padding: "10px 24px",
-      borderRadius: "4px",
-      fontSize: "var(--llm-text-body)",
+      borderRadius: "8px",
+      fontSize: "14px",
       fontWeight: "500",
       cursor: "pointer",
       zIndex: "10001",
@@ -175,8 +199,8 @@ async function captureScreenshotSelection(win: Window): Promise<string | null> {
     const selection = doc.createElementNS(HTML_NS, "div") as HTMLDivElement;
     Object.assign(selection.style, {
       position: "absolute",
-      border: "0.5px dashed var(--llm-indigo8)",
-      background: "color-mix(in srgb, var(--llm-indigo5) 20%, transparent)",
+      border: "2px dashed #2563eb",
+      background: "rgba(37, 99, 235, 0.2)",
       pointerEvents: "none",
       display: "none",
     });
@@ -198,14 +222,22 @@ async function captureScreenshotSelection(win: Window): Promise<string | null> {
     let isReady = false;
     let resolved = false;
 
+    // The key goes to the window the user last clicked, which need not be the
+    // one the overlay is on: the chat window's button starts a capture on the
+    // Zotero window. So Escape is taken in every open window, before anything
+    // else there acts on it.
+    const keyWindows = openWindows();
+
     const cleanup = () => {
       if (overlay.parentNode) {
         overlay.remove();
       }
-      doc.removeEventListener("keydown", onKeyDown);
+      for (const keyWindow of keyWindows) {
+        keyWindow.removeEventListener("keydown", onKeyDown, true);
+      }
     };
 
-    const safeResolve = (value: string | null, reason: string) => {
+    const safeResolve = (value: ScreenshotCapture | null, reason: string) => {
       if (resolved) return;
       resolved = true;
       appLogger.debug(
@@ -219,13 +251,15 @@ async function captureScreenshotSelection(win: Window): Promise<string | null> {
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
-      appLogger.debug("Screenshot: Key pressed:", e.key);
-      if (e.key === "Escape") {
-        safeResolve(null, "Escape pressed");
-      }
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      safeResolve(null, "Escape pressed");
     };
 
-    doc.addEventListener("keydown", onKeyDown);
+    for (const keyWindow of keyWindows) {
+      keyWindow.addEventListener("keydown", onKeyDown, true);
+    }
 
     cancelBtn.addEventListener("click", (e: MouseEvent) => {
       appLogger.debug("Screenshot: Cancel button clicked");
@@ -323,7 +357,10 @@ async function captureScreenshotSelection(win: Window): Promise<string | null> {
 
       try {
         const dataUrl = await captureRegion(win, left, top, width, height);
-        safeResolve(dataUrl, "Capture complete");
+        safeResolve(
+          dataUrl ? { dataUrl, rect: { left, top, width, height } } : null,
+          "Capture complete",
+        );
       } catch (err) {
         appLogger.warn("Screenshot capture failed:", err);
         safeResolve(null, "Capture error");
@@ -438,3 +475,4 @@ async function captureRegion(
 }
 
 export { optimizeImageDataUrl, captureScreenshotSelection, captureRegion };
+export type { ScreenshotCapture };

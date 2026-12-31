@@ -1,4 +1,9 @@
 import {
+  parseResponsesStepStream as parseStrict,
+  normalizeResponsesStepFromPayload as normalizeStrict,
+} from "./strictResponses";
+import { isMagpieBase } from "../../utils/providerPresets";
+import {
   providerSupportsFileUploads,
   supportsInlineResponsesPdf,
 } from "../../utils/providerPresets";
@@ -24,8 +29,17 @@ import { buildAgentModelCapabilities } from "./contentCapabilities";
 import { resolveAgentTransmittedOutputPolicy } from "./limits";
 import { estimateWirePayloadTokens } from "../../utils/modelInputCap";
 import {
-  buildResponsesStepInput,
-  finishResponsesStep,
+  buildAgentRecoveryInstruction,
+  resolveAgentRecoverableCompletion,
+} from "./completion";
+import {
+  buildResponsesContinuationInput,
+  buildResponsesInitialInput,
+  type ResponsesPayload,
+  normalizeResponsesStepFromPayload,
+  parseResponsesStepStream,
+  replayableResponsesOutputItems,
+  withoutTrailingReasoningItems,
 } from "./responsesShared";
 import { buildResponsesFunctionTools } from "./shared";
 import { resolveRequestContentInputs } from "./messageBuilder";
@@ -42,9 +56,6 @@ async function uploadFilePart(
       request.authMode,
     )
   ) {
-    if (request.advanced?.inputMode === "text_only") {
-      throw new Error("PDF attachments require a multimodal model.");
-    }
     return [await readInlineResponsesPdf(part.file_ref, signal)];
   }
   if (!providerSupportsFileUploads(request.apiBase || "")) {
@@ -65,12 +76,8 @@ async function uploadFilePart(
     ],
     signal,
   });
-  signal?.throwIfAborted();
-  if (!fileIds.length) {
-    throw new Error(
-      "The Responses API could not upload the attachment. Check file access and /v1/files support, or use extracted text or page images.",
-    );
-  }
+  if (!fileIds.length)
+    throw new Error("PDF upload failed. No model request was sent.");
   return fileIds.map((fileId) => ({
     type: "input_file" as const,
     file_id: fileId,
@@ -106,11 +113,27 @@ export class OpenAIResponsesAgentAdapter implements AgentModelAdapter {
       apiKey: request.apiKey || "",
       signal: params.signal,
     });
-    const { instructions, inputItems } = await buildResponsesStepInput(
-      params,
-      this.conversationItems,
-      (part, signal) => uploadFilePart(part, request, signal),
-    );
+    const initialInput = await buildResponsesInitialInput(params.messages, {
+      resolveFilePart: async (part, signal) =>
+        uploadFilePart(part, request, signal),
+      signal: params.signal,
+    });
+    const instructions =
+      initialInput.instructions?.trim() ||
+      "You are the agent runtime inside a Zotero plugin.";
+    const followupInput = this.conversationItems
+      ? await buildResponsesContinuationInput(
+          params.continuationMessages || [],
+          {
+            resolveFilePart: async (part, signal) =>
+              uploadFilePart(part, request, signal),
+            signal: params.signal,
+          },
+        )
+      : [];
+    const inputItems = this.conversationItems
+      ? [...this.conversationItems, ...followupInput]
+      : initialInput.input;
     const url = resolveProviderTransportEndpoint({
       protocol: "responses_api",
       apiBase: request.apiBase || "",
@@ -125,8 +148,6 @@ export class OpenAIResponsesAgentAdapter implements AgentModelAdapter {
         tools: params.tools,
       }),
     );
-    params.signal?.throwIfAborted();
-    params.onProviderDispatch?.();
     const response = await postWithReasoningFallback({
       url,
       scope: { conversationKey: request.conversationKey },
@@ -149,7 +170,7 @@ export class OpenAIResponsesAgentAdapter implements AgentModelAdapter {
           ...buildPromptCachePayloadHints(request.contextCache),
           include: ["reasoning.encrypted_content"],
           tools: buildResponsesFunctionTools(params.tools),
-          tool_choice: "auto",
+          tool_choice: params.toolChoice === "none" ? "none" : "auto",
           store: false,
           stream: true,
           ...(outputPolicy.mode === "numeric"
@@ -167,8 +188,80 @@ export class OpenAIResponsesAgentAdapter implements AgentModelAdapter {
       },
       signal: params.signal,
     });
-    const result = await finishResponsesStep(response, params, inputItems);
-    this.conversationItems = result.conversationItems;
-    return result.step;
+    const strict = request.annotationReply || isMagpieBase(request.apiBase);
+    const parseStream = strict ? parseStrict : parseResponsesStepStream;
+    const jsonReply =
+      strict &&
+      response.headers?.get?.("content-type")?.includes("application/json");
+    const normalized =
+      response.body && !jsonReply
+        ? await parseStream(
+            response.body,
+            params.onTextDelta,
+            params.onReasoning,
+            params.onUsage,
+          )
+        : (strict ? normalizeStrict : normalizeResponsesStepFromPayload)(
+            (await response.json()) as ResponsesPayload,
+          );
+    params.signal?.throwIfAborted();
+    const recoveryReason = resolveAgentRecoverableCompletion(
+      normalized.completion,
+    );
+    if (request.annotationReply && normalized.completion.status !== "complete")
+      throw new Error("批注回答未完整结束。");
+    if (recoveryReason) {
+      // A reasoning item must not end the replayed items: the recovery
+      // message would follow it, and the provider rejects that request.
+      this.conversationItems = [
+        ...inputItems,
+        ...withoutTrailingReasoningItems(
+          normalized.outputItems.filter((item) => {
+            if (!item || typeof item !== "object") return true;
+            const type = String(
+              (item as { type?: unknown }).type ?? "",
+            ).toLowerCase();
+            return type !== "function_call" && type !== "tool_call";
+          }),
+        ),
+      ];
+      return {
+        kind: "incomplete",
+        reason: recoveryReason,
+        providerReason: normalized.completion.providerReason,
+        text: normalized.text,
+        recoveryInstruction: buildAgentRecoveryInstruction(
+          recoveryReason,
+          "tool call",
+        ),
+        assistantMessage: {
+          role: "assistant",
+          content: normalized.text,
+        },
+      };
+    }
+    this.conversationItems = [
+      ...inputItems,
+      ...replayableResponsesOutputItems(normalized),
+    ];
+    if (normalized.toolCalls.length) {
+      return {
+        kind: "tool_calls",
+        calls: normalized.toolCalls,
+        assistantMessage: {
+          role: "assistant",
+          content: normalized.text,
+          tool_calls: normalized.toolCalls,
+        },
+      };
+    }
+    return {
+      kind: "final",
+      text: normalized.text,
+      assistantMessage: {
+        role: "assistant",
+        content: normalized.text,
+      },
+    };
   }
 }

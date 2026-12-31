@@ -3,7 +3,6 @@ import {
   RESPONSES_ENDPOINT,
   buildHeaders,
   resolveEndpoint,
-  resolveOllamaNativeApiRoot,
   resolveOllamaNativeEndpoint,
 } from "./apiHelpers";
 import {
@@ -11,9 +10,16 @@ import {
   resolveProviderSessionId,
 } from "./providerSessionId";
 import { version } from "../../package.json";
-import type { ModelProviderAuthMode } from "./modelProviders";
 import { detectProviderPreset } from "./providerPresets";
-import type { ProviderProtocol } from "./providerProtocol";
+import {
+  diagnoseConnectionFailure,
+  isFetchNetworkError,
+  ProviderConnectionError,
+} from "./connectionDiagnosis";
+import type {
+  ModelProviderAuthMode,
+  ProviderProtocol,
+} from "./providerProtocol";
 
 const ANTHROPIC_VERSION = "2023-06-01";
 
@@ -71,7 +77,7 @@ function rewriteApiBasePath(parsed: ParsedApiBase, pathname: string): string {
   return `${parsed.origin}${pathname}`;
 }
 
-export { resolveOllamaNativeApiRoot, resolveOllamaNativeEndpoint };
+export { resolveOllamaNativeEndpoint };
 
 export function normalizeOpenAICompatibleBase(apiBase: string): string {
   const cleaned = trimTrailingSlash(apiBase);
@@ -278,6 +284,34 @@ export function resolveProviderTransportEndpoint(params: {
   });
 }
 
+/**
+ * Where a provider lists its models: beside the address its chats are sent to,
+ * so every saved API URL that can chat can also be asked for its models.
+ */
+export function resolveModelListEndpoint(params: {
+  protocol?: string;
+  apiBase: string;
+  authMode?: string;
+}): string {
+  const apiBase = trimTrailingSlash(params.apiBase);
+  if (!apiBase || /\/models$/i.test(apiBase)) return apiBase;
+  // Google and Anthropic send a short first page unless asked for more.
+  if (params.protocol === "gemini_native") {
+    return `${normalizeGeminiNativeBase(apiBase)}/models?pageSize=1000`;
+  }
+  if (params.protocol === "anthropic_messages") {
+    return resolveAnthropicMessagesEndpoint(apiBase).replace(
+      /\/messages$/i,
+      "/models?limit=1000",
+    );
+  }
+  return resolveProviderTransportEndpoint({
+    protocol: "openai_chat_compat",
+    apiBase,
+    authMode: params.authMode as ModelProviderAuthMode | undefined,
+  }).replace(/\/chat\/completions$/i, "/models");
+}
+
 /** Identity belongs to a conversation or to one standalone operation, never a retry. */
 export type ProviderRequestScope =
   | { conversationKey: number | string }
@@ -301,13 +335,38 @@ export function createProviderRequestScope(
  * are applied to the actual destination, after protocol/auth headers are built.
  * Callers cannot opt out by forgetting to identify the provider or its headers.
  */
+/**
+ * Send one provider request. When it fails before any HTTP reply, the error
+ * names the cause (certificate, refused connection, unknown host, ...) instead
+ * of the browser's bare "NetworkError when attempting to fetch resource."
+ */
 export async function sendProviderRequest(params: {
   url: string;
   scope: ProviderRequestScope;
   fetchFn: typeof fetch;
   init: RequestInit;
 }): Promise<Response> {
-  if (detectProviderPreset(params.url) !== "opencode") {
+  try {
+    return await sendProviderRequestOnce(params);
+  } catch (error) {
+    if (!isFetchNetworkError(error) || params.init.signal?.aborted) throw error;
+    const failure = await diagnoseConnectionFailure(
+      params.url,
+      params.init.signal,
+    );
+    if (!failure) throw error;
+    throw new ProviderConnectionError(failure, error as Error);
+  }
+}
+
+async function sendProviderRequestOnce(params: {
+  url: string;
+  scope: ProviderRequestScope;
+  fetchFn: typeof fetch;
+  init: RequestInit;
+}): Promise<Response> {
+  const preset = detectProviderPreset(params.url);
+  if (preset !== "opencode" && preset !== "opencode_go") {
     return params.fetchFn(params.url, params.init);
   }
   const sessionId =

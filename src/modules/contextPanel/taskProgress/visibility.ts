@@ -1,20 +1,16 @@
 /**
- * When the Task progress row shows, how it gets there, and what scope a turn
- * covers.
+ * When Task progress shows above the chat box, and what scope a turn covers.
  *
- * The row shows only when it has something to show: the papers, folders and
+ * It shows only when it has something to show: the papers, folders and
  * tags the context bar holds (in library chat any of them; in a paper chat a
- * folder, a tag or five papers or more), or a run's steps, which keep it for
+ * folder, a tag or a paper added to its own), or a run's steps, which keep it for
  * the rest of the conversation, or, in library chat, a paper the agent read
  * in depth (with nothing attached the agent chose it, steps or not). A
  * run's steps are what `planSeen` records: a built-in action's, a plan's,
  * Codex's own checklist, or the outcomes a run declares (a long job's paged
  * parts among them), live or finished, rebuilt from history after a
  * restart. A plain question over the whole library that reads no paper in
- * depth adds nothing to show. In the standalone window the user can show or
- * hide the row for the conversation on screen; that choice beats the rule
- * above until the window shows another conversation. The row never shows in
- * WebChat or in a note chat, whatever the user chose. Everything here is
+ * depth adds nothing to show. It never shows in WebChat. Everything here is
  * pure.
  */
 import type { TaskPaperScopeContexts } from "../../../agent/context/taskPaperScopeListing";
@@ -24,16 +20,15 @@ import type {
   TagContextRef,
 } from "../../../shared/types";
 
-/** A paper chat shows the row from this many papers (its own included). */
-export const TASK_PROGRESS_PAPER_THRESHOLD = 5;
-
-/** What the user asked of the row with the standalone window's button. */
-export type TaskProgressUserChoice = "shown" | "hidden";
+/**
+ * A paper chat shows Task progress from this many papers, its own included:
+ * one paper added to the chat's own is enough.
+ */
+export const TASK_PROGRESS_PAPER_THRESHOLD = 2;
 
 export type TaskProgressVisibilityInput = {
   conversationKind: "global" | "paper" | "";
   isWebChat: boolean;
-  isNoteSession: boolean;
   collectionCount: number;
   tagCount: number;
   paperCount: number;
@@ -48,17 +43,12 @@ export type TaskProgressVisibilityInput = {
    * papers it reads are what the row has to show, steps or not.
    */
   readInDepth?: boolean;
-  /**
-   * The user showed or hid the row for this conversation in this window;
-   * absent, the rule above decides.
-   */
-  userChoice?: TaskProgressUserChoice;
 };
 
 /**
  * Whether the context bar holds something the row lists: in library chat any
- * paper, folder or tag; in a paper chat a folder, a tag or five papers (its
- * own included).
+ * paper, folder or tag; in a paper chat a folder, a tag or a paper added to
+ * its own.
  */
 export function taskProgressContextApplies(
   input: Pick<
@@ -75,57 +65,14 @@ export function taskProgressContextApplies(
 export function shouldShowTaskProgress(
   input: TaskProgressVisibilityInput,
 ): boolean {
-  if (input.isWebChat || input.isNoteSession) return false;
+  if (input.isWebChat) return false;
   if (input.conversationKind !== "global" && input.conversationKind !== "paper")
     return false;
-  if (input.userChoice) return input.userChoice === "shown";
   return (
     input.planSeen ||
     taskProgressContextApplies(input) ||
     (input.conversationKind === "global" && Boolean(input.readInDepth))
   );
-}
-
-/** What one paint of the row stood on, for deciding how the next change moves. */
-export type TaskProgressRowFrame = {
-  /** The conversation and mode shown; another one is a switch. */
-  identity: string;
-  shown: boolean;
-  /** `taskProgressContextApplies` held. */
-  contextApplies: boolean;
-  /** A run's steps were seen (`planSeen`). */
-  runSteps: boolean;
-  /** The context bar was the conversation's own, not yet a stand-in. */
-  composerReady: boolean;
-  /** A run was working, answering or waiting on the user. */
-  runLive: boolean;
-  /** The user's choice for the row, if any (`userChoice`). */
-  userChoice?: TaskProgressUserChoice;
-};
-
-/**
- * Whether the row lowers or raises with motion. Only a change made in the
- * conversation on screen moves: the user adding or removing context, the
- * user showing or hiding the row, or a live run declaring its steps.
- * Everything else puts the row in its state at once: a mount, a conversation
- * switch, a mode change, and the conversation's own state arriving as it
- * loads (its context bar set up from history, its steps rebuilt from
- * history, its record cleared).
- */
-export function shouldAnimateTaskProgressRow(
-  previous: TaskProgressRowFrame | null,
-  next: TaskProgressRowFrame,
-): boolean {
-  if (!previous || previous.identity !== next.identity) return false;
-  if (previous.shown === next.shown) return false;
-  if (previous.userChoice !== next.userChoice) return true;
-  if (
-    previous.contextApplies !== next.contextApplies &&
-    !previous.composerReady
-  )
-    return false;
-  if (previous.runSteps !== next.runSteps && !next.runLive) return false;
-  return true;
 }
 
 /** The contexts a user message attached, as the turn scope reads them. */

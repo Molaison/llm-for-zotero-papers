@@ -22,9 +22,15 @@ export type PdfPageRenderInput = {
   neighborPages?: number;
 };
 
+/** Pages rendered at most: each one is an image the user reviews. */
+const MAX_RENDERED_PAGES = 12;
+
+/** The pages to render, the first `MAX_RENDERED_PAGES` of those named. */
 function normalizePages(value: unknown): number[] | undefined {
-  const parsed = parsePageSelectionValue(value);
-  return parsed?.pageIndexes;
+  return parsePageSelectionValue(value)?.pageIndexes.slice(
+    0,
+    MAX_RENDERED_PAGES,
+  );
 }
 
 /**
@@ -80,7 +86,6 @@ export function createPdfPageRenderer(
       if (input.capture) {
         const preview = await pdfPageService.captureActiveView({
           request: context.request,
-          target: input.target,
           neighborPages: input.neighborPages,
         });
         const previewImages = preview.artifacts
@@ -163,14 +168,14 @@ export function createPdfPageRenderer(
         attachmentId: input.target?.attachmentId,
         name: input.target?.name,
         pages: previewPages,
-        neighborPages: input.neighborPages,
+        neighborPages: 0,
       });
       return {
         toolName: "paper_read",
         title:
-          preview.pages.length === 1
+          pages.length === 1
             ? `${preview.target.title} - p${pages[0] + 1}`
-            : `${preview.target.title} - ${preview.pages.length} page preview`,
+            : `${preview.target.title} - ${previewPages.length} page preview`,
         description,
         confirmLabel: "Send to model",
         cancelLabel: "Cancel",
@@ -206,11 +211,11 @@ export function createPdfPageRenderer(
       if (
         Object.prototype.hasOwnProperty.call(resolutionData, "pageSelection")
       ) {
-        const selection = parsePageSelectionValue(resolutionData.pageSelection);
-        if (!selection?.pageIndexes.length) {
+        const pages = normalizePages(resolutionData.pageSelection);
+        if (!pages?.length) {
           return fail("At least one page is required");
         }
-        return ok({ ...input, pages: selection.pageIndexes });
+        return ok({ ...input, pages });
       }
       return ok(input);
     },
@@ -219,7 +224,6 @@ export function createPdfPageRenderer(
       if (input.capture) {
         const captured = await pdfPageService.captureActiveView({
           request: context.request,
-          target: input.target,
           neighborPages: input.neighborPages,
         });
         setCapturedCache(

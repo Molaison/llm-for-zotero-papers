@@ -10,8 +10,9 @@ import {
   getSelectedTextContextEntries,
   setSelectedTextContextEntries,
   setSelectedTextExpandedIndex,
-  setNoteContextExpanded,
 } from "../contextResolution";
+import { isOpenNoteContext } from "../noteEditing/openNoteContext";
+import type { SelectedTextContext } from "../types";
 
 export function clearSelectedTextState(
   pinnedSelectedTextKeys: Map<number, Set<string>>,
@@ -19,27 +20,40 @@ export function clearSelectedTextState(
 ): void {
   setSelectedTextContextEntries(itemId, []);
   setSelectedTextExpandedIndex(itemId, null);
-  setNoteContextExpanded(itemId, null);
   clearPinnedContextOwner(pinnedSelectedTextKeys, itemId);
 }
 
+/**
+ * What stays in the composer after a send: the pinned chips, and the chips
+ * the note tracker keeps current for this conversation (the open note).
+ * Every other chip went with the message, a selection handed over from a
+ * note included.
+ */
 export function retainPinnedTextState(
   pinnedSelectedTextKeys: Map<number, Set<string>>,
   itemId: number,
 ): void {
   const contexts = getSelectedTextContextEntries(itemId);
-  const liveNoteEditingContexts = contexts.filter(
-    (context) => context.source === "note-edit",
-  );
-  const retained = retainPinnedSelectedTextContexts(
-    pinnedSelectedTextKeys,
-    itemId,
-    contexts.filter((context) => context.source !== "note-edit"),
-  );
-  setSelectedTextContextEntries(itemId, [
-    ...liveNoteEditingContexts,
-    ...retained,
+  const isKeptCurrent = (context: SelectedTextContext) =>
+    isOpenNoteContext(itemId, context);
+  const kept = new Set([
+    ...contexts.filter(isKeptCurrent),
+    ...retainPinnedSelectedTextContexts(
+      pinnedSelectedTextKeys,
+      itemId,
+      contexts.filter((context) => !isKeptCurrent(context)),
+    ),
   ]);
+  // A kept chip keeps its text across sends; its question was for the turn
+  // just sent (D5).
+  const withoutQuestion = (context: SelectedTextContext) => {
+    if (context.userQuery === undefined) return context;
+    const { userQuery: _sentQuestion, ...rest } = context;
+    return rest;
+  };
+  setSelectedTextContextEntries(
+    itemId,
+    contexts.filter((context) => kept.has(context)).map(withoutQuestion),
+  );
   setSelectedTextExpandedIndex(itemId, null);
-  setNoteContextExpanded(itemId, null);
 }

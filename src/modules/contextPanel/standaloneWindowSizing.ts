@@ -1,11 +1,13 @@
-import { applyManualTextareaHeight } from "./textareaSizing";
-
 export const STANDALONE_CONTEXT_FIT_MARGIN_PX = 24;
-export const STANDALONE_SIDEBAR_DEFAULT_WIDTH_PX = 220;
+export const STANDALONE_SIDEBAR_DEFAULT_WIDTH_PX = 266;
 export const STANDALONE_SIDEBAR_MIN_WIDTH_PX = 160;
 export const STANDALONE_SIDEBAR_MAX_WIDTH_PX = 420;
 export const STANDALONE_SIDEBAR_MIN_CONTENT_WIDTH_PX = 360;
 export const STANDALONE_SIDEBAR_SEPARATOR_LAYOUT_WIDTH_PX = 5;
+/** The window's right-hand side panel (History / Side chat). */
+export const STANDALONE_SIDE_PANEL_DEFAULT_WIDTH_PX = 420;
+export const STANDALONE_SIDE_PANEL_MIN_WIDTH_PX = 320;
+export const STANDALONE_SIDE_PANEL_MAX_WIDTH_PX = 1000;
 
 type StandaloneContextFitMetrics = {
   targetBottom: number;
@@ -19,26 +21,6 @@ type StandaloneContextFitMetrics = {
 type StandaloneContextFitOptions = {
   marginPx?: number;
   shouldRun?: () => boolean;
-};
-
-export type StandaloneManualVerticalResizeParams = {
-  kind: "chat" | "input";
-  startScreenY: number;
-  currentScreenY: number;
-  startWindowHeight: number;
-  startElementHeight: number;
-  minWindowHeight: number;
-  minElementHeight: number;
-  maxElementHeight?: number;
-};
-
-export type StandaloneManualVerticalResizeFrame = {
-  windowHeight: number;
-  elementHeight: number;
-};
-
-type StandaloneManualResizeOptions = {
-  minWindowHeight?: number;
 };
 
 export type StandaloneSidebarWidthParams = {
@@ -55,7 +37,25 @@ export type StandaloneSidebarWidthLayout = {
   effectiveMaxWidth: number;
 };
 
+// Require a deliberate drag past the smallest usable width before closing.
+const COLLAPSE_OVERSHOOT_PX = 32;
+
 type StandaloneSidebarResizeOptions = {
+  /**
+   * Which edge of the window the column sits on. A right-hand column grows
+   * when its divider moves left, and ArrowLeft grows it. Default "left".
+   */
+  side?: "left" | "right";
+  /** CSS variable set on the container (default: the History pane's). */
+  widthVariable?: string;
+  /** Class on the container while dragging (default: the History pane's). */
+  resizingClass?: string;
+  /** Width a double-click restores (default: the History pane's). */
+  defaultWidth?: number;
+  /** Width other columns take from the container, read on every layout. */
+  getReservedWidth?: () => number;
+  /** A naturally sized control row that must fit when the column is open. */
+  minimumWidthElement?: HTMLElement;
   initialWidth?: number;
   minWidth?: number;
   maxWidth?: number;
@@ -63,6 +63,7 @@ type StandaloneSidebarResizeOptions = {
   separatorWidth?: number;
   keyboardStep?: number;
   onWidthCommit?: (width: number) => void;
+  onCollapse?: () => void;
 };
 
 type StandaloneWindowLike = {
@@ -95,12 +96,6 @@ function ceilPositive(value: unknown): number | null {
 function finiteNonNegative(value: unknown, fallback: number): number {
   const parsed = finiteNumber(value);
   return parsed !== null && parsed >= 0 ? parsed : fallback;
-}
-
-function parseCssPixels(value: string | null | undefined): number | null {
-  if (!value) return null;
-  const parsed = Number.parseFloat(value);
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
 }
 
 export function clampStandaloneSidebarPreferredWidth(
@@ -153,24 +148,36 @@ export function computeStandaloneSidebarWidthLayout(
   };
 }
 
-export function computeStandaloneSidebarPanelWidth(
-  params: StandaloneSidebarWidthParams,
-): number {
-  return computeStandaloneSidebarWidthLayout(params).renderedWidth;
-}
+export type StandaloneColumnResizeBehavior = {
+  dispose: () => void;
+  /** Re-apply the preferred width (another column opened, closed or moved). */
+  relayout: () => void;
+  /** The width the user asked for, before any clamping to the window. */
+  getPreferredWidth: () => number;
+};
 
 /**
- * Install the standalone History-pane divider. The preferred width is kept
- * separately from its responsive rendered width, so temporarily narrowing the
- * window does not overwrite the user's saved choice.
+ * A resizable column of the standalone window: the History pane on the left
+ * or the side panel on the right. Same clamping for both: the column keeps
+ * its minimum, and otherwise leaves the main content its minimum width after
+ * the other columns (getReservedWidth) take theirs.
  */
-export function installStandaloneSidebarResizeBehavior(
+export function installStandaloneColumnResizeBehavior(
   win: Window,
   container: HTMLElement,
   sidebarPanel: HTMLElement,
   separator: HTMLElement,
   options: StandaloneSidebarResizeOptions = {},
-): () => void {
+): StandaloneColumnResizeBehavior {
+  const direction = options.side === "right" ? -1 : 1;
+  const widthVariable =
+    options.widthVariable || "--llm-standalone-sidebar-panel-width";
+  const resizingClass =
+    options.resizingClass || "llm-standalone-sidebar-resizing";
+  const defaultWidth = finiteNonNegative(
+    options.defaultWidth,
+    STANDALONE_SIDEBAR_DEFAULT_WIDTH_PX,
+  );
   const minWidth = finiteNonNegative(
     options.minWidth,
     STANDALONE_SIDEBAR_MIN_WIDTH_PX,
@@ -181,7 +188,7 @@ export function installStandaloneSidebarResizeBehavior(
   );
   const keyboardStep = Math.max(1, finiteNonNegative(options.keyboardStep, 12));
   let preferredWidth = clampStandaloneSidebarPreferredWidth(
-    options.initialWidth ?? STANDALONE_SIDEBAR_DEFAULT_WIDTH_PX,
+    options.initialWidth ?? defaultWidth,
     minWidth,
     maxWidth,
   );
@@ -190,17 +197,40 @@ export function installStandaloneSidebarResizeBehavior(
   let activeDrag: {
     startScreenX: number;
     startWidth: number;
+    startPreferredWidth: number;
     moved: boolean;
   } | null = null;
   let pendingDragScreenX: number | null = null;
   let dragFrameId: number | null = null;
 
+  let effectiveMinWidth = minWidth;
   const measureLayout = (requestedWidth: number) => {
-    const containerWidth = container.clientWidth || 0;
+    // Only the expanded header contains the full set of controls.
+    const controls = options.minimumWidthElement;
+    if (
+      controls &&
+      sidebarPanel.parentElement?.dataset.sidebarState === "expanded"
+    ) {
+      // The controls stretch across the header, so read their natural
+      // width with the stretch turned off for the measurement.
+      const { flex, width } = controls.style;
+      controls.style.flex = "none";
+      controls.style.width = "max-content";
+      const naturalWidth = controls.getBoundingClientRect().width;
+      controls.style.flex = flex;
+      controls.style.width = width;
+      effectiveMinWidth = Math.max(minWidth, Math.ceil(naturalWidth));
+    }
+    // Negative: room the window is about to gain (a pending resize).
+    const reservedWidth = finiteNumber(options.getReservedWidth?.()) ?? 0;
+    const containerWidth = Math.max(
+      0,
+      (container.clientWidth || 0) - reservedWidth,
+    );
     return computeStandaloneSidebarWidthLayout({
       requestedWidth,
       containerWidth,
-      minWidth,
+      minWidth: effectiveMinWidth,
       maxWidth,
       minContentWidth: options.minContentWidth,
       separatorWidth: options.separatorWidth,
@@ -211,11 +241,8 @@ export function installStandaloneSidebarResizeBehavior(
     renderedWidth = layout.renderedWidth;
     effectiveMaxWidth = layout.effectiveMaxWidth;
     // The layout sidebar and its floating panel inherit the same saved width.
-    container.style.setProperty(
-      "--llm-standalone-sidebar-panel-width",
-      `${renderedWidth}px`,
-    );
-    separator.setAttribute("aria-valuemin", `${Math.round(minWidth)}`);
+    container.style.setProperty(widthVariable, `${renderedWidth}px`);
+    separator.setAttribute("aria-valuemin", `${effectiveMinWidth}`);
     separator.setAttribute("aria-valuemax", `${effectiveMaxWidth}`);
     separator.setAttribute("aria-valuenow", `${renderedWidth}`);
   };
@@ -244,12 +271,33 @@ export function installStandaloneSidebarResizeBehavior(
     dragFrameId = null;
   };
 
+  const releaseDrag = () => {
+    activeDrag = null;
+    pendingDragScreenX = null;
+    container.classList.remove(resizingClass);
+    try {
+      (separator as any).releaseCapture?.();
+    } catch {
+      // Gecko can throw if capture was released during window teardown.
+    }
+  };
+
   const flushPendingDragFrame = () => {
     if (!activeDrag || pendingDragScreenX === null) return;
     const screenX = pendingDragScreenX;
     pendingDragScreenX = null;
     const requestedWidth =
-      activeDrag.startWidth + (screenX - activeDrag.startScreenX);
+      activeDrag.startWidth + direction * (screenX - activeDrag.startScreenX);
+    if (
+      options.onCollapse &&
+      requestedWidth <= effectiveMinWidth - COLLAPSE_OVERSHOOT_PX
+    ) {
+      preferredWidth = activeDrag.startPreferredWidth;
+      releaseDrag();
+      options.onCollapse();
+      renderPreferredWidth();
+      return;
+    }
     setUserPreferredWidth(requestedWidth, false);
   };
 
@@ -266,27 +314,20 @@ export function installStandaloneSidebarResizeBehavior(
   };
 
   const endDrag = (event?: Event) => {
-    if (activeDrag) {
-      const finalScreenX = finiteNumber(
-        (event as MouseEvent | undefined)?.screenX,
-      );
-      if (finalScreenX !== null) {
-        pendingDragScreenX = finalScreenX;
-        if (finalScreenX !== activeDrag.startScreenX) activeDrag.moved = true;
-      }
+    if (!activeDrag) return;
+    const finalScreenX = finiteNumber(
+      (event as MouseEvent | undefined)?.screenX,
+    );
+    if (finalScreenX !== null) {
+      pendingDragScreenX = finalScreenX;
+      if (finalScreenX !== activeDrag.startScreenX) activeDrag.moved = true;
     }
     cancelScheduledDragFrame();
     flushPendingDragFrame();
     const drag = activeDrag;
-    activeDrag = null;
-    pendingDragScreenX = null;
-    container.classList.remove("llm-standalone-sidebar-resizing");
-    try {
-      (separator as any).releaseCapture?.();
-    } catch {
-      // Gecko can throw if capture was released during window teardown.
-    }
-    if (drag?.moved) options.onWidthCommit?.(preferredWidth);
+    if (!drag) return;
+    releaseDrag();
+    if (drag.moved) options.onWidthCommit?.(preferredWidth);
   };
 
   const onMouseDown = (event: MouseEvent) => {
@@ -297,9 +338,10 @@ export function installStandaloneSidebarResizeBehavior(
     activeDrag = {
       startScreenX: event.screenX,
       startWidth: rect.width || renderedWidth,
+      startPreferredWidth: preferredWidth,
       moved: false,
     };
-    container.classList.add("llm-standalone-sidebar-resizing");
+    container.classList.add(resizingClass);
     try {
       (separator as any).setCapture?.(true);
     } catch {
@@ -319,11 +361,18 @@ export function installStandaloneSidebarResizeBehavior(
   };
 
   const onKeyDown = (event: KeyboardEvent) => {
+    if (event.key === "Enter" && options.onCollapse) {
+      event.preventDefault();
+      event.stopPropagation();
+      options.onCollapse();
+      return;
+    }
     const step = event.shiftKey ? keyboardStep * 4 : keyboardStep;
     let nextWidth: number | null = null;
-    if (event.key === "ArrowLeft") nextWidth = renderedWidth - step;
-    if (event.key === "ArrowRight") nextWidth = renderedWidth + step;
-    if (event.key === "Home") nextWidth = minWidth;
+    if (event.key === "ArrowLeft") nextWidth = renderedWidth - direction * step;
+    if (event.key === "ArrowRight")
+      nextWidth = renderedWidth + direction * step;
+    if (event.key === "Home") nextWidth = effectiveMinWidth;
     if (event.key === "End") nextWidth = effectiveMaxWidth;
     if (nextWidth === null) return;
     setUserPreferredWidth(nextWidth, true);
@@ -332,13 +381,22 @@ export function installStandaloneSidebarResizeBehavior(
   };
 
   const onDoubleClick = (event: MouseEvent) => {
-    setUserPreferredWidth(STANDALONE_SIDEBAR_DEFAULT_WIDTH_PX, true);
+    setUserPreferredWidth(defaultWidth, true);
     event.preventDefault();
     event.stopPropagation();
   };
 
   const onWindowResize = () => renderPreferredWidth();
 
+  const ResizeObserverCtor = (win as Window & typeof globalThis).ResizeObserver;
+  const widthObserver =
+    options.minimumWidthElement && ResizeObserverCtor
+      ? new ResizeObserverCtor(renderPreferredWidth)
+      : null;
+  // The controls stretch with the pane; their own items change size only
+  // with the font, so those are what to watch.
+  for (const item of Array.from(options.minimumWidthElement?.children || []))
+    widthObserver?.observe(item);
   renderPreferredWidth();
   separator.addEventListener("mousedown", onMouseDown);
   separator.addEventListener("keydown", onKeyDown);
@@ -348,7 +406,8 @@ export function installStandaloneSidebarResizeBehavior(
   win.addEventListener("blur", endDrag);
   win.addEventListener("resize", onWindowResize);
 
-  return () => {
+  const dispose = () => {
+    widthObserver?.disconnect();
     endDrag();
     cancelScheduledDragFrame();
     separator.removeEventListener("mousedown", onMouseDown);
@@ -359,189 +418,118 @@ export function installStandaloneSidebarResizeBehavior(
     win.removeEventListener("blur", endDrag);
     win.removeEventListener("resize", onWindowResize);
   };
-}
-
-/**
- * Keep the resized standalone surface attached to the window's lower edge.
- * The same effective height delta is applied to the element and outer window,
- * so growing the composer never steals space from the chat above it.
- */
-export function computeStandaloneManualVerticalResize(
-  params: StandaloneManualVerticalResizeParams,
-): StandaloneManualVerticalResizeFrame {
-  const startScreenY = finiteNumber(params.startScreenY) ?? 0;
-  const currentScreenY = finiteNumber(params.currentScreenY) ?? startScreenY;
-  const startWindowHeight = finiteNonNegative(params.startWindowHeight, 0);
-  const startElementHeight = finiteNonNegative(params.startElementHeight, 0);
-  const minWindowHeight = finiteNonNegative(params.minWindowHeight, 0);
-  const minElementHeight = finiteNonNegative(params.minElementHeight, 0);
-  const maxElementHeight =
-    params.kind === "input"
-      ? Math.max(
-          minElementHeight,
-          finiteNonNegative(params.maxElementHeight, Number.POSITIVE_INFINITY),
-        )
-      : Number.POSITIVE_INFINITY;
-  const pointerDelta = currentScreenY - startScreenY;
-  const requestedElementHeight = Math.min(
-    maxElementHeight,
-    Math.max(minElementHeight, startElementHeight + pointerDelta),
-  );
-  const elementDelta = requestedElementHeight - startElementHeight;
-  const windowDelta = Math.max(
-    elementDelta,
-    minWindowHeight - startWindowHeight,
-  );
-  const elementHeight = Math.min(
-    maxElementHeight,
-    Math.max(minElementHeight, startElementHeight + windowDelta),
-  );
-  const appliedDelta = elementHeight - startElementHeight;
-
   return {
-    windowHeight: Math.max(minWindowHeight, startWindowHeight + appliedDelta),
-    elementHeight,
+    dispose,
+    relayout: renderPreferredWidth,
+    getPreferredWidth: () => preferredWidth,
   };
 }
 
 /**
- * Replace the two native standalone resize operations with a window-aware
- * drag. Sidebar panels retain their native CSS resizing behavior.
+ * The side panel opens and closes like the History pane: zoteroPane.css
+ * gives that pane `transition: width 280ms cubic-bezier(0.16, 1, 0.3, 1)`.
  */
-export function installStandaloneVerticalResizeBehavior(
-  win: Window,
-  root: HTMLElement,
-  options: StandaloneManualResizeOptions = {},
-): () => void {
-  type ActiveDrag = {
-    kind: "chat" | "input";
-    handle: HTMLElement;
-    element: HTMLElement;
-    startScreenY: number;
-    startWindowHeight: number;
-    startWindowWidth: number;
-    startElementHeight: number;
-    minElementHeight: number;
-    maxElementHeight?: number;
-    lastWindowHeight: number;
-    lastElementHeight: number;
-  };
+export const STANDALONE_PANEL_SLIDE_DURATION_MS = 280;
+export const STANDALONE_PANEL_SLIDE_EASING = Object.freeze([
+  0.16, 1, 0.3, 1,
+] as const);
 
-  let activeDrag: ActiveDrag | null = null;
-  const minWindowHeight = finiteNonNegative(options.minWindowHeight, 500);
-
-  const endDrag = () => {
-    const drag = activeDrag;
-    activeDrag = null;
-    root.classList.remove("llm-standalone-resizing");
-    try {
-      (drag?.handle as any)?.releaseCapture?.();
-    } catch {
-      // Gecko can throw if capture was already released by window teardown.
+/** CSS cubic-bezier(x1, y1, x2, y2) as a function of time (0..1). */
+export function createCubicBezierEasing(
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+): (time: number) => number {
+  const at = (a: number, b: number, t: number) =>
+    3 * a * t * (1 - t) * (1 - t) + 3 * b * t * t * (1 - t) + t * t * t;
+  const slope = (a: number, b: number, t: number) =>
+    3 * a * (1 - t) * (1 - t) + 6 * (b - a) * t * (1 - t) + 3 * (1 - b) * t * t;
+  return (time: number) => {
+    if (!(time > 0)) return 0;
+    if (time >= 1) return 1;
+    // Solve x(t) = time: Newton steps, then bisection if they stall.
+    let t = time;
+    for (let step = 0; step < 8; step++) {
+      const error = at(x1, x2, t) - time;
+      if (Math.abs(error) < 1e-6) return at(y1, y2, t);
+      const d = slope(x1, x2, t);
+      if (Math.abs(d) < 1e-6) break;
+      t = Math.min(1, Math.max(0, t - error / d));
     }
-  };
-
-  const onMouseDown = (event: MouseEvent) => {
-    if (event.button !== 0) return;
-    const eventElement = event.target as HTMLElement | null;
-    const handle = eventElement?.closest?.(
-      ".llm-standalone-resize-handle",
-    ) as HTMLElement | null;
-    if (!handle || !root.contains(handle)) return;
-    const kind = handle.dataset.resizeTarget;
-    if (kind !== "chat" && kind !== "input") return;
-
-    const element =
-      kind === "chat"
-        ? handle.parentElement
-        : (handle.parentElement?.querySelector(
-            ".llm-input",
-          ) as HTMLElement | null);
-    if (!element) return;
-    const rect = element.getBoundingClientRect();
-    const startWindowHeight = finiteNonNegative(
-      win.outerHeight || win.innerHeight,
-      0,
-    );
-    const startWindowWidth = finiteNonNegative(
-      win.outerWidth || win.innerWidth,
-      0,
-    );
-    if (!startWindowHeight || !startWindowWidth || !rect.height) return;
-
-    const computed = win.getComputedStyle(element);
-    const minElementHeight = parseCssPixels(computed?.minHeight) ?? 0;
-    const maxElementHeight =
-      kind === "input"
-        ? (parseCssPixels(computed?.maxHeight) ?? Number.POSITIVE_INFINITY)
-        : undefined;
-    activeDrag = {
-      kind,
-      handle,
-      element,
-      startScreenY: event.screenY,
-      startWindowHeight,
-      startWindowWidth,
-      startElementHeight: rect.height,
-      minElementHeight,
-      maxElementHeight,
-      lastWindowHeight: startWindowHeight,
-      lastElementHeight: rect.height,
-    };
-    root.classList.add("llm-standalone-resizing");
-    try {
-      (handle as any).setCapture?.(true);
-    } catch {
-      // Window-level listeners still keep the drag active without capture.
+    let low = 0;
+    let high = 1;
+    t = time;
+    for (let step = 0; step < 40; step++) {
+      const x = at(x1, x2, t);
+      if (Math.abs(x - time) < 1e-6) break;
+      if (x < time) low = t;
+      else high = t;
+      t = (low + high) / 2;
     }
-    event.preventDefault();
-    event.stopPropagation();
+    return at(y1, y2, t);
   };
+}
 
-  const onMouseMove = (event: MouseEvent) => {
-    const drag = activeDrag;
-    if (!drag) return;
-    const frame = computeStandaloneManualVerticalResize({
-      kind: drag.kind,
-      startScreenY: drag.startScreenY,
-      currentScreenY: event.screenY,
-      startWindowHeight: drag.startWindowHeight,
-      startElementHeight: drag.startElementHeight,
-      minWindowHeight,
-      minElementHeight: drag.minElementHeight,
-      maxElementHeight: drag.maxElementHeight,
-    });
-
-    if (
-      drag.kind === "input" &&
-      frame.elementHeight !== drag.lastElementHeight
-    ) {
-      applyManualTextareaHeight(
-        drag.element as HTMLTextAreaElement,
-        frame.elementHeight,
-      );
-      drag.lastElementHeight = frame.elementHeight;
-    }
-    if (frame.windowHeight !== drag.lastWindowHeight) {
-      win.resizeTo(drag.startWindowWidth, frame.windowHeight);
-      drag.lastWindowHeight = frame.windowHeight;
-    }
-    event.preventDefault();
-    event.stopPropagation();
+/**
+ * One frame of the side panel's open or close: the window's outer width
+ * (whole pixels) and the main column's width, both eased the same way.
+ */
+export function computeStandaloneSidePanelSlideFrame(params: {
+  fromOuterWidth: number;
+  toOuterWidth: number;
+  fromMainWidth: number;
+  toMainWidth: number;
+  /** Elapsed time over the duration; 1 or more is the end. */
+  progress: number;
+  ease: (time: number) => number;
+}): { outerWidth: number; mainWidth: number; done: boolean } {
+  const done = !(params.progress < 1);
+  const eased = done ? 1 : params.ease(Math.max(0, params.progress));
+  const lerp = (from: number, to: number) => from + (to - from) * eased;
+  return {
+    outerWidth: Math.round(lerp(params.fromOuterWidth, params.toOuterWidth)),
+    mainWidth: lerp(params.fromMainWidth, params.toMainWidth),
+    done,
   };
+}
 
-  root.addEventListener("mousedown", onMouseDown, true);
-  win.addEventListener("mousemove", onMouseMove, true);
-  win.addEventListener("mouseup", endDrag, true);
-  win.addEventListener("blur", endDrag);
+export type StandaloneWindowWidthChangeParams = {
+  outerWidth: number;
+  screenX: number;
+  /** Width to add (positive) or give back (negative). */
+  delta: number;
+  availLeft?: number | null;
+  availWidth?: number | null;
+  minWidth?: number;
+};
 
-  return () => {
-    endDrag();
-    root.removeEventListener("mousedown", onMouseDown, true);
-    win.removeEventListener("mousemove", onMouseMove, true);
-    win.removeEventListener("mouseup", endDrag, true);
-    win.removeEventListener("blur", endDrag);
-  };
+export type StandaloneWindowWidthChangeFrame = {
+  width: number;
+  /** The width change the screen allows (may be less than asked). */
+  applied: number;
+};
+
+/**
+ * Grow or shrink the window by `delta` from its right edge; its left edge
+ * never moves. Growth stops at the screen's right edge; the caller squeezes
+ * whatever does not fit.
+ */
+export function computeStandaloneWindowWidthChange(
+  params: StandaloneWindowWidthChangeParams,
+): StandaloneWindowWidthChangeFrame {
+  const outerWidth = Math.round(finiteNonNegative(params.outerWidth, 0));
+  const screenX = Math.round(finiteNumber(params.screenX) ?? 0);
+  const minWidth = Math.round(finiteNonNegative(params.minWidth, 1));
+  const delta = Math.round(finiteNumber(params.delta) ?? 0);
+  let width = Math.max(minWidth, outerWidth + delta);
+  const availWidth = ceilPositive(params.availWidth);
+  if (delta > 0 && availWidth) {
+    const availLeft = Math.round(finiteNumber(params.availLeft) ?? 0);
+    const roomRight = availLeft + availWidth - screenX;
+    width = Math.max(outerWidth, Math.min(width, roomRight));
+  }
+  return { width, applied: width - outerWidth };
 }
 
 export function computeStandaloneContextFitHeight(

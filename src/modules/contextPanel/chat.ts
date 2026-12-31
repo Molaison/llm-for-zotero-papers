@@ -1,72 +1,96 @@
-import { assistantFailureTitle } from "./assistantFailurePresentation";
+import { assistantFailureTitle, applyChatFailure } from "./assistantFailurePresentation";
 import { attachAnswerMoreMenu, closeAnswerMoreMenu } from "./answerMoreMenu";
 import { isAnnotationReplyTurn } from "../../services/pdf/annotationReplyService";
 import { annotationUserTurnText } from "./annotationReplyPresentation";
 import { appLogger } from "../../core/logging";
 import {
-  readNativeQuestions,
-  buildNativeQuestionAction,
-  nativeQuestionAnswers,
-} from "../../codexAppServer/nativeQuestions";
+  getCachedMemoryPromptText,
+  memoryForConversation,
+  reconcileMemoryFiles,
+} from "../../utils/memoryFiles";
+import { mountMemoryChangeNote } from "./memoryChangeNote";
+import { noteHtmlToModelText } from "../../services/notes/noteRendering";
+import { runCodexNativePanelTurn } from "./codexNative/turnCallbacks";
+import {
+  getPanelRequestUI,
+  showRequestRunning,
+  type PanelRequestUI,
+} from "./panelRequestUI";
+import { isLiveDocument, isLivePanelBody } from "./panelLiveness";
 import { createCoalescedFrameScheduler } from "./setupHandlers/controllers/uiSchedulingController";
 import { syncTaskProgressPanel } from "./taskProgress/panel";
 import {
-  applyTaskPaperUpdate,
-  beginTaskRun,
-  completeTaskRun,
-  markTaskAnswering,
-  setTaskChecklist,
+  syncTaskAnswerCitations,
   taskTurnIndexFor,
 } from "./taskProgress/store";
-import { codexPlanTaskSteps } from "./taskProgress/codexPlan";
-import { paperLedgerUpdateFromMcpActivity } from "../../agent/context/taskPaperLedgerRecorder";
 import { createProviderRequestScope } from "../../utils/providerTransport";
-import { renderMarkdownForNote } from "../../utils/markdown";
 import { resolveConfiguredModelCapabilities } from "../../utils/modelProviders";
 import {
-  CPR_RICH_CHART_MIME,
   fromCprChartAttachments,
   toCprChartAttachments,
 } from "../../utils/cprRichWidgets";
 import { PAPERS_ANNOTATION_IMAGES } from "../../services/pdf/annotationBudget";
 import { resolveCprPaperSessionId, validateCprPaperImages } from "../../utils/cprPapers";
 import { renderCprChartWidgets } from "./cprChartRenderer";
+import {
+  attachResponseSelectionCopy,
+  buildRenderedMarkdownClipboardPayload,
+} from "./responseClipboard";
 import { HTML_NS } from "../../utils/domHelpers";
+import { wireStartPageTipActions } from "./startPageTipActions";
+import { mountSyncJoinNotice } from "./syncJoinNotice";
+import { mountYearlyRecapCard } from "../yearlyRecap/recapInvite";
+import {
+  forgetChatDeletedElsewhere,
+  mountDeletedElsewhereNote,
+} from "./syncDeletedElsewhereNote";
+import { appendSelectedTextSections } from "./selectedTextPreviewSections";
 import {
   t,
-  getWelcomeHtml,
   getWebChatWelcomeHtml,
   getStandaloneLibraryChatStartPageHtml,
   getPaperChatStartPageHtml,
-  getNoPaperStartPageHtml,
-  getNoteEditingStartPageHtml,
 } from "../../utils/i18n";
 import {
-  appendMessage as appendStoredMessage,
   replaceConversationMessages as replaceStoredConversationMessages,
   restoreConversationMessages as restoreStoredConversationMessages,
-  clearConversation as clearStoredConversation,
-  pruneConversation,
+  appendMessage as appendStoredMessage,
   updateLatestUserMessage as updateStoredLatestUserMessage,
   updateLatestAssistantMessage as updateStoredLatestAssistantMessage,
+  updateAssistantMessageQuoteLocations as updateStoredAssistantMessageQuoteLocations,
   StoredChatMessage,
+  type UpdateLatestAssistantMessageOptions,
+  type UpdateLatestUserMessageOptions,
 } from "../../utils/chatStore";
-import { conversationRepository } from "../../core/conversations/repository";
+import {
+  conversationRepository,
+  RECENT_MESSAGE_WINDOW,
+} from "../../core/conversations/repository";
 import { pendingDeletionStore } from "../../core/conversations/pendingDeletionStore";
+import { storedMessageCursorOf } from "../../shared/conversationMessageSql";
+import {
+  getEarlierMessagesState,
+  noteWindowLoaded,
+  setEarlierMessagesLoading,
+} from "./earlierMessages";
 import { isConversationKeyRetiredInMemory } from "../../shared/conversationKeyLedger";
 import { filterMessagesInPendingTurns } from "./turnMessageUtils";
-import {
-  clearAgentConversationState,
-  clearPersistedAgentConversationRowsInTransaction,
-} from "./agentConversationCleanup";
+import { deleteTrailingTurnPairs } from "./editTruncation";
 import {
   appendCodexMessage,
   clearCodexConversationSessionMetadata,
-  pruneCodexConversation,
+  updateCodexAssistantMessageQuoteLocations,
   updateLatestCodexAssistantMessage,
   updateLatestCodexUserMessage,
 } from "../../codexAppServer/store";
-import { archiveCodexAppServerThread } from "../../codexAppServer/nativeClient";
+import { updateClaudeAssistantMessageQuoteLocations } from "../../claudeCode/store";
+import { detachRuntimeSessionForResend } from "./runtimeSessionReset";
+import { antigravityConversationStore } from "../../antigravity/store";
+import {
+  appendAntigravityConversationMessageWithinWriteLock,
+  updateLatestAntigravityConversationAssistantMessageWithinWriteLock,
+  updateLatestAntigravityConversationUserMessageWithinWriteLock,
+} from "../../antigravity/conversationWrites";
 import {
   enqueueConversationCleanupJob,
   performConversationCleanupJobAttempt,
@@ -81,38 +105,48 @@ import {
   captureClaudeSessionInfo,
   getClaudeBridgeRuntime,
   invalidateClaudeConversationSessionWithinWriteLock,
-  isClaudeConversationSystemActive,
   updateLatestClaudeConversationAssistantMessageWithinWriteLock,
   updateLatestClaudeConversationUserMessageWithinWriteLock,
 } from "../../claudeCode/runtime";
+import { getAntigravityRuntime } from "../../antigravity/runtime";
+import { getRememberedAntigravityModelCatalog } from "../../antigravity/modelCatalog";
 import { getCodexProfileSignature } from "../../codexAppServer/constants";
 import { clearCodexNativeReadLedgerForConversation } from "../../codexAppServer/nativeContextLedger";
 import { resolveConversationStorageSystem } from "../../shared/conversationStorageRouting";
+import {
+  assertNeverConversationSystem,
+  isRuntimeConversationSystem,
+  isRuntimeProviderLabel,
+  RUNTIME_CONVERSATION_SYSTEM_DESCRIPTORS,
+  sendsLocalPdfFiles,
+} from "../../core/conversations/conversationSystems";
 import { normalizeForcedSkillIds } from "../../shared/skillIds";
 import {
-  getCodexReasoningModePref,
-  getCodexRuntimeModelPref,
   isCodexAppServerModeEnabled,
   isCodexZoteroMcpToolsEnabled,
 } from "../../codexAppServer/prefs";
 import { getEffectiveCodexAppServerBinaryPath } from "../../codexAppServer/binaryPath";
 import { buildCodexAppServerReasoningConfig } from "../../codexAppServer/reasoning";
 import {
-  buildCodexNativeApprovalPendingAction,
-  buildCodexNativeApprovalResponseFromResolution,
   compactCodexAppServerConversation,
-  isCodexNativeBuiltInApprovalRequest,
   NO_CODEX_APP_SERVER_THREAD_TO_COMPACT_MESSAGE,
-  resolveCodexNativeApprovalRequest,
-  runCodexAppServerNativeTurn,
-  type CodexNativeApprovalRequest,
   type CodexNativeConversationScope,
-  type CodexNativeDiagnostics,
 } from "../../codexAppServer/nativeClient";
 import type { CodexNativeSkillContext } from "../../codexAppServer/nativeSkills";
-import { formatCodexZoteroMcpError } from "../../codexAppServer/mcpErrors";
-import { preflightClaudeBridgeLocalPdfCapability } from "../../agent/externalBackendBridge";
+import {
+  toAgentRuntimeRequestParams,
+  toCodexNativeSkillContext,
+  type BuildAgentRuntimeRequestParams,
+  type EffectiveRequestConfig,
+  type TurnRequestContext,
+} from "./requestContext";
+import {
+  bindClaudeBridgeConversationSystem,
+  preflightClaudeBridgeLocalPdfCapability,
+} from "../../agent/externalBackendBridge";
 import { validateLocalPdfDocumentBatch } from "../../agent/context/localDocumentBatch";
+import { resolveAgentPromptBudgetLimits } from "../../agent/context/promptBudget";
+import { runAutoCompactCommand } from "./autoCompactCommand";
 import {
   type ChatParams,
   ChatFileAttachment,
@@ -124,15 +158,11 @@ import {
   ReasoningEvent,
   ReasoningLevel as LLMReasoningLevel,
   UsageStats,
-  resolveSemanticSearchState,
   type ModelTurnOutcome,
 } from "../../utils/llmClient";
 import {
   appendContinuationText,
   callDirectChatTurnWithRecovery,
-  EMPTY_OUTPUT_LIMIT_MESSAGE,
-  resolveDirectChatResponseText,
-  resolveEmptyModelOutcomeMessage,
 } from "./directChatCompletion";
 import {
   getModelCapabilities,
@@ -143,16 +173,23 @@ import {
 } from "../../modelCapabilities";
 import {
   applyModelInputTokenCap,
+  resolveModelInputTokenLimit,
   type ModelInputTokenLimitSource,
 } from "../../utils/modelInputCap";
-import { subscribeModelProviderGroups } from "../../utils/modelProviders";
+import {
+  documentContextPlacementFor,
+  type DocumentContextPlacement,
+} from "../../utils/documentContextMessages";
+import {
+  getModelEntryById,
+  subscribeModelProviderGroups,
+} from "../../utils/modelProviders";
+import { createModelProviderGroupsPanelSync } from "./modelProviderPanelSync";
 import { formatDisplayModelName } from "../../utils/modelDisplayLabel";
 import type { ProviderProtocol } from "../../utils/providerProtocol";
 import { inferLegacyProviderProtocol } from "../../utils/providerProtocol";
 import { isLocalModelApiBase } from "../../utils/providerPresets";
 import {
-  PERSISTED_HISTORY_LIMIT,
-  MAX_FULL_TEXT_PAPER_CONTEXTS,
   MAX_SELECTED_IMAGES,
   formatFigureCountLabel,
   formatPaperCountLabel,
@@ -163,10 +200,10 @@ import {
   restoreChatScrollAfterRender,
   disposeChatScrollViewport,
   scheduleChatScrollReconciliation,
-  scheduleChatContentScroll,
   writeChatScrollTop,
   persistChatScrollSnapshotForConversationKey,
   setFollowBottomChatScrollSnapshot,
+  setChatBoxConversation,
   withScrollGuard,
 } from "./chatScrollSnapshots";
 import {
@@ -178,14 +215,28 @@ import {
   updateStreamingTurnNavigator,
 } from "./conversationTurnNavigator";
 import { resizeTextareaToContent } from "./textareaSizing";
+import {
+  PROGRESSIVE_CHAT_RENDER_FILL_STEP,
+  PROGRESSIVE_CHAT_RENDER_FRAME_BUDGET_MS,
+  clearPendingChatRender,
+  getPendingChatRender,
+  planProgressiveChatRenderRange,
+  resolveAnchorMessageIndex,
+  setPendingChatRender,
+  type PendingChatRender,
+} from "./progressiveChatRender";
 export { withScrollGuard } from "./chatScrollSnapshots";
 
 import { type BlockStreamFlushReason } from "./blockStreamCoalescer";
-import { createStreamingResponse } from "./streamingResponse";
 import {
-  getStreamInterruptionLabel,
-  resolveStreamInterruptionOutcome,
-} from "./streamInterruption";
+  createAssistantTurn,
+  finalizeCancelledAssistantMessage,
+} from "./assistantTurn";
+import { toStoredAssistantRow } from "./storedAssistantRow";
+import { toStoredUserRowPatch } from "./storedUserRow";
+import { createPastChatAttachHandler } from "./pastChatAttachHandler";
+import { setPastChatAttachHandler } from "../../services/pastConversations/attachSink";
+import { getStreamInterruptionLabel } from "./streamInterruption";
 import {
   restoreRetryUserSnapshot,
   takeRetryUserSnapshot,
@@ -204,12 +255,13 @@ import {
   getConversationForkLink,
   type ConversationForkLink,
 } from "../../shared/conversationForkLinks";
+import { normalizeGeneratedChatImages } from "../../shared/generatedImages";
 import {
-  isRenderableGeneratedImageSrc,
-  normalizeGeneratedChatImages,
-} from "../../shared/generatedImages";
-import { isEmbeddableGeneratedImage } from "../../services/images/generatedImageAssets";
+  isEmbeddableGeneratedImage,
+  keepGeneratedImageFiles,
+} from "../../services/images/generatedImageAssets";
 import { copyTextToClipboard } from "./clipboard";
+import { paintAnswerMarks } from "./answerMarks";
 import {
   capturePanelOperationLease,
   evaluatePanelOwnership,
@@ -217,59 +269,80 @@ import {
   type PanelOperationLease,
   renderPanelOwnershipBlocked,
   requireCurrentPanelOwnership,
+  resolveSelectionSurfaceForBody,
 } from "./panelHostOwnership";
-import { renderAssistantGeneratedImagesInto } from "./generatedImageRender";
-export { copyTextToClipboard } from "./clipboard";
-export {
-  copyGeneratedImageToClipboard,
+import {
+  isSideSurface,
+  type SelectionSurface,
+  type TornSurface,
+} from "./conversationSelection";
+import {
+  getReaderSelectionForSurface,
+  getReaderLevelForSurface,
+  getSelectedModelEntryForSurface,
+  surfaceChoices,
+} from "./surfaceChoices";
+import { readerRuntimeKeyForSystem } from "../../shared/readerSelection";
+import {
   renderAssistantGeneratedImagesInto,
+  openGeneratedImageFileUrl,
 } from "./generatedImageRender";
+export { copyTextToClipboard } from "./clipboard";
+export { copyGeneratedImageToClipboard } from "./generatedImageRender";
 import { ensureMineruCacheDirForAttachment } from "../../services/mineru/sync";
 import type {
   Message,
   ChatRuntimeMode,
   ReasoningProviderKind,
   ReasoningOption,
-  ReasoningLevelSelection,
   AdvancedModelParams,
   ChatAttachment,
   CollectionContextRef,
   NoteContextRef,
   TagContextRef,
+  AttachedConversationRef,
   SelectedTextContext,
   ResolvedSelectedTextAnchor,
   SelectedTextSource,
   PaperContextRef,
-  PaperContextSendMode,
   ContextAssemblyStrategy,
   ResolvedContextSource,
 } from "./types";
 import { resolveTargetedAssistantRerenders } from "./targetedRerender";
+import {
+  disposeChatMessageViews,
+  mountedAssistantViews,
+  type MountedAssistantView,
+  type MountedReasoningPanel,
+  type ReasoningPart,
+} from "./chatMessageViews";
+import {
+  getChatPanelExtensions,
+  isChatPanelReadOnly,
+  isChatPanelTurnRewriteDisabled,
+  type ChatPanelAssistantAction,
+  type ChatPanelAssistantActionInfo,
+} from "./chatPanelExtensions";
 import { withConversationWriteLock } from "../../shared/conversationWriteFence";
 import {
   createTurnUsageRecorder,
   type TurnUsageRecorder,
-  type UsageTurnFlushReason,
 } from "../../utils/usageTurnRecorder";
 import {
   chatHistory,
   conversationForkLinks,
   loadedConversationKeys,
+  readOnlyBorrowedConversationKeys,
   loadingConversationTasks,
   webChatIsolatedConversationKeys,
+  webChatSessionConversationKeys,
   selectedReasoningCache,
   selectedReasoningProviderCache,
-  selectedImageCache,
-  selectedFileAttachmentCache,
-  selectedPaperContextCache,
-  selectedCollectionContextCache,
-  selectedTagContextCache,
-  initializedConversationComposeContextKeys,
-  paperContextModeOverrides,
-  paperContentSourceOverrides,
+  reasoningCacheKey,
   activeContextPanels,
   unregisterContextPanel,
   activeContextPanelStateSync,
+  draftInputCache,
   getCancelledRequestId,
   getPendingRequestId,
   getAbortController,
@@ -279,8 +352,8 @@ import {
   finishRequest,
   isRequestActive,
   isRequestOwner,
-  nextRequestId,
   isRequestPending,
+  nextRequestId,
   setPendingRequestId,
   transferRequest,
   tryBeginRequest,
@@ -288,21 +361,31 @@ import {
   getResponseActionRunner,
   getForkSourceNavigationRunner,
   setPromptMenuTarget,
-  inlineEditTarget,
-  setInlineEditTarget,
-  inlineEditCleanup,
-  setInlineEditCleanup,
-  inlineEditInputSectionEl,
-  inlineEditInputSectionParent,
-  inlineEditInputSectionNextSib,
-  inlineEditSavedDraft,
-  setInlineEditInputSection,
-  setInlineEditSavedDraft,
-  selectedRuntimeModeCache,
   type ResponseActionKind,
   type ResponseActionTarget,
 } from "./state";
+import {
+  endInlineEdit,
+  endInlineEditSuperseded,
+  getInlineEditBorrowedInputSection,
+  getInlineEditCleanup,
+  getInlineEditSavedDraft,
+  getInlineEditTarget,
+  getLatestUserTurnTimestamp,
+  hasNewerUserTurnThanInlineEdit,
+  isInlineEditSuperseded,
+  mergeSupersededEditIntoDraft,
+  setInlineEditBorrowedInputSection,
+  setInlineEditCleanup,
+  setInlineEditSavedDraft,
+  setInlineEditTarget,
+} from "./inlineEditState";
 import { agentRunTraceCache, agentRunTraceLoadingTasks } from "./agentState";
+import {
+  matchesDrawnInput,
+  snapshotDrawnInput,
+  drawnMessageRecords,
+} from "./drawnMessageInputs";
 import {
   formatTime,
   setStatus,
@@ -314,6 +397,7 @@ import {
   resolvePromptText,
 } from "./textUtils";
 import { sanitizeText } from "../../utils/textSanitization";
+import { joinSelectedTextQuestions } from "../../services/context/selectedTextAnchorFormatting";
 import {
   createContextIcon,
   createSelectedTextSourceIcon,
@@ -331,19 +415,29 @@ import {
   normalizePaperContextRefs,
   normalizeCollectionContextRefs,
   normalizeTagContextRefs,
-  normalizeAttachmentContentHash,
+  normalizeAttachedConversationRefs,
 } from "../../services/context/normalizers";
+import {
+  collectConversationAttachedRefs,
+  normalizeAttachedConversationScope,
+  withoutAgentAttachedMarker,
+} from "../../services/pastConversations/pastConversationText";
+import {
+  addAttachedPastChatsToSimpleChatHistory,
+  pastChatHistoryCurrentMessage,
+  renderCodexCurrentTurnPastChatText,
+} from "./pastChatSimpleChatHistory";
+import {
+  formatAttachedConversationLabel,
+  refreshAttachedConversationExistence,
+} from "./pastConversationSource";
 import { positionMenuAtPointer } from "./menuPositioning";
 import { FULL_PDF_UNSUPPORTED_MESSAGE } from "./pdfSupportMessages";
 import {
   getAvailableModelEntries,
   getLastReasoningExpanded,
-  getLastUsedReasoningLevel,
-  getLastUsedReasoningLevelForProvider,
-  getSelectedModelEntry,
   getStringPref,
   setLastReasoningExpanded,
-  setLastUsedReasoningLevelForProvider,
 } from "./prefHelpers";
 import { resolveMultiContextPlan } from "./multiContextPlanner";
 import {
@@ -353,55 +447,91 @@ import {
   resolvePaperContextRefFromItem,
   type PaperContextDisplayCache,
 } from "../../services/paperContent/paperAttribution";
-import { buildPaperKey } from "../../services/paperContent/pdfContext";
+import { composeContextStore } from "./contexts/composeContextStore";
 import { resolveProviderCapabilities } from "../../providers";
 import {
   getActiveContextAttachmentFromTabs,
   resolveContextSourceItem,
   setSelectedTextContextEntries,
+  stripSelectedTextQuestionsForItem,
 } from "./contextResolution";
 import {
-  resolveActiveNoteSession,
   resolveConversationBaseItem,
   resolveConversationSystemForItem,
   resolveDisplayConversationKind,
 } from "./portalScope";
 import { isGlobalPortalItem } from "../../services/context/portalItems";
+import {
+  contextPlanStatus,
+  failedAnswerStatus,
+  preparingStatus,
+  readingStatus,
+} from "./footerStatus";
 import { shouldShowForkActionForAssistantTurn } from "./forkActionVisibility";
-import { buildChatHistoryNotePayload } from "./notes";
 import { readNoteSnapshot } from "../../services/notes/noteSnapshot";
-import { extractManagedBlobHash } from "../../services/attachmentStorage";
+import { resolveNoteEditingScope } from "../../services/notes/scope";
+import { getAttachedOpenNote } from "./noteEditing/openNoteContext";
+import { messageFileHashes } from "../../services/attachmentStorage";
 import { buildContextPlanSystemMessages } from "./requestSystemMessages";
 import { getWorkflowTestFinalRequestInterceptor } from "./workflowTestHooks";
 import { resolveSelectedTextAnchors } from "./selectedTextAnchors";
 import { canEditUserPromptTurn } from "./editability";
+import { renderAgentTrace, disposeAgentTrace } from "./agentTrace/render";
 import {
-  renderAgentTrace,
-  disposeAgentTrace,
-  renderPendingActionCard,
-} from "./agentTrace/render";
+  answerFigureIndexKey,
+  indexConversationAnswerFigures,
+} from "./answerFigureBlocks";
 import {
-  createCodexNativeActivityTraceController,
-  isCodexNativeAgentMessageItem,
-  noteExplicitCodexNativeSkillInvocations,
-  type CodexNativeActivityTraceController,
-} from "./codexNativeTrace/controller";
+  answerFigureRecipesForText,
+  answerFigureTokenIds,
+  type AnswerFigure,
+  type AnswerFigureIndex,
+} from "../../agent/figures/answerFigures";
 import {
-  conversationHasStreamingMessage,
+  answerFiguresForMessage,
+  onAnswerFigureResolved,
+} from "../../agent/figures/answerFigureResolver";
+import {
+  readConversationAnswerFigures,
+  readRunAnswerFigures,
+} from "../../agent/figures/conversationAnswerFigures";
+import {
+  normalizeAnswerFigureRecipes,
+  type AnswerFigureRecipe,
+} from "../../shared/answerFigureRecipes";
+import {
   finalizeAssistantMessageQuoteCitations,
+  prewarmQuoteSourcePageText,
   resetAssistantQuoteDisplay,
   validateLoadedConversationQuoteMessages,
 } from "./quoteValidation/scheduling";
+import {
+  reconcilePersistedQuoteLocations,
+  type QuoteLocationWriteRequest,
+} from "./quoteValidation/locationWriteBack";
 import { applyStableAnimationPhase } from "./stableAnimationPhase";
 import { createBeautifulUiDrive } from "./beautifulUiDrive";
 import { stripReceiptStatusForDisplay } from "../../agent/contracts/actionEvaluation";
-import { renderRenderedMarkdownInto } from "./renderedMarkdown";
-import { disposeStreamingMarkdown } from "./streamingMarkdown";
+import {
+  openHtmlPreviewViewer,
+  renderRenderedMarkdownInto,
+} from "./renderedMarkdown";
+import { CONTENT_FLAT_SCOPE_CLASS } from "./contentChrome";
+import {
+  buildTurnWindow,
+  mountSavedFileCards,
+  resolveAgentFilesTargetForPanelItem,
+  resolveHomeDir,
+} from "./savedFileCards";
+import {
+  disposeStreamingMarkdown,
+  renderStreamingMarkdownInto,
+} from "./streamingMarkdown";
 import { getWebSourceAnchorsFromTrace } from "../../webAccess/attribution";
 import type { WebSourceAnchor } from "../../webAccess/types";
 import { decorateWebSourceIndicators } from "./webSourceIndicators";
 import { toFileUrl } from "../../utils/pathFileUrl";
-import { replaceOwnerAttachmentRefs } from "../../utils/attachmentRefStore";
+import { reconcileConversationAttachmentRefs } from "./conversationAttachmentRefs";
 import { getNotesDirectoryConfig } from "../../utils/notesDirectoryConfig";
 import { getWebChatTargetByModelName } from "../../webchat/types";
 import {
@@ -416,29 +546,21 @@ import {
 } from "./citationContexts";
 import {
   buildSelectedTextQuoteCitations,
-  extractQuoteCitationsFromToolContent,
-  finalizeAssistantQuoteCitations,
   mergeQuoteCitations,
 } from "../../services/quotes/quoteCitations";
-import {
-  buildQuoteExpandedMarkdown,
-  getMessageQuoteDisplay,
-  QUOTE_RENDER_OCCURRENCE_PATTERN,
-} from "./quoteRenderPlan";
-import {
-  getAgentApi,
-  getCoreAgentRuntime,
-  initAgentSubsystem,
-} from "../../agent/index";
-import { getClaudeReasoningModePref } from "../../claudeCode/prefs";
+import { getMessageQuoteDisplay } from "./quoteRenderPlan";
+import { getCoreAgentRuntime, initAgentSubsystem } from "../../agent/index";
 import {
   appendAgentRunEventAfterLatest,
-  createAgentRunEventJournal,
   getAgentRunTrace,
+  listAgentRunEventsForRuns,
 } from "../../agent/store/traceStore";
 import { deliverPendingPlanDocumentMessage } from "../../agent/documents/publication";
 import { materialRefFromDocument } from "../../agent/documents/workflowMaterial";
-import { loadDocumentIdForMessageOwner } from "../../agent/documents/store";
+import {
+  listPlanDocumentOutboxForConversation,
+  loadDocumentIdsForMessageOwners,
+} from "../../agent/documents/store";
 import type { PlanDocument } from "../../agent/documents/types";
 import {
   applyHistoryCompression,
@@ -447,12 +569,9 @@ import {
 import type {
   AgentAttachmentResource,
   AgentAttachmentResourceSummary,
-  AgentConfirmationResolution,
-  AgentPendingAction,
   AgentRunEventRecord,
   AgentRuntimeRequestInput as AgentRuntimeRequest,
 } from "../../agent/types";
-import { getCodexNativeRawString } from "../../codexAppServer/nativeActivityStages";
 import { buildAgentStageEvent } from "../../agent/stageEvents";
 import {
   sendAgentTurn,
@@ -467,7 +586,6 @@ import {
   transferQueuedFollowUpThreadState,
 } from "./queuedFollowUps";
 import { getConversationKey } from "./conversationIdentity";
-import { recordContextCacheTelemetry } from "../../contextCache/manager";
 import { resolveContextAttachmentSupportFromMetadata } from "../../services/paperContent/contextAttachmentSupport";
 import { createLocalPdfResourceResolver } from "./setupHandlers/controllers/localPdfResourceResolver";
 import {
@@ -486,7 +604,13 @@ import {
 } from "./conversationProvisioning";
 
 export { getConversationKey } from "./conversationIdentity";
-export { renderAssistantMarkdownHtmlForChat } from "./renderedMarkdown";
+import {
+  classifyConversationKey,
+  isEphemeralConversationKey,
+} from "../../shared/conversationKeySpace";
+import { buildEphemeralBackgroundContextBlock } from "../../shared/ephemeralBackgroundContext";
+import { positiveIntOrNull } from "../../core/values";
+import { isPdfAttachment } from "./setupHandlers/controllers/pdfPaperModelInputController";
 
 /** Get AbortController constructor from global scope */
 function getAbortControllerCtor(): (new () => AbortController) | undefined {
@@ -546,6 +670,7 @@ export function setAgentRunTraceLoaderForTests(
   loader?: AgentRunTraceLoader,
 ): void {
   agentRunTraceLoader = loader || getAgentRunTrace;
+  webSourceAnchorsByRun.clear();
   if (!loader) {
     agentRunTraceCache.clear();
     agentRunTraceLoadingTasks.clear();
@@ -556,9 +681,39 @@ export function hasAgentRunTraceForTests(runId: string): boolean {
   return agentRunTraceCache.has((runId || "").trim());
 }
 
-function isEffectiveWebChatRequest(item: Zotero.Item): boolean {
+/**
+ * The surface showing `item`, for paths that act for a panel but were handed
+ * only its item. Several surfaces can show the same item object; a window's
+ * choices apply only when no sidebar panel shows it, and the standalone
+ * window's when it and a torn window both do.
+ */
+function resolveSurfaceForMountedItem(
+  item: Zotero.Item | null | undefined,
+): SelectionSurface {
+  if (!item) return "embedded";
+  let shownInWindow: "standalone" | TornSurface | null = null;
+  for (const [body, getItem] of activeContextPanels) {
+    if (getItem() !== item) continue;
+    const surface = resolveSelectionSurfaceForBody(body);
+    if (surface === "embedded") return "embedded";
+    // A side chat shows its own ephemeral item, never another surface's.
+    if (isSideSurface(surface)) return surface;
+    if (surface === "standalone" || !shownInWindow) shownInWindow = surface;
+  }
+  return shownInWindow || "embedded";
+}
+
+/**
+ * Whether `item`'s chat goes to WebChat for the given surface's choices.
+ * Callers with a panel body pass its surface: both surfaces can show the same
+ * item, and only one of them may be in WebChat.
+ */
+function isEffectiveWebChatRequest(
+  item: Zotero.Item,
+  surface?: SelectionSurface,
+): boolean {
   try {
-    const requestConfig = resolveEffectiveRequestConfig({ item });
+    const requestConfig = resolveEffectiveRequestConfig({ item, surface });
     return (
       requestConfig.authMode === "webchat" ||
       requestConfig.providerProtocol === "web_sync"
@@ -566,6 +721,81 @@ function isEffectiveWebChatRequest(item: Zotero.Item): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * Whether a live panel other than `exceptBody` shows the conversation outside
+ * WebChat (the other surface still on an API model, say).
+ */
+export function isConversationShownOutsideWebChat(
+  conversationKey: number,
+  exceptBody?: Element | null,
+  isWebChatPanel: (body: Element, item: Zotero.Item) => boolean = (
+    body,
+    item,
+  ) => isEffectiveWebChatRequest(item, resolveSelectionSurfaceForBody(body)),
+): boolean {
+  for (const [body, getItem] of activeContextPanels) {
+    if (body === exceptBody || !isLivePanelBody(body)) continue;
+    const item = getItem?.() || null;
+    if (!item) continue;
+    if (getPanelBodyConversationKey(body, item) !== conversationKey) continue;
+    if (!isWebChatPanel(body, item)) return true;
+  }
+  return false;
+}
+
+/**
+ * WebChat isolation empties a conversation's shared in-memory history. It
+ * never touches a conversation another panel shows outside WebChat: the panel
+ * entering WebChat moves to its own WebChat session instead. A conversation
+ * already isolated stays isolated.
+ */
+export function canIsolateConversationForWebChat(
+  conversationKey: number,
+  body?: Element | null,
+  isWebChatPanel?: (body: Element, item: Zotero.Item) => boolean,
+): boolean {
+  return (
+    webChatIsolatedConversationKeys.has(conversationKey) ||
+    !isConversationShownOutsideWebChat(conversationKey, body, isWebChatPanel)
+  );
+}
+
+/**
+ * Whether a panel entering WebChat on `conversationKey` moves to its paper's
+ * own WebChat session instead of keeping the chat it is on.
+ *
+ * A paper panel stays only on a WebChat session row it already holds. Being
+ * isolated for WebChat is not enough: another panel on the same paper may
+ * have emptied the paper's ordinary chat for WebChat in place and then moved
+ * to the session, and this panel must follow it there so both show the same
+ * WebChat chat. A library chat stays in place unless another panel shows it
+ * outside WebChat.
+ */
+export function shouldMoveToOwnWebChatSession(params: {
+  conversationKey: number;
+  paperMode: boolean;
+  body?: Element | null;
+  isWebChatPanel?: (body: Element, item: Zotero.Item) => boolean;
+}): boolean {
+  const { conversationKey } = params;
+  const hasWebChatHistory =
+    webChatIsolatedConversationKeys.has(conversationKey) &&
+    chatHistory.has(conversationKey);
+  if (params.paperMode) {
+    return !(
+      hasWebChatHistory && webChatSessionConversationKeys.has(conversationKey)
+    );
+  }
+  return (
+    !hasWebChatHistory &&
+    !canIsolateConversationForWebChat(
+      conversationKey,
+      params.body,
+      params.isWebChatPanel,
+    )
+  );
 }
 
 function isolateWebChatConversationKey(
@@ -583,19 +813,12 @@ function isolateWebChatConversationKey(
   loadedConversationKeys.add(key);
 }
 
-function normalizeConversationScopeInt(value: unknown): number | null {
-  const parsed = Number(value);
-  if (!Number.isFinite(parsed) || parsed <= 0) return null;
-  return Math.floor(parsed);
-}
-
 function buildConversationRegistryScopeForItem(
   item: Zotero.Item,
   conversationKey: number,
   conversationSystem?: ConversationSystem | null,
 ): ConversationRegistryScope | null {
-  const normalizedConversationKey =
-    normalizeConversationScopeInt(conversationKey);
+  const normalizedConversationKey = positiveIntOrNull(conversationKey);
   if (!normalizedConversationKey) return null;
   const storageSystem = resolveConversationStorageSystemForItem({
     item,
@@ -603,7 +826,7 @@ function buildConversationRegistryScopeForItem(
   });
   if (!storageSystem) return null;
   const kind = resolveDisplayConversationKind(item);
-  const libraryID = normalizeConversationScopeInt(item?.libraryID);
+  const libraryID = positiveIntOrNull(item?.libraryID);
   if (!kind || !libraryID) return null;
   if (kind === "global") {
     return {
@@ -614,9 +837,8 @@ function buildConversationRegistryScopeForItem(
     };
   }
   const baseItem = resolveConversationBaseItem(item);
-  const paperItemID = normalizeConversationScopeInt(baseItem?.id);
-  const paperLibraryID =
-    normalizeConversationScopeInt(baseItem?.libraryID) || libraryID;
+  const paperItemID = positiveIntOrNull(baseItem?.id);
+  const paperLibraryID = positiveIntOrNull(baseItem?.libraryID) || libraryID;
   if (!paperItemID || !paperLibraryID) return null;
   return {
     conversationKey: normalizedConversationKey,
@@ -632,6 +854,14 @@ async function validateConversationScopeForItem(params: {
   conversationKey: number;
   conversationSystem?: ConversationSystem | null;
 }): Promise<boolean> {
+  // A temporary side chat has no catalog or registry row: it is valid for an
+  // item of its own kind (paper or library) and is never provisioned.
+  if (isEphemeralConversationKey(params.conversationKey)) {
+    return (
+      classifyConversationKey(params.conversationKey)?.kind ===
+      resolveDisplayConversationKind(params.item)
+    );
+  }
   await provisionConversationScopeForItem({
     item: params.item,
     conversationSystem: params.conversationSystem,
@@ -641,7 +871,7 @@ async function validateConversationScopeForItem(params: {
     params.conversationKey,
     params.conversationSystem,
   );
-  if (!scope) return !resolveActiveNoteSession(params.item);
+  if (!scope) return true;
   const validation = await getConversationScopeValidationDetails(scope);
   if (!validation.valid) {
     const targetLabel =
@@ -667,7 +897,7 @@ function collectMessagePaperContextIds(
 ): void {
   if (!Array.isArray(refs)) return;
   for (const ref of refs) {
-    const itemID = normalizeConversationScopeInt(ref?.itemId);
+    const itemID = positiveIntOrNull(ref?.itemId);
     if (itemID) out.add(itemID);
   }
 }
@@ -676,12 +906,9 @@ export function storedMessagesMatchActivePaper(
   item: Zotero.Item,
   storedMessages: StoredChatMessage[],
 ): boolean {
-  // Note ownership is checked against the registered note item before loading.
-  // A note's references need not contain its own ID as a paper citation.
-  if (resolveActiveNoteSession(item)) return true;
   if (resolveDisplayConversationKind(item) !== "paper") return true;
   const baseItem = resolveConversationBaseItem(item);
-  const activePaperItemID = normalizeConversationScopeInt(baseItem?.id);
+  const activePaperItemID = positiveIntOrNull(baseItem?.id);
   if (!activePaperItemID) return true;
   const ids = new Set<number>();
   for (const message of storedMessages) {
@@ -697,6 +924,96 @@ export function storedMessagesMatchActivePaper(
 
 function isCompactCommandText(text: string): boolean {
   return /^\/compact(?:\s|$)/i.test((text || "").trim());
+}
+
+/**
+ * Runs `/autocompact …` for the chat on `item`: shows or changes when the
+ * chat's runtime compacts on its own (autoCompactCommand), and leaves the
+ * answer in the chat as a divider like the one /compact leaves. No turn
+ * starts and nothing is sent to a model.
+ */
+export async function runAutoCompactCommandInChat(params: {
+  body: Element;
+  item: Zotero.Item;
+  text: string;
+  model?: string;
+  apiBase?: string;
+  authMode?: Parameters<
+    typeof resolveEffectiveConversationSystem
+  >[0]["authMode"];
+  providerProtocol?: ProviderProtocol;
+  modelEntryId?: string;
+  modelProviderLabel?: string;
+  advanced?: AdvancedModelParams;
+}): Promise<void> {
+  const { body, item } = params;
+  const system = resolveEffectiveConversationSystem(params);
+  const storageSystem =
+    resolveConversationStorageSystemForItem({
+      item,
+      conversationSystem: system,
+    }) || system;
+  const conversationKey = getConversationKey(item);
+  const model = params.model || "";
+  const budget = resolveAgentPromptBudgetLimits({
+    model,
+    inputTokenCap: params.advanced?.inputTokenCap,
+    apiBase: params.apiBase,
+    providerProtocol: params.providerProtocol,
+    authMode: params.authMode,
+    profileOverride: params.advanced?.profileOverride,
+    outputTokenLimit: params.advanced?.outputTokenLimit,
+  });
+  // Claude Code reports its real context window once a turn has run; its
+  // compaction is measured against that window.
+  const snapshot = contextUsageSnapshots.get(conversationKey);
+  const contextWindow =
+    system === "claude_code" &&
+    snapshot?.contextWindowIsAuthoritative &&
+    snapshot.contextWindow
+      ? snapshot.contextWindow
+      : budget.contextWindow;
+  const notice = runAutoCompactCommand(params.text, {
+    system,
+    modelLabel: model,
+    limits: { contextWindow, inputBudgetTokens: budget.softLimitTokens },
+  });
+  const message: Message = {
+    role: "assistant",
+    // The divider's first line; a second line is its quieter hint.
+    text: notice.hint ? `${notice.text}\n${notice.hint}` : notice.text,
+    timestamp: Date.now(),
+    runMode: "agent",
+    modelName: model || undefined,
+    modelEntryId: params.modelEntryId,
+    modelProviderLabel: params.modelProviderLabel,
+    compactMarker: true,
+  };
+  if (!chatHistory.has(conversationKey)) chatHistory.set(conversationKey, []);
+  chatHistory.get(conversationKey)!.push(message);
+  const panelUpdates = createPanelUpdateHelpers(
+    body,
+    item,
+    conversationKey,
+    getPanelRequestUI(body),
+  );
+  panelUpdates.refreshChatSafely();
+  await persistConversationMessage(
+    conversationKey,
+    {
+      role: "assistant",
+      text: message.text,
+      timestamp: message.timestamp,
+      runMode: message.runMode,
+      modelName: message.modelName,
+      modelEntryId: message.modelEntryId,
+      modelProviderLabel: message.modelProviderLabel,
+      compactMarker: true,
+    },
+    storageSystem,
+  );
+  // The send set "Preparing…"; nothing else replaces it.
+  panelUpdates.setStatusSafely("Ready", "ready");
 }
 
 function removeMessageReference(history: Message[], message: Message): void {
@@ -717,43 +1034,6 @@ function appendReasoningPart(base: string | undefined, next?: string): string {
 
 function isReasoningExpandedByDefault(): boolean {
   return getLastReasoningExpanded();
-}
-
-function setHistoryControlsDisabled(body: Element, disabled: boolean): void {
-  const historyNewBtn = body.querySelector(
-    "#llm-history-new",
-  ) as HTMLButtonElement | null;
-  if (historyNewBtn) {
-    historyNewBtn.disabled = disabled;
-    historyNewBtn.setAttribute("aria-disabled", disabled ? "true" : "false");
-    if (disabled) {
-      historyNewBtn.setAttribute("aria-expanded", "false");
-    }
-  }
-  const historyToggleBtn = body.querySelector(
-    "#llm-history-toggle",
-  ) as HTMLButtonElement | null;
-  if (historyToggleBtn) {
-    historyToggleBtn.disabled = disabled;
-    historyToggleBtn.setAttribute("aria-disabled", disabled ? "true" : "false");
-    if (disabled) {
-      historyToggleBtn.setAttribute("aria-expanded", "false");
-    }
-  }
-  if (disabled) {
-    const historyNewMenu = body.querySelector(
-      "#llm-history-new-menu",
-    ) as HTMLDivElement | null;
-    if (historyNewMenu) {
-      historyNewMenu.style.display = "none";
-    }
-    const historyMenu = body.querySelector(
-      "#llm-history-menu",
-    ) as HTMLDivElement | null;
-    if (historyMenu) {
-      historyMenu.style.display = "none";
-    }
-  }
 }
 
 function resolveMultimodalRetryHint(
@@ -796,33 +1076,7 @@ function resolveMultimodalRetryHint(
 function openStoredAttachmentFromMessage(attachment: ChatAttachment): boolean {
   const fileUrl = toFileUrl(attachment.storedPath);
   if (!fileUrl) return false;
-  return openFileUrl(fileUrl);
-}
-
-function openFileUrl(fileUrl: string): boolean {
-  try {
-    const launch = (Zotero as any).launchURL as
-      | ((url: string) => void)
-      | undefined;
-    if (typeof launch === "function") {
-      launch(fileUrl);
-      return true;
-    }
-  } catch (_err) {
-    void _err;
-  }
-  try {
-    const win = Zotero.getMainWindow?.() as
-      | (Window & { open?: (url?: string, target?: string) => unknown })
-      | null;
-    if (win?.open) {
-      win.open(fileUrl, "_blank");
-      return true;
-    }
-  } catch (_err) {
-    void _err;
-  }
-  return false;
+  return openGeneratedImageFileUrl(fileUrl);
 }
 
 function normalizeSelectedTexts(
@@ -883,26 +1137,90 @@ function normalizeTagContexts(tagContexts: unknown): TagContextRef[] {
   return normalizeTagContextRefs(tagContexts, { sanitizeText });
 }
 
+function normalizeAttachedConversations(
+  attachedConversations: unknown,
+): AttachedConversationRef[] {
+  return normalizeAttachedConversationRefs(attachedConversations, {
+    sanitizeText,
+  });
+}
+
+/**
+ * Every past chat attached in a conversation (its visible user messages plus
+ * the message being sent): the chats past_chat_read may open. Deduplicated on
+ * system and key, with no cap; each message keeps its own limit of three.
+ */
+function collectAttachedConversationScope(
+  conversationKey: number,
+  currentAttachedConversations: unknown,
+): AttachedConversationRef[] {
+  return collectConversationAttachedRefs(
+    [
+      ...filterMessagesInPendingTurns(
+        conversationKey,
+        chatHistory.get(conversationKey) || [],
+      ),
+      { attachedConversations: currentAttachedConversations },
+    ],
+    { sanitizeText },
+  );
+}
+
+function collectAttachedConversationRefs(
+  messages: readonly { attachedConversations?: unknown }[],
+): AttachedConversationRef[] {
+  const refs: AttachedConversationRef[] = [];
+  for (const message of messages) {
+    if (message.attachedConversations) {
+      refs.push(
+        ...normalizeAttachedConversations(message.attachedConversations),
+      );
+    }
+  }
+  return refs;
+}
+
+/**
+ * Looks up whether the past chats attached to these messages still exist.
+ * The message renderer is synchronous and reads the result from a cache.
+ * Resolves true when a chat turned out to be deleted.
+ */
+async function refreshAttachedConversationChecks(
+  messages: readonly { attachedConversations?: unknown }[],
+): Promise<boolean> {
+  const refs = collectAttachedConversationRefs(messages);
+  if (!refs.length) return false;
+  try {
+    return await refreshAttachedConversationExistence(refs);
+  } catch (err) {
+    appLogger.warn("LLM: attached conversation check failed", err);
+    return false;
+  }
+}
+
+/** Re-checks a loaded chat's attached past chats and repaints on a change. */
+function recheckAttachedConversationsInBackground(
+  conversationKey: number,
+): void {
+  const messages = chatHistory.get(conversationKey) || [];
+  if (!collectAttachedConversationRefs(messages).length) return;
+  void refreshAttachedConversationChecks(messages).then((changed) => {
+    if (!changed) return;
+    for (const [body, getItem] of activeContextPanels) {
+      const panelItem = getItem();
+      if (!panelItem || getConversationKey(panelItem) !== conversationKey) {
+        continue;
+      }
+      refreshConversationPanels(body, panelItem);
+      return;
+    }
+  });
+}
+
 function resolveAutoLoadedPaperContextForItem(
   item: Zotero.Item,
   contextSource?: ResolvedContextSource | null,
 ): PaperContextRef | null {
-  const activeNoteSession = resolveActiveNoteSession(item);
-  if (activeNoteSession?.noteKind === "standalone") {
-    return null;
-  }
-  if (
-    activeNoteSession?.noteKind === "item" &&
-    activeNoteSession.parentItemId
-  ) {
-    const parentItem = Zotero.Items.get(activeNoteSession.parentItemId) || null;
-    if (!parentItem?.isRegularItem?.()) return null;
-    const activeContextItem = getActiveContextAttachmentFromTabs();
-    if (activeContextItem?.parentID === activeNoteSession.parentItemId) {
-      return resolvePaperContextRefFromAttachment(activeContextItem);
-    }
-    return resolvePaperContextRefFromItem(parentItem);
-  }
   if (resolveDisplayConversationKind(item) === "global") {
     return null;
   }
@@ -953,38 +1271,6 @@ function resolveLibraryDisplayName(libraryID: number): string | undefined {
   return libraries?.userLibraryID === libraryID ? "My Library" : undefined;
 }
 
-function buildActiveNoteContextBlock(
-  item: Zotero.Item | null | undefined,
-): string {
-  // Inject whenever a note session is active — regardless of whether the user
-  // has selected any text in the editor. The note-edit selection entries are
-  // still shown as individual "Editing" snippets; this block always provides
-  // the full note content as base context.
-  if (!resolveActiveNoteSession(item)) {
-    return "";
-  }
-  const snapshot = readNoteSnapshot(item);
-  if (!snapshot || !snapshot.text.trim()) {
-    return snapshot
-      ? [
-          "Current active Zotero note:",
-          `Title: ${snapshot.title}`,
-          "Note content is currently empty.",
-        ].join("\n")
-      : "";
-  }
-  const parentLine = snapshot.parentItemId
-    ? `Parent item ID: ${snapshot.parentItemId}`
-    : "Standalone note";
-  return [
-    "Current active Zotero note:",
-    `Title: ${snapshot.title}`,
-    parentLine,
-    "Note content:",
-    `"""\n${snapshot.text}\n"""`,
-  ].join("\n");
-}
-
 function collectRecentPaperContexts(history: Message[]): PaperContextRef[] {
   const out: PaperContextRef[] = [];
   const seen = new Set<string>();
@@ -1002,28 +1288,125 @@ function collectRecentPaperContexts(history: Message[]): PaperContextRef[] {
   return out;
 }
 
-function collectAttachmentHashesFromStoredMessages(
-  messages: StoredChatMessage[],
-): string[] {
-  const hashes = new Set<string>();
-  for (const message of messages) {
-    const attachments = Array.isArray(message.attachments)
-      ? message.attachments
-      : [];
-    for (const attachment of attachments) {
-      if (!attachment || attachment.category === "image") continue;
-      const contentHash =
-        normalizeAttachmentContentHash(attachment.contentHash) ||
-        extractManagedBlobHash(attachment.storedPath);
-      if (!contentHash) continue;
-      hashes.add(contentHash);
-    }
-  }
-  return Array.from(hashes);
-}
-
 function getMessageSelectedTexts(message: Message): string[] {
   return normalizeSelectedTexts(message.selectedTexts, message.selectedText);
+}
+
+/**
+ * The question attached to the sent chip at `index`, if any. The structured
+ * contexts normally line up with `selectedTexts`; when they do not, the
+ * first context with the same text is used. Messages without structured
+ * contexts have no question.
+ */
+function getMessageSelectedTextQuery(
+  message: Message,
+  index: number,
+  text: string,
+): string {
+  const contexts = Array.isArray(message.selectedTextContexts)
+    ? message.selectedTextContexts
+    : [];
+  const byIndex = contexts[index];
+  const context =
+    byIndex && sanitizeText(byIndex.text || "").trim() === text
+      ? byIndex
+      : contexts.find(
+          (entry) => sanitizeText(entry?.text || "").trim() === text,
+        );
+  return typeof context?.userQuery === "string" ? context.userQuery.trim() : "";
+}
+
+function normalizeComparableQuestionText(value: string): string {
+  return sanitizeText(value).replace(/\s+/g, " ").trim();
+}
+
+/**
+ * True when the message text is only the chip questions joined together,
+ * which happens when the composer was empty at send time. The sent bubble
+ * then shows each question under its own selection instead of the body.
+ */
+export function isMessageTextDerivedFromChipQuestions(
+  message: Pick<Message, "text" | "selectedTextContexts">,
+): boolean {
+  if (!Array.isArray(message.selectedTextContexts)) return false;
+  const joined = normalizeComparableQuestionText(
+    joinSelectedTextQuestions(message.selectedTextContexts, sanitizeText),
+  );
+  if (!joined) return false;
+  return normalizeComparableQuestionText(message.text || "") === joined;
+}
+
+/**
+ * The text a new inline edit puts in the composer. A turn whose text is only
+ * the joined chip questions starts empty, because the restored chips carry
+ * those questions.
+ */
+export function getInlineEditPrefillText(
+  message: Pick<Message, "text" | "selectedTextContexts">,
+): string {
+  return isMessageTextDerivedFromChipQuestions(message)
+    ? ""
+    : message.text || "";
+}
+
+/**
+ * The sent chips that render expanded, ascending. A chip with a question
+ * always shows its card, so for it "expanded" means the selection shows in
+ * full instead of the three-line clamp; a chip without a question shows a
+ * bar whose card is open. A stored toggle choice wins; otherwise the chips
+ * with a question are expanded only when openQuestionChips asks for it (the
+ * sent turn passes false, so they start clamped), plus the single chip that
+ * older state marked as expanded.
+ */
+export function getMessageSelectedTextExpandedIndices(
+  message: Pick<
+    Message,
+    | "selectedTextExpandedIndices"
+    | "selectedTextExpandedIndex"
+    | "selectedTextExpanded"
+  >,
+  hasQuestion: readonly boolean[],
+  options: { openQuestionChips: boolean } = { openQuestionChips: false },
+): number[] {
+  const count = hasQuestion.length;
+  const inRange = (index: number) =>
+    Number.isInteger(index) && index >= 0 && index < count;
+  if (Array.isArray(message.selectedTextExpandedIndices)) {
+    return Array.from(
+      new Set(message.selectedTextExpandedIndices.filter(inRange)),
+    ).sort((a, b) => a - b);
+  }
+  const expanded = new Set<number>();
+  if (options.openQuestionChips) {
+    hasQuestion.forEach((flag, index) => {
+      if (flag) expanded.add(index);
+    });
+  }
+  const legacyIndex = getMessageSelectedTextExpandedIndex(
+    message as Message,
+    count,
+  );
+  if (legacyIndex >= 0) expanded.add(legacyIndex);
+  return Array.from(expanded).sort((a, b) => a - b);
+}
+
+/**
+ * Toggles one sent chip. Chips with a question clamp and unclamp on their
+ * own; chips without one keep the old rule of one open at a time.
+ */
+export function toggleSelectedTextExpandedIndex(
+  expanded: readonly number[],
+  index: number,
+  hasQuestion: readonly boolean[],
+): number[] {
+  if (expanded.includes(index)) {
+    return expanded.filter((entry) => entry !== index);
+  }
+  const next = hasQuestion[index]
+    ? [...expanded]
+    : expanded.filter((entry) => hasQuestion[entry]);
+  next.push(index);
+  return Array.from(new Set(next)).sort((a, b) => a - b);
 }
 
 /**
@@ -1151,10 +1534,36 @@ export function buildAssistantResponseActionTarget(params: {
       ? webSourceAnchors.map((anchor) => ({
           offset: anchor.offset,
           sources: anchor.sources.map((source) => ({ ...source })),
+          ...(anchor.placement ? { placement: anchor.placement } : {}),
         }))
       : undefined,
     agentRunId: message.agentRunId,
+    ...(menuContent.contentText.includes("[[figure:")
+      ? {
+          answerFigures: answerFiguresForMessage(
+            message,
+            getConversationAnswerFigures(
+              chatHistory.get(conversationKey) || [],
+            ),
+          ),
+        }
+      : {}),
   };
+}
+
+/** Cmd/Ctrl+C on part of an answer copies what the response menu's Copy does. */
+function attachAssistantResponseCopy(params: {
+  bubble: HTMLElement;
+  item: Zotero.Item;
+  message: Message;
+  pairedUserMessage: Message | null;
+  conversationKey: number;
+}): void {
+  const { bubble, ...turn } = params;
+  if (!shouldAttachAssistantResponseContextMenu(turn.message)) return;
+  attachResponseSelectionCopy(bubble, (selectedText) =>
+    buildAssistantResponseActionTarget({ ...turn, selectedText }),
+  );
 }
 
 function buildAssistantResponseDeleteTarget(params: {
@@ -1192,19 +1601,9 @@ export function invokeResponseMenuActionButton(params: {
   if (!target) return false;
   const runner = getResponseActionRunner(body);
   if (!runner) return false;
-  setResponseMenuTarget(target);
+  setResponseMenuTarget(body, target);
   void runner(action, target);
   return true;
-}
-
-export function shouldDecorateInterleavedAgentTraceCitations(params: {
-  agentTraceEl: Element | null;
-  agentUsesInterleavedText: boolean;
-  streaming?: boolean;
-}): boolean {
-  return Boolean(
-    params.agentTraceEl && params.agentUsesInterleavedText && !params.streaming,
-  );
 }
 
 function attachAssistantResponseContextMenu(params: {
@@ -1279,7 +1678,7 @@ function attachAssistantResponseContextMenu(params: {
       retryModelMenu.classList.remove("llm-model-menu-open");
       retryModelMenu.style.display = "none";
     }
-    setPromptMenuTarget(null);
+    setPromptMenuTarget(body, null);
     // If the user has text selected within this bubble, extract just that
     // portion. Otherwise fall back to the full raw markdown source.
     const selectedText = getSelectedTextWithinBubble(doc, bubble);
@@ -1291,7 +1690,7 @@ function attachAssistantResponseContextMenu(params: {
       selectedText,
     });
     if (!menuTarget) return;
-    setResponseMenuTarget(menuTarget);
+    setResponseMenuTarget(body, menuTarget);
     positionMenuAtPointer(body, responseMenu, me.clientX, me.clientY);
   });
 }
@@ -1303,6 +1702,8 @@ function canShowForkActionForAssistantTurn(
   assistantTimestamp: unknown,
   assistantMessage?: Message | null,
 ): boolean {
+  // A read-only body or a side chat never forks (chatPanelExtensions).
+  if (isChatPanelTurnRewriteDisabled(body)) return false;
   return shouldShowForkActionForAssistantTurn({
     body,
     item,
@@ -1384,6 +1785,43 @@ function appendMessageMetaActionButton(params: {
   return button;
 }
 
+/**
+ * Shows secondary footer actions behind a "more" button; hovering or focusing
+ * the group shows them in its place. A single action stays visible.
+ */
+function appendMessageActionsOverflow(
+  doc: Document,
+  actions: HTMLElement,
+  overflow: HTMLElement,
+): void {
+  if (overflow.childElementCount === 0) return;
+  if (overflow.childElementCount === 1) {
+    actions.appendChild(overflow.firstElementChild!);
+    return;
+  }
+  const group = doc.createElement("span") as HTMLSpanElement;
+  group.className = "llm-message-actions-more";
+  const more = appendMessageMetaActionButton({
+    doc,
+    actions: group,
+    className: "llm-message-action-more",
+    title: "More actions",
+  });
+  more.setAttribute("aria-haspopup", "true");
+  more.addEventListener("click", (event: Event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    group.classList.add("is-open");
+    (overflow.firstElementChild as HTMLElement | null)?.focus();
+  });
+  group.addEventListener("focusout", (event: Event) => {
+    const next = (event as FocusEvent).relatedTarget as Node | null;
+    if (!next || !group.contains(next)) group.classList.remove("is-open");
+  });
+  group.appendChild(overflow);
+  actions.appendChild(group);
+}
+
 export function appendUserMessageCopyAction(params: {
   body: Element;
   doc: Document;
@@ -1422,6 +1860,39 @@ export function appendUserMessageCopyAction(params: {
     if (status) setStatus(status, t("Copied query"), "ready");
   });
   return button;
+}
+
+function appendExtraAssistantActionButtons(params: {
+  doc: Document;
+  actions: HTMLElement;
+  extraActions: readonly ChatPanelAssistantAction[];
+  info: ChatPanelAssistantActionInfo;
+}): void {
+  for (const action of params.extraActions) {
+    const id = action.id.replace(/[^A-Za-z0-9_-]/g, "");
+    if (!id) continue;
+    const button = appendMessageMetaActionButton({
+      doc: params.doc,
+      actions: params.actions,
+      className: `llm-message-action-${id}`,
+      title: action.label,
+      conversationKey: params.info.conversationKey,
+      assistantTimestamp: params.info.timestamp,
+    });
+    button.dataset.extraAction = id;
+    button.addEventListener("click", (event: Event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (typeof event.stopImmediatePropagation === "function") {
+        event.stopImmediatePropagation();
+      }
+      try {
+        action.run({ ...params.info });
+      } catch (err) {
+        appLogger.warn("LLM: chat panel extra action failed", err);
+      }
+    });
+  }
 }
 
 export function appendAssistantResponseExpandAction(params: {
@@ -1472,27 +1943,40 @@ function getUserBubbleElement(wrapper: HTMLElement): HTMLDivElement | null {
   return null;
 }
 
-export function syncUserContextAlignmentWidths(body: Element): void {
+/**
+ * Gives each lined-up prompt its bubble's width. `drawn`: only these prompts,
+ * just drawn; a prompt's width changes only when it is drawn or the panel's
+ * width changes, and measuring every prompt of a long chat each time a few
+ * were drawn cost as much as drawing them.
+ */
+export function syncUserContextAlignmentWidths(
+  body: Element,
+  drawn?: readonly HTMLElement[],
+): void {
   const chatBox = body.querySelector("#llm-chat-box") as HTMLDivElement | null;
   if (!chatBox) return;
-  const wrappers = Array.from(
-    chatBox.querySelectorAll(
-      ".llm-message-wrapper.user.llm-user-context-aligned",
-    ),
-  ) as HTMLDivElement[];
-  for (const wrapper of wrappers) {
+  const wrappers = drawn
+    ? drawn.filter((wrapper) => wrapper.parentElement === chatBox)
+    : (Array.from(
+        chatBox.querySelectorAll(
+          ".llm-message-wrapper.user.llm-user-context-aligned",
+        ),
+      ) as HTMLElement[]);
+  // Read every width first, then write: a layout read after each style
+  // write forced a synchronous reflow per message. A wrapper's width only
+  // sizes its own context rows, so batching does not change the result.
+  const widths = wrappers.map((wrapper) => {
     const bubble = getUserBubbleElement(wrapper);
-    if (!bubble) {
-      wrapper.style.removeProperty("--llm-user-bubble-width");
-      continue;
-    }
-    const bubbleWidth = Math.round(bubble.getBoundingClientRect().width);
+    return bubble ? Math.round(bubble.getBoundingClientRect().width) : 0;
+  });
+  wrappers.forEach((wrapper, index) => {
+    const bubbleWidth = widths[index];
     if (bubbleWidth > 0) {
       wrapper.style.setProperty("--llm-user-bubble-width", `${bubbleWidth}px`);
     } else {
       wrapper.style.removeProperty("--llm-user-bubble-width");
     }
-  }
+  });
 }
 
 /** Legacy cumulative API token usage per conversation key for this UI session. */
@@ -1579,39 +2063,114 @@ function renderContextUsageSnapshot(
   );
 }
 
+/**
+ * Last display estimate per conversation. Every full render recomputes the
+ * gauge, and the estimate walks the whole history (and, above the soft limit,
+ * drops messages one by one), so switching back to a long conversation paid
+ * for it again although nothing had changed. The cap result depends only on
+ * the history messages and the resolved limit, so the key holds both.
+ */
+const historyContextUsageEstimates = new Map<
+  number,
+  { signature: string; snapshot: ContextUsageSnapshot | undefined }
+>();
+const HISTORY_CONTEXT_USAGE_ESTIMATE_LIMIT = 64;
+
+function buildHistoryContextUsageSignature(
+  history: Message[],
+  limitTokens: number,
+  limitSource: ModelInputTokenLimitSource,
+): string {
+  let totalTextLength = 0;
+  for (const message of history) totalTextLength += message.text?.length || 0;
+  const last = history[history.length - 1];
+  return [
+    limitTokens,
+    limitSource,
+    history.length,
+    history[0]?.timestamp ?? "",
+    last?.timestamp ?? "",
+    last?.role ?? "",
+    last?.text?.length ?? 0,
+    totalTextLength,
+  ].join("\u0000");
+}
+
 function estimateHistoryContextUsageSnapshot(
   item: Zotero.Item,
   history: Message[],
+  surface?: SelectionSurface,
+  conversationKey?: number,
 ): ContextUsageSnapshot | undefined {
   if (!history.length) return undefined;
-  const effectiveRequestConfig = resolveEffectiveRequestConfig({ item });
+  history = modelWindowOf(history);
+  const effectiveRequestConfig = resolveEffectiveRequestConfig({
+    item,
+    surface,
+  });
+  const modelName = effectiveRequestConfig.model || "";
+  const inputTokenCap = effectiveRequestConfig.advanced?.inputTokenCap;
+  const identity = {
+    apiBase: effectiveRequestConfig.apiBase,
+    protocol: effectiveRequestConfig.providerProtocol,
+    authMode: effectiveRequestConfig.authMode,
+    profileOverride: effectiveRequestConfig.advanced?.profileOverride,
+  };
+  let signature = "";
+  if (typeof conversationKey === "number") {
+    const resolvedLimit = resolveModelInputTokenLimit(
+      modelName,
+      inputTokenCap,
+      identity,
+    );
+    signature = buildHistoryContextUsageSignature(
+      history,
+      resolvedLimit.limitTokens,
+      resolvedLimit.source,
+    );
+    const cached = historyContextUsageEstimates.get(conversationKey);
+    if (cached && cached.signature === signature) {
+      return cached.snapshot ? { ...cached.snapshot } : undefined;
+    }
+  }
   const messages = buildLLMHistoryMessages(history);
   const inputCap = applyModelInputTokenCap(
     messages,
-    effectiveRequestConfig.model || "",
-    effectiveRequestConfig.advanced?.inputTokenCap,
-    {
-      apiBase: effectiveRequestConfig.apiBase,
-      protocol: effectiveRequestConfig.providerProtocol,
-      authMode: effectiveRequestConfig.authMode,
-      profileOverride: effectiveRequestConfig.advanced?.profileOverride,
-    },
+    modelName,
+    inputTokenCap,
+    identity,
   );
-  if (inputCap.estimatedAfterTokens <= 0) return undefined;
-  return {
-    contextTokens: inputCap.estimatedAfterTokens,
-    contextWindow: inputCap.limitTokens,
-    inputLimitSource: inputCap.limitSource,
-    estimated: true,
-    source: "estimated",
-  };
+  const snapshot: ContextUsageSnapshot | undefined =
+    inputCap.estimatedAfterTokens <= 0
+      ? undefined
+      : {
+          contextTokens: inputCap.estimatedAfterTokens,
+          contextWindow: inputCap.limitTokens,
+          inputLimitSource: inputCap.limitSource,
+          estimated: true,
+          source: "estimated",
+        };
+  if (typeof conversationKey === "number") {
+    historyContextUsageEstimates.delete(conversationKey);
+    if (
+      historyContextUsageEstimates.size >= HISTORY_CONTEXT_USAGE_ESTIMATE_LIMIT
+    ) {
+      const oldest = historyContextUsageEstimates.keys().next().value;
+      if (oldest !== undefined) historyContextUsageEstimates.delete(oldest);
+    }
+    historyContextUsageEstimates.set(conversationKey, {
+      signature,
+      snapshot: snapshot ? { ...snapshot } : undefined,
+    });
+  }
+  return snapshot;
 }
 
 export function refreshActiveConversationPanels(
   conversationKey?: number,
 ): void {
   for (const [body, getItem] of activeContextPanels) {
-    if (!(body as Element).isConnected) {
+    if (!isLivePanelBody(body)) {
       unregisterContextPanel(body);
       continue;
     }
@@ -1626,7 +2185,77 @@ export function refreshActiveConversationPanels(
   }
 }
 
-subscribeModelProviderGroups(refreshActiveConversationPanels);
+// A figure an answer recorded on another computer is found in the
+// background (answerFigureResolver.ts); the answers that place recorded
+// figures are updated in place, and only those whose figures changed redraw.
+onAnswerFigureResolved(() => redrawAnswersWithRecordedFigures());
+
+/**
+ * Redraws, in every open panel (or only the panels of one conversation),
+ * the answers that place recorded figures (or only the one given).
+ */
+function redrawAnswersWithRecordedFigures(only?: {
+  conversationKey: number;
+  message: Message;
+}): void {
+  for (const [body, getItem] of activeContextPanels) {
+    if (!isLivePanelBody(body)) continue;
+    const item = getItem();
+    if (!item) continue;
+    const conversationKey = getConversationKey(item);
+    if (only && only.conversationKey !== conversationKey) continue;
+    const messages = new Set(
+      only
+        ? [only.message]
+        : (chatHistory.get(conversationKey) || []).filter(
+            (message) =>
+              message.role === "assistant" && message.figureRecipes?.length,
+          ),
+    );
+    if (messages.size) {
+      refreshConversationPanels(body, item, {
+        chatOptions: { rerenderAssistantMessages: messages },
+      });
+    }
+  }
+}
+
+// Saved model providers changed (Settings). Each open panel syncs its model
+// controls; chats rebuild only when the runtime model entries they render
+// with changed. See modelProviderPanelSync.ts.
+const modelProviderGroupsPanelSync = createModelProviderGroupsPanelSync({
+  listPanels: () => activeContextPanels.keys(),
+  readModelEntriesSignature: () => JSON.stringify(getAvailableModelEntries()),
+  refreshAllPanels: () => refreshActiveConversationPanels(),
+});
+
+/** Register a panel's light model-control sync for provider changes. */
+export const registerContextPanelModelSync =
+  modelProviderGroupsPanelSync.register;
+
+subscribeModelProviderGroups(
+  modelProviderGroupsPanelSync.onModelProviderGroupsChanged,
+);
+
+// The one writer of a past chat the agent attached (past_chat_attach): the
+// in-memory user message gets the chip, then its row is saved.
+setPastChatAttachHandler(
+  createPastChatAttachHandler({
+    getHistory: (conversationKey) => chatHistory.get(conversationKey),
+    isTemporaryConversation: (conversationKey) =>
+      isEphemeralConversationKey(conversationKey) ||
+      webChatIsolatedConversationKeys.has(conversationKey),
+    persistUserMessage: (request, message) =>
+      updateStoredLatestUserMessageByConversation(
+        request.conversationKey,
+        toStoredUserRowPatch(message),
+        request.conversationSystem,
+        { expectedTimestamp: request.userMessageTimestamp },
+      ),
+    refreshConversation: (conversationKey) =>
+      refreshActiveConversationPanels(conversationKey),
+  }),
+);
 
 function accumulateSessionTokens(
   conversationKey: number,
@@ -1636,15 +2265,6 @@ function accumulateSessionTokens(
   const next = prev + delta;
   sessionTokenTotals.set(conversationKey, next);
   return next;
-}
-
-export function getSessionTokenTotal(conversationKey: number): number {
-  return sessionTokenTotals.get(conversationKey) ?? 0;
-}
-
-export function resetSessionTokens(conversationKey: number): void {
-  sessionTokenTotals.delete(conversationKey);
-  contextUsageSnapshots.delete(conversationKey);
 }
 
 export function persistChatScrollSnapshot(
@@ -1684,6 +2304,25 @@ async function loadStoredConversationByKey(
   });
 }
 
+/** Attachment refs of a stored conversation whose runtime is looked up. */
+async function reconcileStoredConversationAttachmentRefs(
+  conversationKey: number,
+  conversationSystem: ConversationSystem | null | undefined,
+  expectedGeneration?: number,
+): Promise<void> {
+  const system = resolveConversationStorageSystem({
+    conversationKey,
+    conversationSystem,
+  });
+  // A conversation whose runtime is unknown has no readable rows; leaving
+  // its refs alone keeps its files.
+  if (!system) return;
+  await reconcileConversationAttachmentRefs(
+    { system, conversationKey },
+    expectedGeneration,
+  );
+}
+
 async function loadConversationForkLinkCache(
   conversationKey: number,
   expectedGeneration = getConversationWriteGeneration(conversationKey),
@@ -1710,13 +2349,21 @@ async function loadConversationForkLinkCache(
   }
 }
 
+/**
+ * Writes a user row through its system's store. Without `options` the write
+ * targets the conversation's latest user row; with an expected timestamp it
+ * targets that row only and writes nothing when the row is gone.
+ */
 async function updateStoredLatestUserMessageByConversationUnlocked(
   conversationKey: number,
   message: Parameters<typeof updateStoredLatestUserMessage>[1] & {
     conversationGeneration?: number;
   },
   conversationSystem?: ConversationSystem | null,
+  options?: UpdateLatestUserMessageOptions,
 ): Promise<void> {
+  // A temporary side chat's key (reserved band) is never persisted.
+  if (isEphemeralConversationKey(conversationKey)) return;
   const expectedGeneration = Number(
     (message as StoredChatMessage).conversationGeneration,
   );
@@ -1732,18 +2379,48 @@ async function updateStoredLatestUserMessageByConversationUnlocked(
     conversationSystem,
   });
   if (!storageSystem) return;
-  if (storageSystem === "claude_code") {
-    await updateLatestClaudeConversationUserMessageWithinWriteLock(
+  let written: boolean;
+  switch (storageSystem) {
+    case "claude_code":
+      written = await updateLatestClaudeConversationUserMessageWithinWriteLock(
+        conversationKey,
+        message,
+        options,
+      );
+      break;
+    case "codex":
+      written = await updateLatestCodexUserMessage(
+        conversationKey,
+        message,
+        options,
+      );
+      break;
+    case "antigravity":
+      written =
+        await updateLatestAntigravityConversationUserMessageWithinWriteLock(
+          conversationKey,
+          message,
+          options,
+        );
+      break;
+    case "upstream":
+      written = await updateStoredLatestUserMessage(
+        conversationKey,
+        message,
+        options,
+      );
+      break;
+    default:
+      return assertNeverConversationSystem(storageSystem);
+  }
+  if (!written && options?.expectedTimestamp !== undefined) {
+    // The row is gone (for example, the turn was deleted), so nothing was
+    // written. Not an error for the caller, but worth a trace.
+    appLogger.warn("LLM: The user row to rewrite is gone; nothing written", {
       conversationKey,
-      message,
-    );
-    return;
+      expectedTimestamp: options.expectedTimestamp,
+    });
   }
-  if (storageSystem === "codex") {
-    await updateLatestCodexUserMessage(conversationKey, message);
-    return;
-  }
-  await updateStoredLatestUserMessage(conversationKey, message);
 }
 
 async function publishPersistedPlanDocumentIfPresent(params: {
@@ -1754,6 +2431,7 @@ async function publishPersistedPlanDocumentIfPresent(params: {
   documentId?: string;
   planDocumentId?: string;
 }): Promise<void> {
+  if (isEphemeralConversationKey(params.conversationKey)) return;
   const visibleMarkdown = params.text || "";
   if (!visibleMarkdown) return;
   const document = await deliverPendingPlanDocumentMessage({
@@ -1763,9 +2441,12 @@ async function publishPersistedPlanDocumentIfPresent(params: {
       ? Math.floor(Number(params.timestamp))
       : Date.now(),
     documentId: params.documentId || params.planDocumentId,
+    // Announce before the delivered mark commits: a failure here leaves the
+    // outbox entry pending, so the next first load repairs the trace.
+    beforeDelivered: (pending) =>
+      announceFinalizedMaterialForRun(params.agentRunId, pending),
   });
   if (!document) return;
-  await announceFinalizedMaterialForRun(params.agentRunId, document);
   // Delivery is what announces the finalized material. Refresh this
   // conversation's views once it is durable, so the trace paints the material
   // row, without rebuilding unrelated chats that the user may be reading.
@@ -1825,9 +2506,12 @@ async function announceFinalizedMaterialForRun(
   if (added.length) agentRunTraceCache.set(runId, [...cached, ...added]);
 }
 
-export const announceFinalizedMaterialForRunForTests =
-  announceFinalizedMaterialForRun;
-
+/**
+ * Writes an assistant row through its system's store. Without `options` the
+ * write targets the conversation's latest assistant row; with an expected
+ * timestamp it targets that row only and writes nothing when the row is gone.
+ * Returns whether a row was written.
+ */
 async function updateStoredLatestAssistantMessageByConversationUnlocked(
   conversationKey: number,
   message: Parameters<typeof updateStoredLatestAssistantMessage>[1] &
@@ -1835,7 +2519,10 @@ async function updateStoredLatestAssistantMessageByConversationUnlocked(
       conversationGeneration?: number;
     },
   conversationSystem?: ConversationSystem | null,
-): Promise<void> {
+  options?: UpdateLatestAssistantMessageOptions,
+): Promise<boolean> {
+  // A temporary side chat's key (reserved band) is never persisted.
+  if (isEphemeralConversationKey(conversationKey)) return false;
   const expectedGeneration = Number(
     (message as StoredChatMessage).conversationGeneration,
   );
@@ -1843,45 +2530,18 @@ async function updateStoredLatestAssistantMessageByConversationUnlocked(
     Number.isFinite(expectedGeneration) &&
     !isConversationWriteGenerationCurrent(conversationKey, expectedGeneration)
   ) {
-    return;
+    return false;
   }
-  if (areConversationWritesFrozen(conversationKey)) return;
+  if (areConversationWritesFrozen(conversationKey)) return false;
   const storageSystem = resolveConversationStorageSystem({
     conversationKey,
     conversationSystem,
   });
-  if (!storageSystem) return;
-  if (storageSystem === "claude_code") {
+  if (!storageSystem) return false;
+  message = await withAnswerFigureRecipes(conversationKey, message);
+  const withContextUsage = () => {
     const latestContextSnapshot = contextUsageSnapshots.get(conversationKey);
-    await updateLatestClaudeConversationAssistantMessageWithinWriteLock(
-      conversationKey,
-      {
-        ...message,
-        contextTokens:
-          Number.isFinite(Number(message.contextTokens)) &&
-          Number(message.contextTokens) > 0
-            ? Math.floor(Number(message.contextTokens))
-            : latestContextSnapshot?.contextTokens,
-        contextWindow:
-          Number.isFinite(Number(message.contextWindow)) &&
-          Number(message.contextWindow) > 0
-            ? Math.floor(Number(message.contextWindow))
-            : latestContextSnapshot?.contextWindow,
-      },
-    );
-    await publishPersistedPlanDocumentIfPresent({
-      conversationKey,
-      text: message.text,
-      timestamp: message.timestamp,
-      agentRunId: message.agentRunId,
-      documentId: message.documentId,
-      planDocumentId: message.planDocumentId,
-    });
-    return;
-  }
-  if (storageSystem === "codex") {
-    const latestContextSnapshot = contextUsageSnapshots.get(conversationKey);
-    await updateLatestCodexAssistantMessage(conversationKey, {
+    return {
       ...message,
       contextTokens:
         Number.isFinite(Number(message.contextTokens)) &&
@@ -1893,18 +2553,52 @@ async function updateStoredLatestAssistantMessageByConversationUnlocked(
         Number(message.contextWindow) > 0
           ? Math.floor(Number(message.contextWindow))
           : latestContextSnapshot?.contextWindow,
-    });
-    await publishPersistedPlanDocumentIfPresent({
-      conversationKey,
-      text: message.text,
-      timestamp: message.timestamp,
-      agentRunId: message.agentRunId,
-      documentId: message.documentId,
-      planDocumentId: message.planDocumentId,
-    });
-    return;
+    };
+  };
+  let written: boolean;
+  switch (storageSystem) {
+    case "claude_code":
+      written =
+        await updateLatestClaudeConversationAssistantMessageWithinWriteLock(
+          conversationKey,
+          withContextUsage(),
+          options,
+        );
+      break;
+    case "codex":
+      written = await updateLatestCodexAssistantMessage(
+        conversationKey,
+        withContextUsage(),
+        options,
+      );
+      break;
+    case "antigravity":
+      written =
+        await updateLatestAntigravityConversationAssistantMessageWithinWriteLock(
+          conversationKey,
+          withContextUsage(),
+          options,
+        );
+      break;
+    case "upstream":
+      written = await updateStoredLatestAssistantMessage(
+        conversationKey,
+        message,
+        options,
+      );
+      break;
+    default:
+      return assertNeverConversationSystem(storageSystem);
   }
-  await updateStoredLatestAssistantMessage(conversationKey, message);
+  if (!written && options?.expectedTimestamp !== undefined) {
+    // The row is gone (for example, the turn was deleted), so nothing was
+    // written, and there is no answer to publish a plan document for.
+    appLogger.warn(
+      "LLM: The assistant row to rewrite is gone; nothing written",
+      { conversationKey, expectedTimestamp: options.expectedTimestamp },
+    );
+    return false;
+  }
   await publishPersistedPlanDocumentIfPresent({
     conversationKey,
     text: message.text,
@@ -1913,6 +2607,7 @@ async function updateStoredLatestAssistantMessageByConversationUnlocked(
     documentId: message.documentId,
     planDocumentId: message.planDocumentId,
   });
+  return written;
 }
 
 async function updateStoredLatestUserMessageByConversation(
@@ -1921,12 +2616,14 @@ async function updateStoredLatestUserMessageByConversation(
     conversationGeneration?: number;
   },
   conversationSystem?: ConversationSystem | null,
+  options?: UpdateLatestUserMessageOptions,
 ): Promise<void> {
   await withConversationWriteLock(conversationKey, () =>
     updateStoredLatestUserMessageByConversationUnlocked(
       conversationKey,
       message,
       conversationSystem,
+      options,
     ),
   );
 }
@@ -1937,22 +2634,213 @@ async function updateStoredLatestAssistantMessageByConversation(
     conversationGeneration?: number;
   },
   conversationSystem?: ConversationSystem | null,
-): Promise<void> {
-  await withConversationWriteLock(conversationKey, () =>
+  options?: UpdateLatestAssistantMessageOptions,
+): Promise<boolean> {
+  return withConversationWriteLock(conversationKey, () =>
     updateStoredLatestAssistantMessageByConversationUnlocked(
       conversationKey,
       message,
       conversationSystem,
+      options,
     ),
   );
 }
 
+/**
+ * Saves quote locations the display gate verified into one stored assistant
+ * row, through the conversation's own store. Only that row's quote citations
+ * change. Nothing is written when the conversation's write generation moved
+ * since the gate pass, when its writes are frozen, or when it is being
+ * deleted. Returns whether a row was written.
+ */
+export async function updateStoredAssistantQuoteLocations(
+  request: QuoteLocationWriteRequest,
+): Promise<boolean> {
+  const conversationKey = Math.floor(Number(request.conversationKey));
+  if (!Number.isFinite(conversationKey) || conversationKey <= 0) return false;
+  if (!request.writes.length) return false;
+  // A temporary side chat's key (reserved band) is never persisted.
+  if (isEphemeralConversationKey(conversationKey)) return false;
+  return withConversationWriteLock(conversationKey, async () => {
+    if (
+      !isConversationWriteGenerationCurrent(
+        conversationKey,
+        request.expectedGeneration,
+      ) ||
+      areConversationWritesFrozen(conversationKey) ||
+      pendingDeletionStore.isConversationPendingDeletion(conversationKey) ||
+      isConversationKeyRetiredInMemory(conversationKey)
+    ) {
+      return false;
+    }
+    const storageSystem = resolveConversationStorageSystem({
+      conversationKey,
+    });
+    if (!storageSystem) return false;
+    const target = {
+      timestamp: request.timestamp,
+      messageId: request.messageId,
+    };
+    switch (storageSystem) {
+      case "claude_code":
+        return updateClaudeAssistantMessageQuoteLocations(
+          conversationKey,
+          target,
+          request.writes,
+        );
+      case "codex":
+        return updateCodexAssistantMessageQuoteLocations(
+          conversationKey,
+          target,
+          request.writes,
+        );
+      case "antigravity":
+        return antigravityConversationStore.updateAssistantMessageQuoteLocations(
+          conversationKey,
+          target,
+          request.writes,
+        );
+      case "upstream":
+        return updateStoredAssistantMessageQuoteLocations(
+          conversationKey,
+          target,
+          request.writes,
+        );
+      default:
+        return assertNeverConversationSystem(storageSystem);
+    }
+  });
+}
+
+/** Whether the conversation's store holds an assistant row at `timestamp`. */
+async function isAssistantRowStored(
+  conversationKey: number,
+  timestamp: number,
+  conversationSystem?: ConversationSystem | null,
+): Promise<boolean> {
+  const storageSystem = resolveConversationStorageSystem({
+    conversationKey,
+    conversationSystem,
+  });
+  if (!storageSystem) return false;
+  const latest = await loadStoredConversationByKey(
+    conversationKey,
+    4,
+    storageSystem,
+  );
+  return latest.some(
+    (row) => row.role === "assistant" && row.timestamp === timestamp,
+  );
+}
+
+/**
+ * The answer with a recipe for each figure its text places, so that any
+ * computer can show them without this computer's agent traces. Every
+ * runtime's answer is saved through persistConversationMessage or
+ * updateStoredLatestAssistantMessageByConversationUnlocked, which call this.
+ * A figure is taken from this conversation's runs (in memory, else as
+ * recorded), or from the recipe an earlier answer recorded for it.
+ */
+async function withAnswerFigureRecipes<
+  T extends {
+    role?: string;
+    text?: string;
+    timestamp?: number;
+    agentRunId?: string;
+    figureRecipes?: AnswerFigureRecipe[];
+  },
+>(conversationKey: number, message: T): Promise<T> {
+  if (message.role && message.role !== "assistant") return message;
+  const text = message.text || "";
+  const history = chatHistory.get(conversationKey) || [];
+  // The shown message is the same answer as the row: it keeps the recipes
+  // the row records, so what this computer copies, saves, and records next
+  // agrees with what the other computers read. Its run decides first.
+  const assistants = history.filter((entry) => entry.role === "assistant");
+  const shown =
+    (message.agentRunId &&
+      assistants.find((entry) => entry.agentRunId === message.agentRunId)) ||
+    (Number.isFinite(message.timestamp)
+      ? [...assistants]
+          .reverse()
+          .find((entry) => entry.timestamp === message.timestamp)
+      : undefined);
+  let figureRecipes: AnswerFigureRecipe[] | undefined;
+  if (text.includes("[[figure:")) {
+    const ids = answerFigureTokenIds(text);
+    let run = shown
+      ? answerFiguresOfRun(shown)
+      : (new Map() as AnswerFigureIndex);
+    const runId = message.agentRunId || shown?.agentRunId;
+    if (runId && ids.some((id) => !run.has(id))) {
+      try {
+        const recorded = await readRunAnswerFigures(runId);
+        if (recorded.size) run = new Map([...recorded, ...run]);
+      } catch (err) {
+        appLogger.warn("LLM: Failed to read the run's figures", err);
+      }
+    }
+    let conversation = getConversationAnswerFigures(history);
+    if (ids.some((id) => !run.has(id) && !conversation.has(id))) {
+      try {
+        const recorded = await readConversationAnswerFigures(conversationKey);
+        if (recorded.size)
+          conversation = new Map([...recorded, ...conversation]);
+      } catch (err) {
+        appLogger.warn("LLM: Failed to read the conversation's figures", err);
+      }
+    }
+    // After the run: the answer's own recipes (a continued answer keeps the
+    // figures it already placed), then those of the messages before it.
+    const before = shown ? history.slice(0, history.indexOf(shown)) : history;
+    const earlier = new Map<string, AnswerFigureRecipe>();
+    for (const entry of before)
+      for (const recipe of entry.figureRecipes || [])
+        earlier.set(recipe.figureId, recipe);
+    for (const recipe of [
+      ...(shown?.figureRecipes || []),
+      ...(message.figureRecipes || []),
+    ])
+      earlier.set(recipe.figureId, recipe);
+    const found = normalizeAnswerFigureRecipes(
+      answerFigureRecipesForText(text, { run, earlier, conversation }),
+    );
+    figureRecipes = found.length ? found : undefined;
+  }
+  if (
+    shown &&
+    JSON.stringify(shown.figureRecipes || null) !==
+      JSON.stringify(figureRecipes || null)
+  ) {
+    shown.figureRecipes = figureRecipes;
+    // An answer drawn before its recipes were known is drawn again.
+    redrawAnswersWithRecordedFigures({ conversationKey, message: shown });
+  }
+  const { figureRecipes: _previous, ...rest } = message;
+  return (figureRecipes ? { ...rest, figureRecipes } : rest) as T;
+}
+
+/**
+ * Appends one message row and runs the store upkeep after it. A failure is
+ * logged and swallowed, unless `options.rethrow` asks for it to propagate
+ * (the completed answer's save, which handles its own failures).
+ */
 async function persistConversationMessage(
   conversationKey: number,
   message: StoredChatMessage,
   conversationSystem?: ConversationSystem | null,
+  options: { rethrow?: boolean } = {},
 ): Promise<void> {
+  // A temporary side chat's key (reserved band) is never persisted.
+  if (isEphemeralConversationKey(conversationKey)) return;
   try {
+    if (message.generatedImages?.length) {
+      message = {
+        ...message,
+        generatedImages: await keepGeneratedImageFiles(message.generatedImages),
+      };
+    }
+    message = await withAnswerFigureRecipes(conversationKey, message);
     const expectedGeneration = Number(message.conversationGeneration);
     if (
       Number.isFinite(expectedGeneration) &&
@@ -1977,18 +2865,29 @@ async function persistConversationMessage(
         conversationSystem,
       });
       if (!storageSystem) return;
-      if (storageSystem === "claude_code") {
-        await appendClaudeConversationMessageWithinWriteLock(
-          conversationKey,
-          message,
-          undefined,
-        );
-      } else if (storageSystem === "codex") {
-        await appendCodexMessage(conversationKey, message, undefined);
-        await pruneCodexConversation(conversationKey, PERSISTED_HISTORY_LIMIT);
-      } else {
-        await appendStoredMessage(conversationKey, message, undefined);
-        await pruneConversation(conversationKey, PERSISTED_HISTORY_LIMIT);
+      switch (storageSystem) {
+        case "claude_code":
+          await appendClaudeConversationMessageWithinWriteLock(
+            conversationKey,
+            message,
+            undefined,
+          );
+          break;
+        case "codex":
+          await appendCodexMessage(conversationKey, message, undefined);
+          break;
+        case "antigravity":
+          await appendAntigravityConversationMessageWithinWriteLock(
+            conversationKey,
+            message,
+            undefined,
+          );
+          break;
+        case "upstream":
+          await appendStoredMessage(conversationKey, message, undefined);
+          break;
+        default:
+          assertNeverConversationSystem(storageSystem);
       }
       if (message.role === "assistant") {
         await publishPersistedPlanDocumentIfPresent({
@@ -2000,22 +2899,34 @@ async function persistConversationMessage(
           planDocumentId: message.planDocumentId,
         });
       }
-      const storedMessages = await loadStoredConversationByKey(
-        conversationKey,
-        PERSISTED_HISTORY_LIMIT,
-        storageSystem,
-      );
-      const attachmentHashes =
-        collectAttachmentHashesFromStoredMessages(storedMessages);
-      await replaceOwnerAttachmentRefs(
-        "conversation",
-        conversationKey,
-        attachmentHashes,
+      await reconcileConversationAttachmentRefs(
+        { system: storageSystem, conversationKey },
         expectedGeneration,
       );
     });
   } catch (err) {
     appLogger.warn("LLM: Failed to persist chat message", err);
+    if (options.rethrow) throw err;
+  }
+}
+
+/**
+ * Stores finished turns, in order, in a conversation the panel is about to
+ * open (Inline Ask's Continue in sidebar), through the same store routing
+ * and upkeep as a sent message. Throws on the first row that fails.
+ */
+export async function persistSeededConversationMessages(
+  conversationKey: number,
+  messages: readonly StoredChatMessage[],
+  conversationSystem: ConversationSystem,
+): Promise<void> {
+  for (const message of messages) {
+    await persistConversationMessage(
+      conversationKey,
+      message,
+      conversationSystem,
+      { rethrow: true },
+    );
   }
 }
 
@@ -2058,9 +2969,6 @@ function normalizeStoredPaperContextRoutes(params: {
   };
 }
 
-export const normalizeStoredPaperContextRoutesForTests =
-  normalizeStoredPaperContextRoutes;
-
 function getMessageDisplayPaperContexts(
   message: Pick<
     Message,
@@ -2073,9 +2981,6 @@ function getMessageDisplayPaperContexts(
     ...(message.pdfPaperContexts || []),
   ]);
 }
-
-export const getMessageDisplayPaperContextsForTests =
-  getMessageDisplayPaperContexts;
 
 type ConversationComposeContextSnapshot = {
   paperContexts: PaperContextRef[];
@@ -2120,17 +3025,9 @@ function deriveConversationComposeContextSnapshot(
   };
 }
 
-export const deriveConversationComposeContextSnapshotForTests =
-  deriveConversationComposeContextSnapshot;
-
 function clearPaperContinuationOverrides(itemId: number): void {
-  const prefix = `${itemId}:`;
-  for (const key of Array.from(paperContextModeOverrides.keys())) {
-    if (key.startsWith(prefix)) paperContextModeOverrides.delete(key);
-  }
-  for (const key of Array.from(paperContentSourceOverrides.keys())) {
-    if (key.startsWith(prefix)) paperContentSourceOverrides.delete(key);
-  }
+  composeContextStore.paperSendModes.clearOwner(itemId);
+  composeContextStore.paperSourceModes.clearOwner(itemId);
 }
 
 export function restoreConversationComposeContext(item: Zotero.Item): boolean {
@@ -2140,19 +3037,16 @@ export function restoreConversationComposeContext(item: Zotero.Item): boolean {
     conversationKey <= 0 ||
     itemId <= 0 ||
     !loadedConversationKeys.has(conversationKey) ||
-    initializedConversationComposeContextKeys.has(conversationKey) ||
-    // Explicit composer actions are item-scoped, while history is keyed by
-    // conversation. A bound/portal item can use different IDs for the two.
-    initializedConversationComposeContextKeys.has(itemId)
+    composeContextStore.initializedConversations.has(conversationKey) || composeContextStore.initializedConversations.has(itemId)
   ) {
     return false;
   }
   if (
-    selectedPaperContextCache.has(itemId) ||
-    selectedCollectionContextCache.has(itemId) ||
-    selectedTagContextCache.has(itemId)
+    composeContextStore.papers.has(itemId) ||
+    composeContextStore.collections.has(itemId) ||
+    composeContextStore.tags.has(itemId)
   ) {
-    initializedConversationComposeContextKeys.add(conversationKey);
+    composeContextStore.initializedConversations.mark(conversationKey);
     return false;
   }
 
@@ -2161,23 +3055,11 @@ export function restoreConversationComposeContext(item: Zotero.Item): boolean {
     chatHistory.get(conversationKey) || [],
     resolveAutoLoadedPaperContextForItem(item),
   );
-  if (snapshot.paperContexts.length) {
-    selectedPaperContextCache.set(itemId, snapshot.paperContexts);
-  } else {
-    selectedPaperContextCache.delete(itemId);
-  }
-  if (snapshot.collectionContexts.length) {
-    selectedCollectionContextCache.set(itemId, snapshot.collectionContexts);
-  } else {
-    selectedCollectionContextCache.delete(itemId);
-  }
-  if (snapshot.tagContexts.length) {
-    selectedTagContextCache.set(itemId, snapshot.tagContexts);
-  } else {
-    selectedTagContextCache.delete(itemId);
-  }
+  composeContextStore.papers.replace(itemId, snapshot.paperContexts);
+  composeContextStore.collections.replace(itemId, snapshot.collectionContexts);
+  composeContextStore.tags.replace(itemId, snapshot.tagContexts);
   clearPaperContinuationOverrides(itemId);
-  initializedConversationComposeContextKeys.add(conversationKey);
+  composeContextStore.initializedConversations.mark(conversationKey);
 
   for (const [body, getItem] of activeContextPanels) {
     const activeItem = getItem();
@@ -2187,6 +3069,241 @@ export function restoreConversationComposeContext(item: Zotero.Item): boolean {
     activeContextPanelStateSync.get(body)?.();
   }
   return true;
+}
+
+/**
+ * A stored conversation's messages for display only (the window's side
+ * panel shows a past chat read-only): no provisioning, no selection or
+ * scope writes, no document outbox, and nothing put in chatHistory.
+ */
+export async function loadConversationMessagesForReadOnlyView(
+  conversationKey: number,
+  conversationSystem?: ConversationSystem | null,
+): Promise<Message[]> {
+  const stored = await loadStoredConversationByKey(
+    conversationKey,
+    RECENT_MESSAGE_WINDOW,
+    conversationSystem,
+  );
+  const messages = stored.map((message) => toPanelMessage(message));
+  await refreshAttachedConversationChecks(messages);
+  return messages;
+}
+
+/**
+ * Every message of a conversation the panel has open, for an export of the
+ * whole chat. The panel holds only the newest window in memory, so a longer
+ * chat's older messages are read from the store and put in front of it. The
+ * loaded messages are returned as they are, so an answer still being written
+ * is exported exactly as an export of a short chat would.
+ */
+export async function loadWholeConversationHistory(
+  conversationKey: number,
+  conversationSystem?: ConversationSystem | null,
+): Promise<Message[]> {
+  const loaded = chatHistory.get(conversationKey) || [];
+  const earlier = getEarlierMessagesState(loaded);
+  if (earlier === "none" || earlier === "start") return loaded;
+  const system = resolveConversationStorageSystem({
+    conversationKey,
+    conversationSystem,
+  });
+  if (!system) return loaded;
+  const stored = await conversationRepository.loadAllMessages({
+    system,
+    conversationKey,
+  });
+  const oldest = loaded[0];
+  const sameMessage = (message: StoredChatMessage) =>
+    oldest.id && message.id
+      ? message.id === oldest.id
+      : message.role === oldest.role && message.timestamp === oldest.timestamp;
+  const boundary = stored.findIndex(sameMessage);
+  // The loaded list no longer lines up with the store (a turn was just
+  // removed): what is loaded is still a correct export of what is shown.
+  if (boundary <= 0) return loaded;
+  return [
+    ...stored.slice(0, boundary).map((message) => toPanelMessage(message)),
+    ...loaded,
+  ];
+}
+
+/**
+ * Fills in what a window of stored messages needs before the panel shows it:
+ * the documents its answers own, and quote locations that still hold.
+ */
+async function completeStoredMessagesForPanel(
+  conversationKey: number,
+  storedMessages: StoredChatMessage[],
+): Promise<void> {
+  const ownerlessAssistantMessages = storedMessages.filter(
+    (storedMessage) =>
+      storedMessage.role === "assistant" &&
+      !storedMessage.documentId &&
+      Number.isFinite(storedMessage.timestamp),
+  );
+  if (ownerlessAssistantMessages.length) {
+    // One query for the conversation instead of one per message.
+    const documentIdsByTimestamp = await loadDocumentIdsForMessageOwners({
+      conversationKey,
+      sourceMessageTimestamps: ownerlessAssistantMessages.map((storedMessage) =>
+        Math.floor(storedMessage.timestamp),
+      ),
+    });
+    for (const storedMessage of ownerlessAssistantMessages) {
+      storedMessage.documentId =
+        documentIdsByTimestamp.get(Math.floor(storedMessage.timestamp)) ||
+        undefined;
+    }
+  }
+  // A saved quote location holds only while its PDF is the file it was
+  // found in; drop the others in memory so the gate checks them again.
+  await reconcilePersistedQuoteLocations(storedMessages);
+}
+
+/**
+ * Reads the window of messages before the oldest loaded one and puts it in
+ * front of the loaded list, for a reader who scrolled up to the top of a
+ * long conversation. Does nothing when there is nothing older, when a read
+ * is already running, or while a turn is running (a running turn holds
+ * positions in the list).
+ */
+export async function loadEarlierConversationMessages(
+  body: Element,
+  item: Zotero.Item,
+): Promise<void> {
+  const conversationKey = getConversationKey(item);
+  const history = chatHistory.get(conversationKey);
+  if (!history || getEarlierMessagesState(history) !== "more") return;
+  if (getPendingRequestId(conversationKey)) return;
+  const oldest = history[0];
+  const before = storedMessageCursorOf(oldest);
+  const system = resolveConversationStorageSystem({
+    conversationKey,
+    conversationSystem: resolveConversationSystemForItem(item),
+  });
+  if (!before || !system) return;
+  setEarlierMessagesLoading(history, true);
+  syncEarlierMessagesLines(conversationKey);
+  try {
+    const stored = await conversationRepository.loadMessages({
+      system,
+      conversationKey,
+      limit: RECENT_MESSAGE_WINDOW,
+      before,
+    });
+    await completeStoredMessagesForPanel(conversationKey, stored);
+    await refreshAttachedConversationChecks(stored);
+    // The list was replaced, its start changed, or a turn began meanwhile:
+    // the read no longer lines up with it.
+    if (
+      chatHistory.get(conversationKey) !== history ||
+      history[0] !== oldest ||
+      getPendingRequestId(conversationKey)
+    ) {
+      return;
+    }
+    const earlier = stored.map((message) => toPanelMessage(message));
+    history.unshift(...earlier);
+    noteWindowLoaded(history, stored.length, RECENT_MESSAGE_WINDOW);
+    validateLoadedConversationQuoteMessages(earlier, conversationKey);
+  } catch (err) {
+    appLogger.warn("LLM: Failed to load earlier messages", err);
+  } finally {
+    setEarlierMessagesLoading(history, false);
+    if (chatHistory.get(conversationKey) === history) {
+      refreshConversationPanels(body, item);
+    }
+  }
+}
+
+/**
+ * The line above the first message of a long conversation: shown while an
+ * older window is being read, and at the first message once the reader has
+ * scrolled all the way back. While older messages are still in the store it
+ * keeps its place unseen, so showing it moves nothing on screen. A
+ * conversation that fits in one window has no line.
+ */
+function syncEarlierMessagesLine(
+  chatBox: HTMLDivElement,
+  conversationKey: number,
+): void {
+  const history = chatHistory.get(conversationKey);
+  const state = getEarlierMessagesState(history);
+  const existing = chatBox.querySelector(
+    ":scope > .llm-earlier-messages",
+  ) as HTMLElement | null;
+  if (state === "none") {
+    if (existing) {
+      withScrollGuard(chatBox, conversationKey, () => existing.remove());
+    }
+    return;
+  }
+  // "more" and "loading" are one line, unseen or seen.
+  const content = state === "start" ? "start" : "loading";
+  if (existing?.dataset.content === content) {
+    existing.dataset.state = state;
+    if (existing !== chatBox.firstElementChild) {
+      chatBox.insertBefore(existing, chatBox.firstChild);
+    }
+    return;
+  }
+  const doc = chatBox.ownerDocument!;
+  const line = doc.createElement("div") as HTMLDivElement;
+  line.className = "llm-earlier-messages";
+  line.dataset.state = state;
+  line.dataset.content = content;
+  line.setAttribute("role", "status");
+  const leftRule = doc.createElement("span") as HTMLSpanElement;
+  leftRule.className = "llm-earlier-messages-rule";
+  const rightRule = doc.createElement("span") as HTMLSpanElement;
+  rightRule.className = "llm-earlier-messages-rule";
+  const middle = doc.createElement("span") as HTMLSpanElement;
+  middle.className = "llm-earlier-messages-text";
+  const label = doc.createElement("span") as HTMLSpanElement;
+  middle.appendChild(label);
+  if (content === "loading") {
+    label.textContent = t("Loading earlier messages");
+    const dots = doc.createElement("span") as HTMLSpanElement;
+    dots.className = "llm-earlier-messages-dots";
+    dots.setAttribute("aria-hidden", "true");
+    for (let index = 0; index < 3; index += 1) {
+      dots.appendChild(doc.createElement("span"));
+    }
+    middle.appendChild(dots);
+  } else {
+    label.textContent = t("Start of chat");
+    const firstTimestamp = Number(history?.[0]?.timestamp);
+    if (Number.isFinite(firstTimestamp) && firstTimestamp > 0) {
+      const date = doc.createElement("span") as HTMLSpanElement;
+      date.className = "llm-earlier-messages-date";
+      date.textContent = new Date(firstTimestamp).toLocaleDateString(
+        undefined,
+        { day: "numeric", month: "long", year: "numeric" },
+      );
+      middle.appendChild(date);
+    }
+  }
+  line.append(leftRule, middle, rightRule);
+  withScrollGuard(chatBox, conversationKey, () => {
+    existing?.remove();
+    chatBox.insertBefore(line, chatBox.firstChild);
+  });
+}
+
+/** Brings the line up to date in every panel showing the conversation. */
+function syncEarlierMessagesLines(conversationKey: number): void {
+  for (const [body, getItem] of activeContextPanels) {
+    const activeItem = getItem();
+    if (!activeItem || getConversationKey(activeItem) !== conversationKey) {
+      continue;
+    }
+    if (!isLiveDocument(body.ownerDocument)) continue;
+    const chatBox = body.querySelector(
+      "#llm-chat-box",
+    ) as HTMLDivElement | null;
+    if (chatBox) syncEarlierMessagesLine(chatBox, conversationKey);
+  }
 }
 
 function toPanelMessage(message: StoredChatMessage): Message {
@@ -2242,11 +3359,20 @@ function toPanelMessage(message: StoredChatMessage): Message {
     message.selectedCollectionContexts,
   );
   const selectedTagContexts = normalizeTagContexts(message.selectedTagContexts);
+  const attachedConversations = normalizeAttachedConversations(
+    message.attachedConversations,
+  );
   return {
     // Preserve the immutable database row identity through the runtime
     // history model. Turn-deletion intents use this ID as the primary fence;
     // dropping it here forces every consumer back onto recyclable timestamps.
     id: message.id,
+    // Its place in the chat's stored order: an older page is read from it.
+    ...(message.syncId ? { syncId: message.syncId } : {}),
+    ...(message.answerHighlights?.length
+      ? { answerHighlights: message.answerHighlights }
+      : {}),
+    ...(Number.isFinite(message.orderAt) ? { orderAt: message.orderAt } : {}),
     role: message.role,
     text: message.text,
     timestamp: message.timestamp,
@@ -2284,11 +3410,17 @@ function toPanelMessage(message: StoredChatMessage): Message {
     selectedTagContexts: selectedTagContexts.length
       ? selectedTagContexts
       : undefined,
+    attachedConversations: attachedConversations.length
+      ? attachedConversations
+      : undefined,
     paperContextsExpanded: false,
     screenshotImages,
     attachments,
     modelAttachments,
     generatedImages: generatedImages.length ? generatedImages : undefined,
+    figureRecipes: message.figureRecipes?.length
+      ? message.figureRecipes
+      : undefined,
     attachmentsExpanded: false,
     screenshotExpanded: false,
     screenshotActiveIndex: screenshotImages?.length ? 0 : undefined,
@@ -2422,10 +3554,50 @@ export async function restoreCurrentPaperChat(params: {
   conversationHistoryLoadErrors.delete(conversationKey);
   refreshChat(body, item);
 }
+/**
+ * Shows a chat as stored again after something outside the panel rewrote
+ * its messages (multi-device sync). The cached history is dropped, and every
+ * open panel showing the chat loads it again. A chat with a request in
+ * flight keeps its cache: sync does not write into it while a turn runs. A
+ * chat a panel shows inside WebChat keeps its WebChat session.
+ */
+export async function reloadConversationFromStore(
+  conversationKey: number,
+): Promise<void> {
+  forgetChatDeletedElsewhere(conversationKey);
+  if (isRequestPending(conversationKey)) return;
+  if (webChatIsolatedConversationKeys.has(conversationKey)) return;
+  chatHistory.delete(conversationKey);
+  loadedConversationKeys.delete(conversationKey);
+  for (const [body, getItem] of [...activeContextPanels]) {
+    const item = getItem();
+    if (!item || getConversationKey(item) !== conversationKey) continue;
+    await ensureConversationLoaded(item, { body });
+    refreshChat(body, item);
+  }
+}
 
 export async function ensureConversationLoaded(
   item: Zotero.Item,
+  options: {
+    /** The panel loading it; its surface decides whether it is in WebChat. */
+    body?: Element | null;
+  } = {},
 ): Promise<void> {
+  const surface = options.body
+    ? resolveSelectionSurfaceForBody(options.body)
+    : undefined;
+  const isWebChatForCaller = () => isEffectiveWebChatRequest(item, surface);
+  // A temporary side chat lives in memory only: no provisioning, no stored
+  // history, no plan-document outbox.
+  const ephemeralKey = getConversationKey(item);
+  if (isEphemeralConversationKey(ephemeralKey)) {
+    blockedConversationLoadKeys.delete(ephemeralKey);
+    if (!chatHistory.has(ephemeralKey)) chatHistory.set(ephemeralKey, []);
+    loadedConversationKeys.add(ephemeralKey);
+    restoreConversationComposeContext(item);
+    return;
+  }
   // Provision first.  A paper's historical default key may have been
   // permanently retired; provisioning then allocates a fresh key and updates
   // the active scope before this function captures the key used by all load,
@@ -2458,7 +3630,12 @@ export async function ensureConversationLoaded(
     conversationForkLinks.delete(conversationKey);
     return;
   }
-  if (isEffectiveWebChatRequest(item)) {
+  if (isWebChatForCaller()) {
+    // Another panel shows this chat outside WebChat: leave its history
+    // alone. The panel entering WebChat moves to its own WebChat session.
+    if (!canIsolateConversationForWebChat(conversationKey, options.body)) {
+      return;
+    }
     isolateWebChatConversationKey(
       conversationKey,
       !webChatIsolatedConversationKeys.has(conversationKey),
@@ -2475,21 +3652,28 @@ export async function ensureConversationLoaded(
   if (loadedConversationKeys.has(conversationKey)) {
     await loadConversationForkLinkCache(conversationKey);
     restoreConversationComposeContext(item);
+    recheckAttachedConversationsInBackground(conversationKey);
     return;
   }
   if (
     chatHistory.has(conversationKey) &&
-    !blockedConversationLoadKeys.has(conversationKey)
+    !blockedConversationLoadKeys.has(conversationKey) &&
+    !readOnlyBorrowedConversationKeys.has(conversationKey)
   ) {
     await loadConversationForkLinkCache(conversationKey, loadGeneration);
     loadedConversationKeys.add(conversationKey);
     restoreConversationComposeContext(item);
     return;
   }
-  if (blockedConversationLoadKeys.has(conversationKey)) {
+  if (
+    blockedConversationLoadKeys.has(conversationKey) ||
+    readOnlyBorrowedConversationKeys.has(conversationKey)
+  ) {
+    // A read-only view's display copy is not a load: replace it.
     chatHistory.delete(conversationKey);
     conversationForkLinks.delete(conversationKey);
     blockedConversationLoadKeys.delete(conversationKey);
+    readOnlyBorrowedConversationKeys.delete(conversationKey);
   }
 
   const existingTask = loadingConversationTasks.get(conversationKey);
@@ -2537,36 +3721,39 @@ export async function ensureConversationLoaded(
       }
       const storedMessages = await loadStoredConversationByKey(
         conversationKey,
-        PERSISTED_HISTORY_LIMIT,
+        RECENT_MESSAGE_WINDOW,
         conversationSystem,
       );
-      for (const storedMessage of storedMessages) {
-        if (
-          storedMessage.role !== "assistant" ||
-          storedMessage.documentId ||
-          !Number.isFinite(storedMessage.timestamp)
-        ) {
-          continue;
-        }
-        storedMessage.documentId =
-          (await loadDocumentIdForMessageOwner({
-            conversationKey,
-            sourceMessageTimestamp: Math.floor(storedMessage.timestamp),
-          })) || undefined;
-      }
+      await completeStoredMessagesForPanel(conversationKey, storedMessages);
       // Recover the application-level document outbox after a crash between
       // durable message insertion and publication evidence/event delivery.
-      for (const storedMessage of storedMessages) {
-        if (storedMessage.role !== "assistant" || !storedMessage.text) continue;
-        await publishPersistedPlanDocumentIfPresent({
-          conversationKey,
-          text: storedMessage.text,
-          timestamp: storedMessage.timestamp,
-          agentRunId: storedMessage.agentRunId,
-          documentId: storedMessage.documentId,
-          planDocumentId: storedMessage.planDocumentId,
-        });
+      // Only a pending outbox entry needs recovery. Delivering an already
+      // delivered document again opened a transaction and refreshed every
+      // panel showing this chat, an extra full render on each first load.
+      const publishableMessages = storedMessages.filter(
+        (storedMessage) =>
+          storedMessage.role === "assistant" && Boolean(storedMessage.text),
+      );
+      const hasPendingDocumentDelivery =
+        publishableMessages.length > 0 &&
+        (await listPlanDocumentOutboxForConversation(conversationKey)).some(
+          (entry) => entry.status === "pending",
+        );
+      if (hasPendingDocumentDelivery) {
+        for (const storedMessage of publishableMessages) {
+          await publishPersistedPlanDocumentIfPresent({
+            conversationKey,
+            text: storedMessage.text,
+            timestamp: storedMessage.timestamp,
+            agentRunId: storedMessage.agentRunId,
+            documentId: storedMessage.documentId,
+            planDocumentId: storedMessage.planDocumentId,
+          });
+        }
       }
+      // Render reads the existence result from a cache; fill it before the
+      // freshness check so no await sits between that check and the write.
+      await refreshAttachedConversationChecks(storedMessages);
       if (isFrozen()) {
         chatHistory.delete(conversationKey);
         conversationForkLinks.delete(conversationKey);
@@ -2574,7 +3761,8 @@ export async function ensureConversationLoaded(
       }
       if (
         webChatIsolatedConversationKeys.has(conversationKey) ||
-        isEffectiveWebChatRequest(item)
+        (isWebChatForCaller() &&
+          canIsolateConversationForWebChat(conversationKey, options.body))
       ) {
         isolateWebChatConversationKey(conversationKey, false);
         shouldMarkLoaded = true;
@@ -2610,6 +3798,11 @@ export async function ensureConversationLoaded(
       blockedConversationLoadKeys.delete(conversationKey);
       conversationHistoryLoadErrors.delete(conversationKey);
       chatHistory.set(conversationKey, panelMessages);
+      noteWindowLoaded(
+        panelMessages,
+        storedMessages.length,
+        RECENT_MESSAGE_WINDOW,
+      );
       validateLoadedConversationQuoteMessages(panelMessages, conversationKey);
       await loadConversationForkLinkCache(conversationKey, loadGeneration);
       if (isFrozen()) {
@@ -2753,12 +3946,83 @@ async function ensureAgentRunTraceLoaded(
   await task;
 }
 
-export function ensureAgentRunTraceLoadedForTests(
-  runId: string,
+/**
+ * Each run's web markers, read ahead of its full trace: an old chat's answers
+ * show their markers after one small read of the runs' final events, not
+ * after every full trace (tool results and all) has loaded.
+ */
+const webSourceAnchorsByRun = new Map<string, WebSourceAnchor[]>();
+const webSourceAnchorPreloads = new Set<string>();
+
+/** The answer's web markers: from its trace, else from the read-ahead. */
+function getMessageWebSourceAnchors(
+  message: Message,
+  traceEvents: readonly AgentRunEventRecord[],
+): WebSourceAnchor[] {
+  const fromTrace = getWebSourceAnchorsFromTrace(traceEvents);
+  const runId = message.agentRunId?.trim();
+  if (fromTrace.length || !runId || agentRunTraceCache.has(runId)) {
+    return fromTrace;
+  }
+  return webSourceAnchorsByRun.get(runId) || [];
+}
+
+function preloadWebSourceAnchors(
   body: Element,
   item: Zotero.Item,
-): Promise<void> {
-  return ensureAgentRunTraceLoaded(runId, body, item);
+  history: readonly Message[],
+): void {
+  // Tests that stand in their own trace loader have no store to read ahead.
+  if (agentRunTraceLoader !== getAgentRunTrace) return;
+  const runIds = Array.from(
+    new Set(
+      history
+        .filter((message) => message.role === "assistant")
+        .map((message) => message.agentRunId?.trim() || "")
+        .filter(
+          (runId) =>
+            runId &&
+            !agentRunTraceCache.has(runId) &&
+            !webSourceAnchorsByRun.has(runId) &&
+            !webSourceAnchorPreloads.has(runId),
+        ),
+    ),
+  );
+  if (!runIds.length) return;
+  const conversationKey = getConversationKey(item);
+  const isFrozen = () =>
+    pendingDeletionStore.isConversationPendingDeletion(conversationKey) ||
+    areConversationWritesFrozen(conversationKey);
+  for (const runId of runIds) webSourceAnchorPreloads.add(runId);
+  void (async () => {
+    try {
+      const events = await listAgentRunEventsForRuns(runIds, ["final"]);
+      const eventsByRun = new Map<string, AgentRunEventRecord[]>();
+      for (const event of events) {
+        const runEvents = eventsByRun.get(event.runId) || [];
+        runEvents.push(event);
+        eventsByRun.set(event.runId, runEvents);
+      }
+      const shown: string[] = [];
+      for (const runId of runIds) {
+        const anchors = getWebSourceAnchorsFromTrace(
+          eventsByRun.get(runId) || [],
+        );
+        webSourceAnchorsByRun.set(runId, anchors);
+        if (anchors.length && !agentRunTraceCache.has(runId)) {
+          shown.push(runId);
+        }
+      }
+      if (isFrozen()) return;
+      for (const runId of shown) {
+        void refreshLoadedTraceMessages(runId, body, item, isFrozen);
+      }
+    } catch (err) {
+      appLogger.warn("LLM: Failed to read web markers ahead", err);
+    } finally {
+      for (const runId of runIds) webSourceAnchorPreloads.delete(runId);
+    }
+  })();
 }
 
 function getCachedAgentRunEvents(
@@ -2767,6 +4031,73 @@ function getCachedAgentRunEvents(
   const normalizedRunId = (runId || "").trim();
   if (!normalizedRunId) return [];
   return agentRunTraceCache.get(normalizedRunId) || [];
+}
+
+/** The figures a conversation's agent runs returned, from the chat's caches. */
+export function getConversationAnswerFiguresForKey(
+  conversationKey: number,
+): AnswerFigureIndex {
+  return getConversationAnswerFigures(chatHistory.get(conversationKey) || []);
+}
+
+/**
+ * What an answer's figures were drawn from: empty for text that places no
+ * figure, so a crop arriving elsewhere does not redraw it.
+ */
+function answerFiguresKeyForText(
+  text: string | undefined,
+  figures: AnswerFigureIndex,
+): string {
+  return text?.includes("[[figure:") ? answerFigureIndexKey(figures) : "";
+}
+
+/** A run's figures, kept while its event list is the same and as long. */
+const runAnswerFigureCache = new WeakMap<
+  readonly AgentRunEventRecord[],
+  { length: number; index: AnswerFigureIndex }
+>();
+
+/**
+ * The figures one agent run returned (none for any other message). A run's
+ * live events stand in until the run is cached, as for the trace.
+ */
+function answerFiguresOfRun(message: Message): AnswerFigureIndex {
+  if (message.role !== "assistant" || message.runMode !== "agent")
+    return new Map();
+  const cached = getCachedAgentRunEvents(message.agentRunId);
+  const events = cached.length ? cached : message.pendingAgentTraceEvents || [];
+  if (!events.length) return new Map();
+  let entry = runAnswerFigureCache.get(events);
+  if (!entry || entry.length !== events.length) {
+    entry = {
+      length: events.length,
+      index: indexConversationAnswerFigures([events]),
+    };
+    runAnswerFigureCache.set(events, entry);
+  }
+  return entry.index;
+}
+
+/**
+ * The figures every agent run of the conversation returned, for the
+ * `[[figure:ID]]` tokens its answers place.
+ */
+function getConversationAnswerFigures(
+  history: readonly Message[],
+): AnswerFigureIndex {
+  const runs: AnswerFigureIndex[] = [];
+  for (const message of history) {
+    const index = answerFiguresOfRun(message);
+    if (index.size) runs.push(index);
+  }
+  if (runs.length === 1) return runs[0];
+  const merged = new Map<string, AnswerFigure>();
+  for (const index of runs)
+    for (const [id, figure] of index) {
+      merged.delete(id);
+      merged.set(id, figure);
+    }
+  return merged;
 }
 
 const REASONING_PROVIDER_KINDS = new Set<ReasoningProviderKind>([
@@ -2835,51 +4166,6 @@ export function getReasoningOptions(
   }));
 }
 
-export { QUOTE_RENDER_OCCURRENCE_PATTERN };
-
-/**
- * The copied form of a response, which is what the reader saw and no more.
- *
- * The clipboard is a display surface: what leaves it is the answer as rendered,
- * so the action-status block the runtime appends for the model is removed here
- * exactly as the bubble removes it. Saving a response as a note keeps the
- * stored text as it stands, because that writes durable content of the user's
- * own rather than presenting the turn.
- */
-export function buildPlainMarkdownClipboardText(
-  markdownText: string,
-  quoteCitations?: QuoteCitation[],
-): string | null {
-  const safeText = buildQuoteExpandedMarkdown({
-    markdown: stripReceiptStatusForDisplay(sanitizeText(markdownText)).trim(),
-    quoteCitations,
-  });
-  return safeText || null;
-}
-
-/**
- * Prepare both clipboard forms from markdown. Quote anchors are expanded before
- * rendering so structural citation tokens never leak into copied responses.
- */
-export function buildRenderedMarkdownClipboardPayload(
-  markdownText: string,
-  quoteCitations?: QuoteCitation[],
-): { plainText: string; renderedHtml: string } | null {
-  const safeText = buildPlainMarkdownClipboardText(
-    markdownText,
-    quoteCitations,
-  );
-  if (!safeText) return null;
-
-  let renderedHtml = "";
-  try {
-    renderedHtml = renderMarkdownForNote(safeText);
-  } catch (err) {
-    appLogger.warn("LLM: Copy markdown render error:", err);
-  }
-  return { plainText: safeText, renderedHtml };
-}
-
 /**
  * Render markdown text through renderMarkdownForNote and copy the result
  * to the clipboard as both text/html and text/plain.  When pasted into a
@@ -2891,6 +4177,7 @@ export async function copyRenderedMarkdownToClipboard(
   body: Element,
   markdownText: string,
   quoteCitations?: QuoteCitation[],
+  answerFigures?: AnswerFigureIndex,
 ): Promise<void> {
   const currentItem = activeContextPanels.get(body)?.() || null;
   if (
@@ -2902,6 +4189,7 @@ export async function copyRenderedMarkdownToClipboard(
   const payload = buildRenderedMarkdownClipboardPayload(
     markdownText,
     quoteCitations,
+    answerFigures,
   );
   if (!payload) return;
   const { plainText: safeText, renderedHtml } = payload;
@@ -2939,7 +4227,36 @@ export function getSelectedReasoningForItem(
   apiBase?: string,
   providerProtocol?: ProviderProtocol,
   profileOverride?: ModelProfileOverride,
+  /** Whose last-used level fills in (surfaceChoices.ts); the sidebar's when omitted. */
+  surface?: SelectionSurface,
 ): LLMReasoningConfig | undefined {
+  const selected = peekSelectedReasoningForItem(
+    itemId,
+    modelName,
+    apiBase,
+    providerProtocol,
+    profileOverride,
+    surface,
+  );
+  const cacheKey = reasoningCacheKey(surface, itemId);
+  selectedReasoningCache.set(cacheKey, selected.level);
+  selectedReasoningProviderCache.set(cacheKey, selected.provider);
+  return selected;
+}
+
+/**
+ * The level getSelectedReasoningForItem resolves, without remembering it:
+ * for a reader of the surface's choice that is not the surface itself
+ * (Inline Ask reads the sidebar's level for its own model).
+ */
+export function peekSelectedReasoningForItem(
+  itemId: number,
+  modelName: string,
+  apiBase?: string,
+  providerProtocol?: ProviderProtocol,
+  profileOverride?: ModelProfileOverride,
+  surface?: SelectionSurface,
+): LLMReasoningConfig {
   const detectedProvider = detectReasoningProvider(modelName, apiBase);
   const capabilities = getModelCapabilities({
     provider: detectedProvider === "unsupported" ? undefined : detectedProvider,
@@ -2950,342 +4267,20 @@ export function getSelectedReasoningForItem(
   });
   const provider =
     detectedProvider === "unsupported" ? "customized" : detectedProvider;
+  const cacheKey = reasoningCacheKey(surface, itemId);
   const cached =
-    selectedReasoningProviderCache.get(itemId) === provider
-      ? selectedReasoningCache.get(itemId)
+    selectedReasoningProviderCache.get(cacheKey) === provider
+      ? selectedReasoningCache.get(cacheKey)
       : undefined;
   const saved =
     cached ||
-    getLastUsedReasoningLevelForProvider(provider) ||
-    getLastUsedReasoningLevel();
+    surfaceChoices.lastUsedReasoningLevelForProvider.get(provider, surface) ||
+    surfaceChoices.lastUsedReasoningLevel.get(surface);
   const selected = resolveModelReasoningSelection(capabilities, {
     level: saved || "auto",
   });
   const level = selected.kind === "option" ? selected.option.id : "auto";
-  selectedReasoningCache.set(itemId, level);
-  selectedReasoningProviderCache.set(itemId, provider);
   return { provider, level };
-}
-
-export type PanelRequestUI = {
-  inputBox: HTMLTextAreaElement | null;
-  chatBox: HTMLDivElement | null;
-  sendBtn: HTMLButtonElement | null;
-  cancelBtn: HTMLButtonElement | null;
-  status: HTMLElement | null;
-  tokenUsageEl: HTMLElement | null;
-};
-
-function getPanelRequestUI(body: Element): PanelRequestUI {
-  return {
-    inputBox: body.querySelector("#llm-input") as HTMLTextAreaElement | null,
-    chatBox: body.querySelector("#llm-chat-box") as HTMLDivElement | null,
-    sendBtn: body.querySelector("#llm-send") as HTMLButtonElement | null,
-    cancelBtn: body.querySelector("#llm-cancel") as HTMLButtonElement | null,
-    status: body.querySelector("#llm-status") as HTMLElement | null,
-    tokenUsageEl: body.querySelector("#llm-token-usage") as HTMLElement | null,
-  };
-}
-
-function syncInlineActionCardAttr(body: Element): void {
-  const panelRoot = body.querySelector("#llm-main") as HTMLElement | null;
-  if (!panelRoot) return;
-  const hasCard = Boolean(body.querySelector(".llm-action-inline-card"));
-  if (hasCard) {
-    panelRoot.dataset.hasActionCard = "true";
-  } else {
-    delete panelRoot.dataset.hasActionCard;
-  }
-}
-
-function findNativeMcpActionCard(
-  chatBox: HTMLElement,
-  requestId: string,
-): HTMLElement | null {
-  const cards = Array.from(
-    chatBox.querySelectorAll(
-      ".llm-agent-hitl-card[data-request-id], .llm-action-inline-card[data-request-id]",
-    ),
-  ) as HTMLElement[];
-  return cards.find((card) => card.dataset.requestId === requestId) || null;
-}
-
-let codexNativeApprovalRequestCounter = 0;
-
-function closeNativeMcpActionCard(body: Element, requestId?: string): void {
-  const ui = getPanelRequestUI(body);
-  const chatBox = ui.chatBox;
-  if (!chatBox) return;
-  let card: Element | null = null;
-  if (requestId) {
-    card =
-      findNativeMcpActionCard(chatBox, requestId) ||
-      (
-        Array.from(
-          chatBox.querySelectorAll(".llm-action-inline-card"),
-        ) as HTMLElement[]
-      ).find((entry) => entry.dataset.requestId === requestId) ||
-      null;
-  } else {
-    card = chatBox.querySelector(".llm-action-inline-card");
-  }
-  card?.remove();
-  syncInlineActionCardAttr(body);
-}
-
-function showNativeMcpActionCard(
-  body: Element,
-  requestId: string,
-  action: AgentPendingAction,
-  signal?: AbortSignal,
-  traceOwnsCard = false,
-): Promise<AgentConfirmationResolution> {
-  return new Promise((resolve) => {
-    const cancel = () => {
-      getAgentApi().resolveConfirmation(requestId, false);
-    };
-    if (signal?.aborted) {
-      resolve({ approved: false });
-      return;
-    }
-    appLogger.debug("Codex app-server native confirmation requested", {
-      requestId,
-      toolName: action.toolName,
-      mode: action.mode || "approval",
-      title: action.title,
-    });
-    const ui = getPanelRequestUI(body);
-    const ownerDoc = body.ownerDocument;
-    if (!ownerDoc || !ui.chatBox) {
-      appLogger.warn("Codex app-server native confirmation unavailable", {
-        requestId,
-        reason: "missing_panel_review_card_ui",
-      });
-      throw new Error(
-        "Zotero review card UI is unavailable for native confirmation.",
-      );
-    }
-
-    try {
-      getAgentApi().registerPendingConfirmation(requestId, (resolution) => {
-        appLogger.debug("Codex app-server native confirmation resolved", {
-          requestId,
-          approved: resolution.approved,
-          actionId: resolution.actionId,
-        });
-        signal?.removeEventListener("abort", cancel);
-        closeNativeMcpActionCard(body, requestId);
-        resolve(resolution);
-      });
-    } catch (error) {
-      appLogger.warn("Codex app-server native confirmation unavailable", {
-        requestId,
-        reason: error instanceof Error ? error.message : String(error),
-      });
-      throw new Error(
-        `Zotero review card UI could not register native confirmation: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
-    }
-
-    signal?.addEventListener("abort", cancel, { once: true });
-    if (signal?.aborted) {
-      cancel();
-      return;
-    }
-    // The queued assistant trace owns persistent review cards. Register the
-    // response now, but do not race that render with a second inline card.
-    if (traceOwnsCard) return;
-    const renderedCard = findNativeMcpActionCard(ui.chatBox, requestId);
-    if (renderedCard) {
-      scheduleChatContentScroll(ui.chatBox);
-      syncInlineActionCardAttr(body);
-      appLogger.debug("Codex app-server native confirmation rendered", {
-        requestId,
-        toolName: action.toolName,
-        mode: action.mode || "approval",
-        source: "trace",
-      });
-      return;
-    }
-    ui.chatBox.querySelector(".llm-action-inline-card")?.remove();
-    const wrapper = ownerDoc.createElement("div");
-    wrapper.className = "llm-action-inline-card llm-action-inline-card-review";
-    wrapper.dataset.requestId = requestId;
-    wrapper.appendChild(
-      renderPendingActionCard(ownerDoc, { requestId, action }),
-    );
-    ui.chatBox.appendChild(wrapper);
-    scheduleChatContentScroll(ui.chatBox);
-    syncInlineActionCardAttr(body);
-    appLogger.debug("Codex app-server native confirmation rendered", {
-      requestId,
-      toolName: action.toolName,
-      mode: action.mode || "approval",
-      source: "inline",
-    });
-  });
-}
-
-type CodexNativeApprovalTrace = {
-  noteMcpConfirmationRequired?: (
-    requestId: string,
-    action: AgentPendingAction,
-  ) => void;
-  noteMcpConfirmationResolved?: (
-    requestId: string,
-    resolution: AgentConfirmationResolution,
-  ) => void;
-};
-
-export async function resolveCodexNativeHostInteractionWithTrace(params: {
-  body: Element;
-  action: AgentPendingAction;
-  trace?: CodexNativeApprovalTrace | null;
-  showActionCard?: typeof showNativeMcpActionCard;
-  nextRequestId?: () => string;
-  isCurrent?: () => boolean;
-}): Promise<AgentConfirmationResolution> {
-  if (params.isCurrent && !params.isCurrent()) return { approved: false };
-  const requestId =
-    params.nextRequestId?.() ||
-    `host-review-${Date.now()}-${++codexNativeApprovalRequestCounter}`;
-  params.trace?.noteMcpConfirmationRequired?.(requestId, params.action);
-  let resolution: AgentConfirmationResolution;
-  try {
-    resolution = await (params.showActionCard || showNativeMcpActionCard)(
-      params.body,
-      requestId,
-      params.action,
-      undefined,
-      Boolean(params.trace?.noteMcpConfirmationRequired),
-    );
-  } catch (error) {
-    params.trace?.noteMcpConfirmationResolved?.(requestId, {
-      approved: false,
-    });
-    throw error;
-  }
-  if (params.isCurrent && !params.isCurrent()) {
-    resolution = { approved: false };
-  }
-  params.trace?.noteMcpConfirmationResolved?.(requestId, resolution);
-  return resolution;
-}
-
-export async function resolveCodexNativeApprovalWithOptionalReviewCard(params: {
-  body: Element;
-  request: CodexNativeApprovalRequest;
-  trace?: CodexNativeApprovalTrace | null;
-  setStatusSafely: (
-    text: string,
-    kind: Parameters<typeof setStatus>[2],
-  ) => void;
-  showActionCard?: (
-    body: Element,
-    requestId: string,
-    action: AgentPendingAction,
-    signal?: AbortSignal,
-    traceOwnsCard?: boolean,
-  ) => Promise<AgentConfirmationResolution>;
-  nextRequestId?: () => string;
-  isCurrent?: () => boolean;
-}): Promise<unknown> {
-  const questions = readNativeQuestions(params.request);
-  const defaultDecision = resolveCodexNativeApprovalRequest(params.request);
-  if (
-    params.request.signal?.aborted ||
-    (params.isCurrent && !params.isCurrent())
-  ) {
-    return questions ? { answers: {} } : defaultDecision.response;
-  }
-  if (defaultDecision.approved) {
-    params.setStatusSafely("Codex approved Zotero MCP access", "sending");
-    return defaultDecision.response;
-  }
-  if (questions) {
-    const requestId = `codex-question-${Date.now()}-${++codexNativeApprovalRequestCounter}`;
-    const action = buildNativeQuestionAction(questions);
-    params.setStatusSafely("Codex is waiting for your input", "sending");
-    params.trace?.noteMcpConfirmationRequired?.(requestId, action);
-    let resolution: AgentConfirmationResolution;
-    try {
-      resolution = await (params.showActionCard || showNativeMcpActionCard)(
-        params.body,
-        requestId,
-        action,
-        params.request.signal,
-        Boolean(params.trace?.noteMcpConfirmationRequired),
-      );
-    } catch (error) {
-      params.trace?.noteMcpConfirmationResolved?.(requestId, {
-        approved: false,
-      });
-      throw error;
-    }
-    if (
-      params.request.signal?.aborted ||
-      (params.isCurrent && !params.isCurrent())
-    )
-      resolution = { approved: false };
-    params.trace?.noteMcpConfirmationResolved?.(requestId, resolution);
-    return nativeQuestionAnswers(questions, resolution);
-  }
-  if (defaultDecision.reason === "unsupported_mcp_elicitation") {
-    params.setStatusSafely(
-      "Codex declined unsupported MCP elicitation",
-      "sending",
-    );
-    return defaultDecision.response;
-  }
-  if (!isCodexNativeBuiltInApprovalRequest(params.request)) {
-    params.setStatusSafely(
-      "Codex denied a built-in or untrusted approval request",
-      "error",
-    );
-    return defaultDecision.response;
-  }
-
-  const requestId =
-    params.nextRequestId?.() ||
-    `codex-native-approval-${Date.now()}-${++codexNativeApprovalRequestCounter}`;
-  const action = buildCodexNativeApprovalPendingAction(params.request);
-  const showActionCard = params.showActionCard || showNativeMcpActionCard;
-  try {
-    params.setStatusSafely("Codex is waiting for your approval", "sending");
-    params.trace?.noteMcpConfirmationRequired?.(requestId, action);
-    const resolution = await showActionCard(
-      params.body,
-      requestId,
-      action,
-      params.request.signal,
-      Boolean(params.trace?.noteMcpConfirmationRequired),
-    );
-    if (params.isCurrent && !params.isCurrent()) {
-      return defaultDecision.response;
-    }
-    params.trace?.noteMcpConfirmationResolved?.(requestId, resolution);
-    return buildCodexNativeApprovalResponseFromResolution(
-      params.request,
-      resolution,
-    );
-  } catch (error) {
-    if (typeof ztoolkit !== "undefined") {
-      appLogger.warn(
-        "Codex app-server native approval UI unavailable; denying request",
-        {
-          method: params.request.method,
-          reason: error instanceof Error ? error.message : String(error),
-        },
-      );
-    }
-    params.setStatusSafely(
-      "Codex denied a built-in approval request because the approval UI was unavailable",
-      "error",
-    );
-    return defaultDecision.response;
-  }
 }
 
 function isPanelWebChatMode(body: Element): boolean {
@@ -3301,10 +4296,30 @@ type QueuedInputDrainScope = {
   webChatActive?: boolean;
 };
 
+/** A turn's run mode: fixed per runtime; upstream keeps the chosen one. */
+function resolveConversationSystemRuntimeMode(
+  system: ConversationSystem,
+  upstreamRuntimeMode: ChatRuntimeMode,
+): ChatRuntimeMode {
+  switch (system) {
+    case "claude_code":
+      return "agent";
+    case "codex":
+      return "chat";
+    // Antigravity runs through the shared agent engine like Claude Code (D4).
+    case "antigravity":
+      return "agent";
+    case "upstream":
+      return upstreamRuntimeMode;
+    default:
+      return assertNeverConversationSystem(system);
+  }
+}
+
 function normalizeQueuedInputConversationSystem(
   value: ConversationSystem | string | null | undefined,
 ): ConversationSystem {
-  return value === "claude_code" || value === "codex" ? value : "upstream";
+  return isRuntimeConversationSystem(value) ? value : "upstream";
 }
 
 function transferPanelRequest(
@@ -3370,11 +4385,8 @@ function setRequestUIBusy(
   statusText: string,
 ): void {
   withScrollGuard(ui.chatBox, conversationKey, () => {
-    if (ui.sendBtn) {
-      ui.sendBtn.style.display = "none";
-      ui.sendBtn.disabled = false;
-    }
-    if (ui.cancelBtn) ui.cancelBtn.style.display = "";
+    showRequestRunning(ui, true);
+    if (ui.sendBtn) ui.sendBtn.disabled = false;
     if (ui.inputBox && isPanelWebChatMode(body)) ui.inputBox.disabled = true;
     if (ui.status) setStatus(ui.status, statusText, "sending");
   });
@@ -3472,7 +4484,7 @@ function visitConversationPanelBodies(
   ) => {
     if (visited.has(body)) return;
     visited.add(body);
-    if (!body.isConnected) {
+    if (!isLivePanelBody(body)) {
       unregisterContextPanel(body);
       return;
     }
@@ -3522,7 +4534,7 @@ function setPendingRequestIdAndSync(
 export function beginPanelRequest(
   body: Element,
   item: Zotero.Item,
-  statusText = "Preparing attached context…",
+  statusText = preparingStatus(),
 ): {
   conversationKey: number;
   requestId: number;
@@ -3537,7 +4549,7 @@ export function beginPanelRequest(
   const abortController = AbortControllerCtor
     ? new AbortControllerCtor()
     : null;
-  if (!tryBeginRequest(conversationKey, requestId, abortController)) {
+  if (!tryBeginRequest(conversationKey, requestId, abortController, body)) {
     return null;
   }
   syncRequestUIForConversation(conversationKey, body, item);
@@ -3651,11 +4663,8 @@ function restoreRequestUIIdle(
       freshUi.inputBox.disabled = false;
       freshUi.inputBox.focus({ preventScroll: true });
     }
-    if (freshUi.sendBtn) {
-      freshUi.sendBtn.style.display = "";
-      freshUi.sendBtn.disabled = false;
-    }
-    if (freshUi.cancelBtn) freshUi.cancelBtn.style.display = "none";
+    showRequestRunning(freshUi, false);
+    if (freshUi.sendBtn) freshUi.sendBtn.disabled = false;
   });
 }
 
@@ -3688,6 +4697,26 @@ function createStreamReasoningHandler(params: {
     params.onReasoningCaptured?.();
     params.queueRefresh();
   };
+}
+
+export function shouldPreserveContextUsageWindow(
+  snapshot: ContextUsageSnapshot | undefined,
+  isCodex: boolean,
+  userLimitIsAuthoritative: boolean,
+): boolean {
+  if (userLimitIsAuthoritative) return false;
+  if (snapshot?.source === "provider") return true;
+  // Codex owns the conversation's context, including tool results that are
+  // absent from visible chat history. Keep its saved window on reopen rather
+  // than replacing it with the model registry's generic fallback. A new usage
+  // event will refresh this last-known (still marked estimated) snapshot.
+  return Boolean(
+    isCodex &&
+    snapshot?.source === "persisted" &&
+    typeof snapshot.contextWindow === "number" &&
+    Number.isFinite(snapshot.contextWindow) &&
+    snapshot.contextWindow > 0,
+  );
 }
 
 export function resolveUsageContextWindow(params: {
@@ -3737,6 +4766,8 @@ export function updateContextUsageSnapshotFromProvider(params: {
     fallbackContextWindow: params.fallbackContextWindow,
     fallbackInputLimitSource: params.fallbackInputLimitSource,
   });
+  // Chat mode shows no cache figures: it caches only a paper's full text, so
+  // its hit rate says little. The usage ledger still records them.
   return setContextUsageSnapshot(params.conversationKey, {
     contextTokens,
     contextWindow: resolvedWindow.contextWindow,
@@ -3746,11 +4777,6 @@ export function updateContextUsageSnapshotFromProvider(params: {
       ? "provider"
       : "estimated",
     contextWindowIsAuthoritative: resolvedWindow.contextWindowIsAuthoritative,
-    cacheReadTokens: params.usage.cacheReadTokens,
-    cacheWriteTokens: params.usage.cacheWriteTokens,
-    cacheMissTokens: params.usage.cacheMissTokens,
-    cacheHitRatio: params.usage.cacheHitRatio,
-    cacheProvider: params.usage.cacheProvider,
   });
 }
 
@@ -3759,7 +4785,6 @@ function createStreamUsageHandler(params: {
   tokenUsageEl: HTMLElement | null;
   conversationKey: number;
   conversationGeneration?: number;
-  contextCache: Parameters<typeof recordContextCacheTelemetry>[0];
   fallbackContextWindow: number;
   fallbackInputLimitSource: ModelInputTokenLimitSource;
   /**
@@ -3781,235 +4806,16 @@ function createStreamUsageHandler(params: {
       return;
     }
     params.usageRecorder?.record(usage);
-    recordContextCacheTelemetry(params.contextCache, usage);
     const snapshot = updateContextUsageSnapshotFromProvider({
       conversationKey: params.conversationKey,
       usage,
       fallbackContextWindow: params.fallbackContextWindow,
       fallbackInputLimitSource: params.fallbackInputLimitSource,
     });
-    if (!snapshot) return;
+    if (!snapshot || !isLivePanelBody(params.body)) return;
     renderContextUsageSnapshot(params.body, params.tokenUsageEl, snapshot);
   };
 }
-
-type CodexNativeTurnCallbacks = Pick<
-  Parameters<typeof runCodexAppServerNativeTurn>[0],
-  | "eventJournal"
-  | "onSkillActivated"
-  | "onDelta"
-  | "onAgentMessageDelta"
-  | "onReasoning"
-  | "onUsage"
-  | "onItemStarted"
-  | "onItemCompleted"
-  | "onPlanUpdated"
-  | "onMcpToolActivity"
-  | "onHostEvent"
-  | "onMcpSetupWarning"
-  | "onDiagnostics"
-  | "onApprovalRequest"
-  | "onHostInteraction"
->;
-
-/**
- * The Codex app-server native-turn callback set, previously duplicated
- * verbatim between the send and retry pipelines.
- */
-function buildCodexNativeTurnCallbacks(ctx: {
-  body: Element;
-  item: Zotero.Item;
-  assistantMessage: Message;
-  codexActivityTrace: ReturnType<
-    typeof createCodexNativeActivityTraceController
-  > | null;
-  flushResponseStream: (reason: BlockStreamFlushReason) => void;
-  setStatusSafely: (
-    text: string,
-    kind: Parameters<typeof setStatus>[2],
-  ) => void;
-  handleDelta: (delta: string) => void;
-  handleReasoning: (reasoning: ReasoningEvent) => void;
-  handleUsage: (usage: UsageStats) => void;
-  conversationKey: number;
-  conversationGeneration: number;
-  skillRoutingReceipt?: import("../../agent/types").AgentRuntimeRequest["skillRoutingReceipt"];
-}): CodexNativeTurnCallbacks {
-  const {
-    body,
-    assistantMessage,
-    codexActivityTrace,
-    flushResponseStream,
-    setStatusSafely,
-    handleDelta,
-    handleReasoning,
-    handleUsage,
-  } = ctx;
-  const isLive = () =>
-    !areConversationWritesFrozen(ctx.conversationKey) &&
-    isConversationWriteGenerationCurrent(
-      ctx.conversationKey,
-      ctx.conversationGeneration,
-    );
-  // The Task progress row follows this turn: working now, answering at the
-  // first streamed text, and each MCP read's paper ledger delta as it lands.
-  {
-    const history = chatHistory.get(ctx.conversationKey) || [];
-    const position = history.indexOf(assistantMessage);
-    const asked = position >= 0 ? history.slice(0, position) : history;
-    const question = asked
-      .filter((message) => message.role === "user" && !message.compactMarker)
-      .pop();
-    beginTaskRun(ctx.conversationKey, {
-      runId: assistantMessage.agentRunId,
-      turnIndex: taskTurnIndexFor(asked),
-      text: question?.text,
-    });
-  }
-  const noteAnswering = () =>
-    markTaskAnswering(ctx.conversationKey, assistantMessage.agentRunId);
-  return {
-    eventJournal: createAgentRunEventJournal({
-      conversationKey: ctx.conversationKey,
-      conversationGeneration: ctx.conversationGeneration,
-      model: assistantMessage.modelName,
-    }),
-    onSkillActivated: (skillId) => {
-      if (!isLive()) return;
-      flushResponseStream("event");
-      codexActivityTrace?.noteSkillActivated(skillId);
-      setStatusSafely(`Codex skill activated: ${skillId}`, "sending");
-    },
-    onDelta: (delta) => {
-      if (!isLive()) return;
-      noteAnswering();
-      handleDelta(delta);
-    },
-    onAgentMessageDelta: (event) => {
-      if (!isLive()) return;
-      noteAnswering();
-      if (!codexActivityTrace?.appendAgentMessageDelta(event)) {
-        handleDelta(event.delta);
-      }
-    },
-    onReasoning: (reasoning) => {
-      if (isLive()) handleReasoning(reasoning);
-    },
-    onUsage: (usage) => {
-      if (isLive()) handleUsage(usage);
-    },
-    onItemStarted: (event) => {
-      if (!isLive()) return;
-      flushResponseStream("event");
-      codexActivityTrace?.appendItemStatus(event, "started");
-      const itemType = sanitizeText(event.type || "");
-      if (itemType && !isCodexNativeAgentMessageItem(event)) {
-        setStatusSafely(`Codex: ${itemType} started`, "sending");
-      }
-    },
-    onItemCompleted: (event) => {
-      if (!isLive()) return;
-      flushResponseStream("event");
-      codexActivityTrace?.noteAgentMessageCompleted(event);
-      codexActivityTrace?.appendItemStatus(event, "completed");
-      const itemType = sanitizeText(event.type || "");
-      if (itemType && !isCodexNativeAgentMessageItem(event)) {
-        setStatusSafely(`Codex: ${itemType} completed`, "sending");
-      }
-    },
-    onPlanUpdated: (event) => {
-      if (!isLive()) return;
-      // Codex's plan is the run's steps in Task progress; the trace keeps it
-      // as a persisted event and renders no row for it.
-      codexActivityTrace?.appendNativePlanProgress(event.steps);
-      if (assistantMessage.agentRunId) {
-        setTaskChecklist(ctx.conversationKey, {
-          source: "codex",
-          runId: assistantMessage.agentRunId,
-          steps: codexPlanTaskSteps(event.steps),
-        });
-      }
-    },
-    onHostEvent: (event) => {
-      if (!isLive()) return;
-      flushResponseStream("event");
-      codexActivityTrace?.appendHostEvent(event);
-    },
-    onMcpToolActivity: (event) => {
-      if (!isLive()) return;
-      flushResponseStream("event");
-      codexActivityTrace?.noteMcpToolActivity(event);
-      const ledgerUpdate = paperLedgerUpdateFromMcpActivity(event);
-      if (ledgerUpdate) {
-        applyTaskPaperUpdate(
-          ctx.conversationKey,
-          ledgerUpdate.delta,
-          assistantMessage.agentRunId,
-        );
-      }
-      assistantMessage.quoteCitations = mergeQuoteCitations(
-        assistantMessage.quoteCitations,
-        event.quoteCitations,
-      );
-      const label =
-        sanitizeText(event.toolLabel || "").trim() ||
-        sanitizeText(event.toolName || "")
-          .replace(/_/g, " ")
-          .trim();
-      if (label) {
-        setStatusSafely(
-          event.phase === "completed"
-            ? `Codex: used ${label}`
-            : `Codex: using ${label}`,
-          "sending",
-        );
-      }
-    },
-    onMcpSetupWarning: (message) => {
-      if (!isLive()) return;
-      flushResponseStream("event");
-      setStatusSafely(
-        formatCodexZoteroMcpError(
-          message,
-          "Native conversation MCP setup warning",
-        ),
-        "error",
-      );
-    },
-    onDiagnostics: (diagnostics) => {
-      if (!isLive()) return;
-      flushResponseStream("event");
-      setStatusSafely(
-        formatCodexNativeDiagnosticsStatus(diagnostics),
-        "sending",
-      );
-    },
-    onHostInteraction: async (action) => {
-      return resolveCodexNativeHostInteractionWithTrace({
-        body,
-        action,
-        trace: codexActivityTrace,
-        isCurrent: isLive,
-      });
-    },
-    onApprovalRequest: async (request) => {
-      if (!isLive())
-        return { approved: false, reason: "conversation_not_live" };
-      flushResponseStream("event");
-      return resolveCodexNativeApprovalWithOptionalReviewCard({
-        body,
-        request,
-        trace: codexActivityTrace,
-        setStatusSafely,
-        isCurrent: () =>
-          requireCurrentPanelOwnership(body, ctx.item, "agent-confirmation"),
-      });
-    },
-  };
-}
-
-export const buildCodexNativeTurnCallbacksForTests =
-  buildCodexNativeTurnCallbacks;
 
 function createPanelUpdateHelpers(
   body: Element,
@@ -4025,8 +4831,11 @@ function createPanelUpdateHelpers(
     kind: Parameters<typeof setStatus>[2],
   ) => void;
 } {
+  // A turn changes only the conversation's messages.
   const refreshChatSafely = () => {
-    refreshConversationPanels(body, item);
+    refreshConversationPanels(body, item, {
+      chatOptions: { messagesOnly: true },
+    });
   };
   const refreshAssistantMessageSafely = (message: Message) => {
     refreshConversationPanels(body, item, {
@@ -4063,23 +4872,6 @@ function createPanelUpdateHelpers(
   };
 }
 
-export type EffectiveRequestConfig = {
-  model: string;
-  apiBase: string;
-  apiKey: string;
-  authMode:
-    | "api_key"
-    | "codex_auth"
-    | "codex_app_server"
-    | "copilot_auth"
-    | "webchat";
-  providerProtocol?: ProviderProtocol;
-  modelEntryId?: string;
-  modelProviderLabel?: string;
-  reasoning: LLMReasoningConfig | undefined;
-  advanced: AdvancedModelParams | undefined;
-};
-
 function resolveEffectiveProviderCapabilities(config: EffectiveRequestConfig) {
   return resolveProviderCapabilities({
     model: config.model || "",
@@ -4111,6 +4903,24 @@ function isCodexAppServerConversationRequest(params: {
     params.authMode === "codex_app_server" ||
     (params.modelProviderLabel === "Codex" &&
       params.providerProtocol === "codex_responses")
+  );
+}
+
+const ANTIGRAVITY_PROVIDER_LABEL =
+  RUNTIME_CONVERSATION_SYSTEM_DESCRIPTORS.antigravity.label;
+const ANTIGRAVITY_RUNTIME_ENTRY_PREFIX = "antigravity_runtime::";
+
+/** A turn for agy: an Antigravity chat, or a composer entry from agy's list. */
+function isAntigravityConversationRequest(params: {
+  item: Zotero.Item;
+  modelEntryId?: string;
+  modelProviderLabel?: string;
+}): boolean {
+  if (resolveConversationSystemForItem(params.item) === "antigravity")
+    return true;
+  return (
+    params.modelProviderLabel === ANTIGRAVITY_PROVIDER_LABEL ||
+    Boolean(params.modelEntryId?.startsWith(ANTIGRAVITY_RUNTIME_ENTRY_PREFIX))
   );
 }
 
@@ -4150,7 +4960,15 @@ export function resolveEffectiveRequestConfig(params: {
   modelProviderLabel?: string;
   reasoning?: LLMReasoningConfig;
   advanced?: AdvancedModelParams;
+  /**
+   * Whose model choices fill what the caller left out (surfaceChoices.ts).
+   * Callers with a panel body pass its surface; otherwise it is the surface
+   * showing `item`.
+   */
+  surface?: SelectionSurface;
 }): EffectiveRequestConfig {
+  const resolveSurface = (): SelectionSurface =>
+    params.surface || resolveSurfaceForMountedItem(params.item);
   if (params.authMode === "webchat" || params.providerProtocol === "web_sync") {
     return {
       model: (params.model || "chatgpt.com").trim() || "chatgpt.com",
@@ -4166,9 +4984,13 @@ export function resolveEffectiveRequestConfig(params: {
   }
 
   if (isCodexAppServerConversationRequest(params)) {
-    const model =
-      (params.model || getCodexRuntimeModelPref()).trim() || "gpt-5.4";
-    const reasoningMode = getCodexReasoningModePref();
+    // "" only before Codex's catalog has ever loaded; the Codex turn then
+    // asks Codex for its default (runCodexNativePanelTurn).
+    const model = (
+      params.model || surfaceChoices.codexRuntimeModel.get(resolveSurface())
+    ).trim();
+    const reasoningMode =
+      surfaceChoices.codexReasoningMode.get(resolveSurface());
     const reasoning =
       params.reasoning || buildCodexAppServerReasoningConfig(reasoningMode);
     return {
@@ -4181,6 +5003,30 @@ export function resolveEffectiveRequestConfig(params: {
       modelProviderLabel: "Codex",
       reasoning,
       advanced: params.advanced,
+      codexServiceTier: surfaceChoices.codexServiceTier.get(resolveSurface()),
+    };
+  }
+
+  if (isAntigravityConversationRequest(params)) {
+    // agy's own model when the chat runs agy's default: the one agy last
+    // reported, or "" (no label) before agy has reported any.
+    const model = (
+      params.model ||
+      getRememberedAntigravityModelCatalog()?.defaultModel ||
+      ""
+    ).trim();
+    return {
+      model,
+      apiBase: "",
+      apiKey: "",
+      authMode: "api_key",
+      providerProtocol: params.providerProtocol || "openai_chat_compat",
+      modelEntryId:
+        params.modelEntryId ||
+        `${ANTIGRAVITY_RUNTIME_ENTRY_PREFIX}${(params.model || "").trim()}`,
+      modelProviderLabel: ANTIGRAVITY_PROVIDER_LABEL,
+      reasoning: params.reasoning,
+      advanced: params.advanced,
     };
   }
 
@@ -4192,7 +5038,7 @@ export function resolveEffectiveRequestConfig(params: {
   );
   const fallbackEntry = hasExplicitProviderMetadata
     ? null
-    : getSelectedModelEntry();
+    : getSelectedModelEntryForSurface(resolveSurface());
   const explicitEntry =
     hasExplicitProviderMetadata && params.modelProviderLabel === "Claude Code"
       ? {
@@ -4263,6 +5109,7 @@ export function resolveEffectiveRequestConfig(params: {
         apiBase,
         providerProtocol,
         advanced?.profileOverride,
+        resolveSurface(),
       );
   return {
     model,
@@ -4278,6 +5125,12 @@ export function resolveEffectiveRequestConfig(params: {
       fallbackEntry?.providerLabel,
     reasoning,
     advanced,
+    ...(!webChatRequest && authMode === "codex_auth"
+      ? {
+          codexServiceTier:
+            surfaceChoices.codexDirectServiceTier.get(resolveSurface()),
+        }
+      : {}),
   };
 }
 
@@ -4289,7 +5142,9 @@ function resolveCodexNativeConversationScope(params: {
 }): CodexNativeConversationScope {
   const baseItem = resolveConversationBaseItem(params.item);
   const displayKind = resolveDisplayConversationKind(params.item);
-  const activeNoteSession = resolveActiveNoteSession(params.item);
+  const activeNote = resolveNoteEditingScope(
+    getAttachedOpenNote(params.conversationKey),
+  );
   const libraryID = Math.max(
     1,
     Math.floor(
@@ -4329,12 +5184,12 @@ function resolveCodexNativeConversationScope(params: {
     libraryID,
     kind,
     paperItemID,
-    activeItemId: activeNoteSession?.noteId || paperItemID,
+    activeItemId: activeNote?.noteId || paperItemID,
     activeContextItemId: paperContext?.contextItemId,
-    activeNoteId: activeNoteSession?.noteId,
-    activeNoteKind: activeNoteSession?.noteKind,
-    activeNoteTitle: activeNoteSession?.title,
-    activeNoteParentItemId: activeNoteSession?.parentItemId,
+    activeNoteId: activeNote?.noteId,
+    activeNoteKind: activeNote?.noteKind,
+    activeNoteTitle: activeNote?.title,
+    activeNoteParentItemId: activeNote?.parentItemId,
     libraryName: resolveLibraryDisplayName(libraryID),
     paperTitle,
     paperContext: paperContext || undefined,
@@ -4342,96 +5197,213 @@ function resolveCodexNativeConversationScope(params: {
   };
 }
 
-function formatCodexNativeDiagnosticsStatus(
-  diagnostics: CodexNativeDiagnostics,
-): string {
-  const threadId = sanitizeText(diagnostics.threadId || "");
-  const threadShort = threadId ? threadId.slice(0, 10) : "unknown";
-  const source = sanitizeText(diagnostics.threadSource || "appServer");
-  const libraryName = sanitizeText(diagnostics.libraryName || "");
-  const libraryLabel = libraryName
-    ? `${diagnostics.libraryID} ${libraryName}`
-    : `${diagnostics.libraryID}`;
-  const mcpLabel = diagnostics.mcpServerName
-    ? `${sanitizeText(diagnostics.mcpServerName)} ${
-        diagnostics.mcpReady ? "ready" : "not ready"
-      }`
-    : "MCP disabled";
-  const historyLabel =
-    diagnostics.historyVerified === undefined
-      ? ""
-      : `, history ${diagnostics.historyVerified ? "verified" : "unverified"}`;
-  return `Codex app-server ${threadShort} (${source}), library ${libraryLabel}, ${mcpLabel}${historyLabel}`;
+/**
+ * The locals of the Codex send flow that its agent request and its native
+ * skill context read, under the flow's own names. The send and the retry
+ * each keep their own field values (they differ on purpose or by an open
+ * product decision); golden tests in test/requestContext.test.ts pin them.
+ */
+type CodexSendRequestSite = {
+  conversationKey: number;
+  conversationGeneration?: number;
+  userMessage: Pick<
+    Message,
+    | "timestamp"
+    | "citationPaperContexts"
+    | "pinnedPaperContexts"
+    | "attachedConversations"
+  >;
+  item: Zotero.Item;
+  shownQuestion: string;
+  selectedTextContextsForMessage: SelectedTextContext[];
+  resolvedSelectedTextAnchors?: ResolvedSelectedTextAnchor[];
+  selectedTextsForMessage: string[];
+  selectedTextSourcesForMessage: SelectedTextSource[];
+  selectedTextPaperContextsForMessage: (PaperContextRef | undefined)[];
+  selectedTextNoteContextsForMessage: (NoteContextRef | undefined)[];
+  contextPlan: Pick<
+    ContextPlanForRequest,
+    "paperContexts" | "fullTextPaperContexts"
+  >;
+  normalizedPdfPaperContexts: PaperContextRef[];
+  selectedCollectionContextsForMessage: CollectionContextRef[];
+  selectedTagContextsForMessage: TagContextRef[];
+  modelAttachments?: ChatAttachment[];
+  attachments?: ChatAttachment[];
+  localDocuments?: readonly import("../../shared/types").LocalDocumentResource[];
+  allSendImages: string[];
+  opts: { forcedSkillIds?: string[] };
+  effectiveRequestConfig: EffectiveRequestConfig;
+  llmHistory: ChatMessage[];
+};
+
+/**
+ * The Codex send's request context. The send asks the model for
+ * `modelAttachments || attachments` but routes skills on the visible
+ * attachments.
+ */
+function codexSendRequestContext({
+  userMessage,
+  selectedTextContextsForMessage,
+  resolvedSelectedTextAnchors,
+  selectedTextsForMessage,
+  selectedTextSourcesForMessage,
+  selectedTextPaperContextsForMessage,
+  selectedTextNoteContextsForMessage,
+  contextPlan,
+  normalizedPdfPaperContexts,
+  selectedCollectionContextsForMessage,
+  selectedTagContextsForMessage,
+  modelAttachments,
+  attachments,
+  localDocuments,
+  allSendImages,
+  opts,
+}: CodexSendRequestSite): TurnRequestContext {
+  return {
+    selectedTextContexts: selectedTextContextsForMessage,
+    resolvedSelectedTextAnchors,
+    selectedTexts: selectedTextsForMessage,
+    selectedTextSources: selectedTextSourcesForMessage,
+    selectedTextPaperContexts: selectedTextPaperContextsForMessage,
+    selectedTextNoteContexts: selectedTextNoteContextsForMessage,
+    selectedPaperContexts: contextPlan.paperContexts,
+    pdfPaperContexts: normalizedPdfPaperContexts,
+    fullTextPaperContexts: contextPlan.fullTextPaperContexts,
+    pinnedPaperContexts: userMessage.pinnedPaperContexts,
+    citationPaperContexts: userMessage.citationPaperContexts,
+    selectedCollectionContexts: selectedCollectionContextsForMessage,
+    selectedTagContexts: selectedTagContextsForMessage,
+    attachedConversations: userMessage.attachedConversations,
+    attachments: modelAttachments || attachments,
+    skillAttachments: attachments,
+    localDocuments,
+    screenshots: allSendImages,
+    forcedSkillIds: opts.forcedSkillIds,
+  };
 }
 
-function buildCodexNativeSkillContext(params: {
-  forcedSkillIds?: string[];
-  selectedTextContexts?: SelectedTextContext[];
-  resolvedSelectedTextAnchors?: ResolvedSelectedTextAnchor[];
-  selectedTexts?: string[];
-  selectedTextSources?: SelectedTextSource[];
-  selectedTextPaperContexts?: (PaperContextRef | undefined)[];
-  selectedTextNoteContexts?: (NoteContextRef | undefined)[];
-  paperContexts?: PaperContextRef[];
-  pdfPaperContexts?: PaperContextRef[];
-  localDocuments?: readonly import("../../shared/types").LocalDocumentResource[];
-  fullTextPaperContexts?: PaperContextRef[];
-  pinnedPaperContexts?: PaperContextRef[];
-  selectedCollectionContexts?: CollectionContextRef[];
-  selectedTagContexts?: TagContextRef[];
-  screenshots?: string[];
-  attachments?: ChatAttachment[];
-}): CodexNativeSkillContext {
-  return {
-    forcedSkillIds: params.forcedSkillIds?.length
-      ? params.forcedSkillIds
-      : undefined,
-    selectedTextContexts: params.selectedTextContexts?.length
-      ? params.selectedTextContexts
-      : undefined,
-    resolvedSelectedTextAnchors: params.resolvedSelectedTextAnchors?.length
-      ? params.resolvedSelectedTextAnchors
-      : undefined,
-    selectedTexts: params.selectedTexts?.length
-      ? params.selectedTexts
-      : undefined,
-    selectedTextSources: params.selectedTextSources?.length
-      ? params.selectedTextSources
-      : undefined,
-    selectedTextPaperContexts: params.selectedTextPaperContexts?.some(Boolean)
-      ? params.selectedTextPaperContexts
-      : undefined,
-    selectedTextNoteContexts: params.selectedTextNoteContexts?.some(Boolean)
-      ? params.selectedTextNoteContexts
-      : undefined,
-    selectedPaperContexts: params.paperContexts?.length
-      ? params.paperContexts
-      : undefined,
-    pdfPaperContexts: params.pdfPaperContexts?.length
-      ? params.pdfPaperContexts
-      : undefined,
-    localDocuments: params.localDocuments?.length
-      ? params.localDocuments
-      : undefined,
-    fullTextPaperContexts: params.fullTextPaperContexts?.length
-      ? params.fullTextPaperContexts
-      : undefined,
-    pinnedPaperContexts: params.pinnedPaperContexts?.length
-      ? params.pinnedPaperContexts
-      : undefined,
-    selectedCollectionContexts: params.selectedCollectionContexts?.length
-      ? params.selectedCollectionContexts
-      : undefined,
-    selectedTagContexts: params.selectedTagContexts?.length
-      ? params.selectedTagContexts
-      : undefined,
-    screenshots: params.screenshots?.length ? params.screenshots : undefined,
-    attachments: params.attachments?.length ? params.attachments : undefined,
+function codexSendRequestParams(
+  site: CodexSendRequestSite,
+): BuildAgentRuntimeRequestParams {
+  return toAgentRuntimeRequestParams(codexSendRequestContext(site), {
+    conversationKey: site.conversationKey,
+    conversationGeneration: site.conversationGeneration,
+    sourceMessageTimestamp: site.userMessage.timestamp,
+    item: site.item,
+    userText: site.shownQuestion,
+    effectiveRequestConfig: site.effectiveRequestConfig,
+    history: site.llmHistory,
+  });
+}
+
+function codexSendSkillContext(
+  site: CodexSendRequestSite,
+): CodexNativeSkillContext {
+  return toCodexNativeSkillContext(codexSendRequestContext(site));
+}
+
+/** The locals of the Codex retry flow; see `CodexSendRequestSite`. */
+type CodexRetryRequestSite = {
+  conversationKey: number;
+  conversationGeneration?: number;
+  retryPair: {
+    userMessage: Pick<
+      Message,
+      | "timestamp"
+      | "selectedTexts"
+      | "selectedTextSources"
+      | "selectedTextPaperContexts"
+      | "selectedTextNoteContexts"
+      | "pdfPaperContexts"
+      | "citationPaperContexts"
+      | "forcedSkillIds"
+      | "pinnedPaperContexts"
+      | "attachedConversations"
+    >;
   };
+  item: Zotero.Item;
+  /**
+   * The request's user text: the user's own words, as the send's request
+   * has them, or the continue instruction. The Codex turn renders the
+   * quotes and files itself (buildCodexTurnUserText).
+   */
+  userText: string;
+  retrySelectedTextContexts: SelectedTextContext[];
+  retryResolvedSelectedTextAnchors: ResolvedSelectedTextAnchor[];
+  contextPlan: Pick<
+    ContextPlanForRequest,
+    "paperContexts" | "fullTextPaperContexts"
+  >;
+  selectedCollectionContexts: CollectionContextRef[];
+  selectedTagContexts: TagContextRef[];
+  attachments: ChatAttachment[] | undefined;
+  retryLocalDocuments:
+    | readonly import("../../shared/types").LocalDocumentResource[]
+    | undefined;
+  allImages: string[];
+  effectiveRequestConfig: EffectiveRequestConfig;
+  llmHistory: ChatMessage[];
+};
+
+/** The Codex retry's request context, read from the stored user message. */
+function codexRetryRequestContext({
+  retryPair,
+  retrySelectedTextContexts,
+  retryResolvedSelectedTextAnchors,
+  contextPlan,
+  selectedCollectionContexts,
+  selectedTagContexts,
+  attachments,
+  retryLocalDocuments,
+  allImages,
+}: CodexRetryRequestSite): TurnRequestContext {
+  return {
+    selectedTextContexts: retrySelectedTextContexts,
+    resolvedSelectedTextAnchors: retryResolvedSelectedTextAnchors,
+    selectedTexts: retryPair.userMessage.selectedTexts || [],
+    selectedTextSources: retryPair.userMessage.selectedTextSources,
+    selectedTextPaperContexts: retryPair.userMessage.selectedTextPaperContexts,
+    selectedTextNoteContexts: retryPair.userMessage.selectedTextNoteContexts,
+    selectedPaperContexts: contextPlan.paperContexts,
+    pdfPaperContexts: retryPair.userMessage.pdfPaperContexts,
+    fullTextPaperContexts: contextPlan.fullTextPaperContexts,
+    pinnedPaperContexts: retryPair.userMessage.pinnedPaperContexts,
+    citationPaperContexts: retryPair.userMessage.citationPaperContexts,
+    selectedCollectionContexts,
+    selectedTagContexts,
+    attachedConversations: retryPair.userMessage.attachedConversations,
+    attachments,
+    skillAttachments: attachments,
+    localDocuments: retryLocalDocuments,
+    screenshots: allImages,
+    forcedSkillIds: retryPair.userMessage.forcedSkillIds,
+  };
+}
+
+function codexRetryRequestParams(
+  site: CodexRetryRequestSite,
+): BuildAgentRuntimeRequestParams {
+  return toAgentRuntimeRequestParams(codexRetryRequestContext(site), {
+    conversationKey: site.conversationKey,
+    conversationGeneration: site.conversationGeneration,
+    sourceMessageTimestamp: site.retryPair.userMessage.timestamp,
+    item: site.item,
+    userText: site.userText,
+    effectiveRequestConfig: site.effectiveRequestConfig,
+    history: site.llmHistory,
+  });
+}
+
+function codexRetrySkillContext(
+  site: CodexRetryRequestSite,
+): CodexNativeSkillContext {
+  return toCodexNativeSkillContext(codexRetryRequestContext(site));
 }
 
 type ContextPlanForRequest = {
   combinedContext: string;
+  contextPlacement: DocumentContextPlacement;
   strategy: ContextAssemblyStrategy;
   assistantInstruction?: string;
   contextCache?: import("../../contextCache/manager").ContextCachePlan;
@@ -4457,28 +5429,53 @@ async function prepareFinalContextPlanChatRequest(params: {
   requestParams: ChatParams;
   contextPlan: ContextPlanForRequest;
   combinedContext: string;
+  /** The conversation sent on; a side chat's adds its background block. */
+  conversationKey?: number;
 }): Promise<PreparedContextPlanChatRequest> {
-  const previewSystemMessages = buildContextPlanSystemMessages({
-    strategy: params.contextPlan.strategy,
-    assistantInstruction: params.contextPlan.assistantInstruction,
-    coverageReceiptText:
-      params.contextPlan.fullReadReceipt?.text ||
-      params.contextPlan.coverageReceipt?.text,
-  });
-  const preview = prepareChatRequest({
+  // A temporary side chat reads the window's main chat as background, as a
+  // system message: never a chip, never a user message, never stored.
+  const ephemeralBackgroundBlock =
+    params.conversationKey === undefined
+      ? ""
+      : buildEphemeralBackgroundContextBlock(params.conversationKey);
+  const withEphemeralBackground = (messages: string[]): string[] =>
+    ephemeralBackgroundBlock
+      ? [...messages, ephemeralBackgroundBlock]
+      : messages;
+  const previewSystemMessages = withEphemeralBackground(
+    buildContextPlanSystemMessages({
+      strategy: params.contextPlan.strategy,
+      assistantInstruction: params.contextPlan.assistantInstruction,
+      coverageReceiptText:
+        params.contextPlan.fullReadReceipt?.text ||
+        params.contextPlan.coverageReceipt?.text,
+    }),
+  );
+  // The chat's memory snapshot, so the system message is the same on every
+  // turn and the provider's prompt cache keeps hitting. Only Codex can edit
+  // the memory files from here (its own file tools).
+  const requestParams: ChatParams = {
     ...params.requestParams,
+    memory: await memoryForConversation(params.conversationKey, {
+      canEditFiles: params.requestParams.authMode === "codex_app_server",
+    }),
+  };
+  const preview = prepareChatRequest({
+    ...requestParams,
     systemMessages: previewSystemMessages,
   });
-  const systemMessages = buildContextPlanSystemMessages({
-    strategy: params.contextPlan.strategy,
-    assistantInstruction: params.contextPlan.assistantInstruction,
-    coverageReceiptText:
-      params.contextPlan.fullReadReceipt?.text ||
-      params.contextPlan.coverageReceipt?.text,
-    inputCapEffects: preview.inputCap.effects,
-  });
+  const systemMessages = withEphemeralBackground(
+    buildContextPlanSystemMessages({
+      strategy: params.contextPlan.strategy,
+      assistantInstruction: params.contextPlan.assistantInstruction,
+      coverageReceiptText:
+        params.contextPlan.fullReadReceipt?.text ||
+        params.contextPlan.coverageReceipt?.text,
+      inputCapEffects: preview.inputCap.effects,
+    }),
+  );
   const finalPrepared = prepareChatRequest({
-    ...params.requestParams,
+    ...requestParams,
     systemMessages,
   });
   const workflowTestFinalRequestInterceptor =
@@ -4492,6 +5489,10 @@ async function prepareFinalContextPlanChatRequest(params: {
           typeof message.content === "string"
             ? message.content
             : JSON.stringify(message.content ?? ""),
+        ),
+        providerProtocol: finalPrepared.providerProtocol,
+        finalMessageRoles: finalPrepared.messages.map(
+          (message) => message.role,
         ),
         combinedContext: params.combinedContext,
         strategy: params.contextPlan.strategy,
@@ -4532,9 +5533,10 @@ function buildLightCodexNativeMcpContextPlan(params: {
     kind: Parameters<typeof setStatus>[2],
   ) => void;
 }): ContextPlanForRequest {
-  params.setStatusSafely("Using Codex native Zotero tools", "sending");
+  params.setStatusSafely(preparingStatus(), "sending");
   return {
     combinedContext: "",
+    contextPlacement: "turn",
     strategy: "general-retrieval",
     assistantInstruction: "",
     paperContexts: params.paperContexts,
@@ -4591,9 +5593,7 @@ async function buildContextPlanForRequest(params: {
       ? {
           contextItem: explicitContextItem,
           paperContext: explicitPaperContext,
-          statusText: explicitPaperContext.attachmentTitle
-            ? `using the selected ${explicitPaperContext.attachmentTitle} as context`
-            : "using the selected attachment as context",
+          statusText: readingStatus(explicitPaperContext.title),
         }
       : resolveContextSourceItem(params.item));
   params.setStatusSafely(contextSource.statusText, "sending");
@@ -4616,7 +5616,10 @@ async function buildContextPlanForRequest(params: {
     : rawActiveContextItem;
   const conversationMode: "open" | "paper" =
     resolveDisplayConversationKind(params.item) === "global" ? "open" : "paper";
-  const systemPrompt = getStringPref("systemPrompt") || undefined;
+  const memoryText = getCachedMemoryPromptText();
+  const systemPrompt =
+    [memoryText.instructions, memoryText.memory].filter(Boolean).join("\n\n") ||
+    undefined;
 
   const plan = await resolveMultiContextPlan({
     activeContextItem,
@@ -4651,28 +5654,7 @@ async function buildContextPlanForRequest(params: {
   });
 
   if (plan.selectedPaperCount > 0) {
-    const semanticEnabled = resolveSemanticSearchState().enabled;
-    const semanticTag =
-      plan.mode === "retrieval" && semanticEnabled ? " + semantic search" : "";
-    const modeStatus =
-      plan.contextCache?.enabled && plan.contextCache.statusLabel
-        ? plan.strategy === "paper-cache-full"
-          ? `${plan.contextCache.statusLabel} (${plan.selectedPaperCount} papers)`
-          : plan.contextCache.statusLabel
-        : plan.strategy === "paper-first-full"
-          ? "Using full paper text (first turn)"
-          : plan.strategy === "paper-exhaustive-full"
-            ? plan.fullReadReceipt?.complete
-              ? `Read full text (${plan.fullReadReceipt.processedChunks} chunks)`
-              : `Full-text read partial (${plan.fullReadReceipt?.processedChunks || 0}/${
-                  plan.fullReadReceipt?.totalChunks || 0
-                } chunks)`
-            : plan.strategy === "paper-followup-retrieval"
-              ? `Retrieval${semanticTag} (${plan.selectedChunkCount} chunks)`
-              : plan.mode === "full"
-                ? `Using full context (${plan.selectedPaperCount} papers)`
-                : `Retrieval${semanticTag} (${plan.selectedPaperCount} papers, ${plan.selectedChunkCount} chunks)`;
-    params.setStatusSafely(modeStatus, "sending");
+    params.setStatusSafely(contextPlanStatus(plan), "sending");
   }
   appLogger.debug("LLM: Multi-context plan", {
     mode: plan.mode,
@@ -4691,7 +5673,6 @@ async function buildContextPlanForRequest(params: {
         }
       : undefined,
   });
-  const noteContext = buildActiveNoteContextBlock(params.item).trim();
   const planContext = sanitizeText(plan.contextText || "").trim();
   // Include provider-uploaded PDF content (Qwen fileid://, Kimi extracted text)
   const uploadedPdfContext = (params.pdfUploadSystemMessages || [])
@@ -4699,12 +5680,13 @@ async function buildContextPlanForRequest(params: {
     .filter(Boolean)
     .join("\n\n");
 
-  const combinedContext = [noteContext, planContext, uploadedPdfContext]
+  const combinedContext = [planContext, uploadedPdfContext]
     .filter(Boolean)
     .join("\n\n");
 
   return {
     combinedContext,
+    contextPlacement: documentContextPlacementFor(plan.mode),
     strategy: plan.strategy,
     assistantInstruction: plan.assistantInstruction,
     contextCache: plan.contextCache,
@@ -4739,7 +5721,9 @@ function createQueuedRefresh(
       body?.ownerDocument?.defaultView || Zotero.getMainWindow?.(),
     run: () => {
       if (body) queuedPanelRefreshes.get(body)?.delete(scheduler);
-      if (!body || body.isConnected) refresh();
+      // A closed sender still runs the refresh: it skips the dead body and
+      // keeps the other panels showing the conversation up to date.
+      refresh();
     },
   });
   const schedule = () => {
@@ -4765,11 +5749,7 @@ export function disposeChatRendering(body: Element): void {
   const box = body.querySelector<HTMLDivElement>("#llm-chat-box");
   if (!box) return;
   disposeChatScrollViewport(box);
-  for (const view of mountedAssistantViews.get(box)?.values() || []) {
-    if (view.trace) disposeAgentTrace(view.trace);
-    if (view.answer) disposeStreamingMarkdown(view.answer);
-  }
-  mountedAssistantViews.delete(box);
+  disposeChatMessageViews(box);
 }
 
 function waitForUiStep(): Promise<void> {
@@ -4778,139 +5758,21 @@ function waitForUiStep(): Promise<void> {
   });
 }
 
-const ROSE_LOADER_SVG_NS = "http://www.w3.org/2000/svg";
-
-function mountClaudeRoseThreeLoader(
-  host: HTMLElement,
-  startedAt: number,
-): void {
-  const doc = host.ownerDocument;
-  if (!doc) return;
-  const win = doc.defaultView;
-  if (!win) return;
-
-  const svg = doc.createElementNS(
-    ROSE_LOADER_SVG_NS,
-    "svg",
-  ) as unknown as SVGSVGElement;
-  svg.setAttribute("viewBox", "0 0 100 100");
-  svg.setAttribute("fill", "none");
-  svg.setAttribute("aria-hidden", "true");
-  svg.classList.add("llm-rose-loader-svg");
-
-  const group = doc.createElementNS(
-    ROSE_LOADER_SVG_NS,
-    "g",
-  ) as unknown as SVGGElement;
-  const path = doc.createElementNS(
-    ROSE_LOADER_SVG_NS,
-    "path",
-  ) as unknown as SVGPathElement;
-  path.setAttribute("stroke", "currentColor");
-  path.setAttribute("stroke-linecap", "round");
-  path.setAttribute("stroke-linejoin", "round");
-  path.setAttribute("stroke-width", "4.4");
-  path.setAttribute("opacity", "0.1");
-  group.appendChild(path);
-
-  const particleCount = 85;
-  const trailSpan = 0.34;
-  const durationMs = 4600;
-  const rotationDurationMs = 28000;
-  const pulseDurationMs = 4200;
-  const spiralR = 5.0;
-  const spiralr = 1.0;
-  const spiralScale = 2.2;
-  const spiralBreath = 0.45;
-  const spirald = 3.0;
-  const particles = Array.from({ length: particleCount }, () => {
-    const circle = doc.createElementNS(
-      ROSE_LOADER_SVG_NS,
-      "circle",
-    ) as unknown as SVGCircleElement;
-    circle.setAttribute("fill", "currentColor");
-    group.appendChild(circle);
-    return circle;
-  });
-
-  svg.appendChild(group);
-  host.replaceChildren(svg);
-
-  const normalizeProgress = (progress: number) => ((progress % 1) + 1) % 1;
-  const getDetailScale = (elapsedMs: number) => {
-    const pulseProgress = (elapsedMs % pulseDurationMs) / pulseDurationMs;
-    const pulseAngle = pulseProgress * Math.PI * 2;
-    return 0.52 + ((Math.sin(pulseAngle + 0.55) + 1) / 2) * 0.48;
-  };
-  const getRotation = (elapsedMs: number) =>
-    -((elapsedMs % rotationDurationMs) / rotationDurationMs) * 360;
-  const getPoint = (progress: number, detailScale: number) => {
-    const t = progress * Math.PI * 2;
-    const d = spirald + detailScale * 0.25;
-    const baseX =
-      (spiralR - spiralr) * Math.cos(t) +
-      d * Math.cos(((spiralR - spiralr) / spiralr) * t);
-    const baseY =
-      (spiralR - spiralr) * Math.sin(t) -
-      d * Math.sin(((spiralR - spiralr) / spiralr) * t);
-    const scale = spiralScale + detailScale * spiralBreath;
-    return {
-      x: 50 + baseX * scale,
-      y: 50 + baseY * scale,
-    };
-  };
-  const buildPath = (detailScale: number, steps = 480) => {
-    let d = "";
-    for (let index = 0; index <= steps; index += 1) {
-      const point = getPoint(index / steps, detailScale);
-      d += `${index === 0 ? "M" : "L"} ${point.x.toFixed(2)} ${point.y.toFixed(2)} `;
-    }
-    return d.trim();
-  };
-
-  let rafId = 0;
-  const render = () => {
-    if (!host.isConnected) {
-      if (rafId) win.cancelAnimationFrame(rafId);
-      return;
-    }
-    const elapsedMs = Date.now() - startedAt;
-    const progress = (elapsedMs % durationMs) / durationMs;
-    const detailScale = getDetailScale(elapsedMs);
-    group.setAttribute(
-      "transform",
-      `rotate(${getRotation(elapsedMs).toFixed(3)} 50 50)`,
-    );
-    path.setAttribute("d", buildPath(detailScale));
-    for (let index = 0; index < particles.length; index += 1) {
-      const tailOffset = index / Math.max(1, particleCount - 1);
-      const point = getPoint(
-        normalizeProgress(progress - tailOffset * trailSpan),
-        detailScale,
-      );
-      const fade = Math.pow(1 - tailOffset, 0.56);
-      const particle = particles[index]!;
-      particle.setAttribute("cx", point.x.toFixed(2));
-      particle.setAttribute("cy", point.y.toFixed(2));
-      particle.setAttribute("r", (0.9 + fade * 2.7).toFixed(2));
-      particle.setAttribute("opacity", (0.04 + fade * 0.96).toFixed(3));
-    }
-    rafId = win.requestAnimationFrame(render);
-  };
-
-  rafId = win.requestAnimationFrame(render);
-}
-
 export type LatestRetryPair = {
   userIndex: number;
   userMessage: Message;
   assistantMessage: Message;
 };
 
+// The answer fields a retry can change before it fails and restores the
+// previous answer. `streaming` is not kept: a restored answer is settled.
 type AssistantMessageSnapshot = Pick<
   Message,
   | "text"
   | "timestamp"
+  | "runMode"
+  | "agentRunId"
+  | "waitingAnimationStartedAt"
   | "modelName"
   | "modelEntryId"
   | "modelProviderLabel"
@@ -4926,6 +5788,8 @@ type AssistantMessageSnapshot = Pick<
   | "webchatCompletionReason"
   | "quoteCitations"
   | "quoteDisplayOverride"
+  | "documentId"
+  | "planDocumentId"
 >;
 
 export function findLatestRetryPair(
@@ -4947,6 +5811,9 @@ function takeAssistantSnapshot(message: Message): AssistantMessageSnapshot {
   return {
     text: message.text,
     timestamp: message.timestamp,
+    runMode: message.runMode,
+    agentRunId: message.agentRunId,
+    waitingAnimationStartedAt: message.waitingAnimationStartedAt,
     modelName: message.modelName,
     modelEntryId: message.modelEntryId,
     modelProviderLabel: message.modelProviderLabel,
@@ -4978,6 +5845,8 @@ function takeAssistantSnapshot(message: Message): AssistantMessageSnapshot {
           ),
         }
       : undefined,
+    documentId: message.documentId,
+    planDocumentId: message.planDocumentId,
   };
 }
 
@@ -4987,6 +5856,9 @@ function restoreAssistantSnapshot(
 ): void {
   message.text = snapshot.text;
   message.timestamp = snapshot.timestamp;
+  message.runMode = snapshot.runMode;
+  message.agentRunId = snapshot.agentRunId;
+  message.waitingAnimationStartedAt = snapshot.waitingAnimationStartedAt;
   message.modelName = snapshot.modelName;
   message.modelEntryId = snapshot.modelEntryId;
   message.modelProviderLabel = snapshot.modelProviderLabel;
@@ -5018,32 +5890,9 @@ function restoreAssistantSnapshot(
         ),
       }
     : undefined;
+  message.documentId = snapshot.documentId;
+  message.planDocumentId = snapshot.planDocumentId;
   message.streaming = false;
-}
-
-function finalizeCancelledAssistantMessage(
-  message: Message,
-  fallbackText = "[Cancelled]",
-): void {
-  const text = sanitizeText(message.text || "");
-  const reasoningSummary = sanitizeText(message.reasoningSummary || "");
-  const reasoningDetails = sanitizeText(message.reasoningDetails || "");
-  const hasReasoning = Boolean(reasoningSummary || reasoningDetails);
-
-  message.text = text || fallbackText;
-  message.timestamp = Date.now();
-  message.reasoningSummary = reasoningSummary || undefined;
-  message.reasoningDetails = reasoningDetails || undefined;
-  message.reasoningOpen = hasReasoning
-    ? message.reasoningOpen !== false
-    : false;
-  message.pendingAgentTraceEvents = undefined;
-  message.streaming = false;
-  message.interrupted = undefined;
-  message.completionStatus = undefined;
-  message.completionReason = undefined;
-  message.webchatRunState = undefined;
-  message.webchatCompletionReason = null;
 }
 
 function applyWebChatAnswerSnapshot(
@@ -5135,6 +5984,8 @@ function reconstructRetryPayload(
   },
 ): {
   question: string;
+  /** The user's own words, without the quotes and files `question` adds. */
+  promptText: string;
   screenshotImages: string[];
   attachments: ChatAttachment[];
   paperContexts: PaperContextRef[];
@@ -5208,6 +6059,7 @@ function reconstructRetryPayload(
   );
   return {
     question,
+    promptText,
     screenshotImages,
     attachments: fileAttachments,
     paperContexts,
@@ -5230,6 +6082,17 @@ function buildHistoryMessageForLLM(message: Message): ChatMessage {
     role: "user",
     content: question.trim() ? question : sanitizeText(message.text || ""),
   };
+}
+
+/**
+ * The part of a conversation the model is given: at most the newest window.
+ * The loaded list can be longer, once the reader has scrolled up to older
+ * messages or the conversation grew past the window while open.
+ */
+function modelWindowOf<T>(history: T[]): T[] {
+  return history.length > RECENT_MESSAGE_WINDOW
+    ? history.slice(-RECENT_MESSAGE_WINDOW)
+    : history;
 }
 
 function buildLLMHistoryMessages(history: Message[]): ChatMessage[] {
@@ -5345,19 +6208,6 @@ function getPdfPaperAttachmentContextItemId(
   return Number.isFinite(contextItemId) && contextItemId > 0
     ? Math.floor(contextItemId)
     : null;
-}
-
-function isPdfChatAttachment(attachment: ChatAttachment): boolean {
-  const name = typeof attachment.name === "string" ? attachment.name : "";
-  const mime =
-    typeof attachment.mimeType === "string"
-      ? attachment.mimeType.trim().toLowerCase()
-      : "";
-  return (
-    attachment.category === "pdf" ||
-    mime === "application/pdf" ||
-    /\.pdf$/i.test(name)
-  );
 }
 
 function isSameRetryModelTarget(params: {
@@ -5476,8 +6326,8 @@ async function resolveRetryModelInputs(params: {
   if (
     params.effectiveRequestConfig.providerProtocol !== "web_sync" &&
     pdfSupport !== "native" &&
-    (visibleAttachments.some(isPdfChatAttachment) ||
-      (modelAttachmentsOverride || []).some(isPdfChatAttachment))
+    (visibleAttachments.some(isPdfAttachment) ||
+      (modelAttachmentsOverride || []).some(isPdfAttachment))
   ) {
     throw new Error(FULL_PDF_UNSUPPORTED_MESSAGE);
   }
@@ -5591,26 +6441,10 @@ async function resolveRetryModelInputs(params: {
   };
 }
 
-export const resolveRetryModelInputsForTests = resolveRetryModelInputs;
-
 function normalizeEditablePaperContexts(
   paperContexts?: PaperContextRef[],
 ): PaperContextRef[] {
   return normalizePaperContexts(paperContexts);
-}
-
-function normalizeEditableFullTextPaperContexts(
-  fullTextPaperContexts?: PaperContextRef[],
-): PaperContextRef[] {
-  return limitFullTextPaperContexts(
-    normalizePaperContexts(fullTextPaperContexts),
-  );
-}
-
-function limitFullTextPaperContexts(
-  paperContexts: PaperContextRef[],
-): PaperContextRef[] {
-  return paperContexts.slice(0, MAX_FULL_TEXT_PAPER_CONTEXTS);
 }
 
 function includeAutoLoadedPaperContext(
@@ -5639,8 +6473,8 @@ function includeAutoLoadedPaperContext(
       paperContexts: normalizedPaperContexts,
       fullTextPaperContexts:
         fullTextPaperContexts === undefined
-          ? limitFullTextPaperContexts(normalizedPaperContexts)
-          : limitFullTextPaperContexts(normalizedFullTextPaperContexts),
+          ? normalizedPaperContexts
+          : normalizedFullTextPaperContexts,
     };
   }
   const autoLoadedPaperContext = resolveAutoLoadedPaperContextForItem(
@@ -5650,9 +6484,7 @@ function includeAutoLoadedPaperContext(
   if (!autoLoadedPaperContext) {
     return {
       paperContexts: normalizedPaperContexts,
-      fullTextPaperContexts: limitFullTextPaperContexts(
-        normalizedFullTextPaperContexts,
-      ),
+      fullTextPaperContexts: normalizedFullTextPaperContexts,
     };
   }
   const activePaperContext: PaperContextRef = {
@@ -5673,21 +6505,16 @@ function includeAutoLoadedPaperContext(
           ...normalizedPaperContexts,
         ]),
     fullTextPaperContexts: isExcludedFromTextPipeline
-      ? limitFullTextPaperContexts(normalizedFullTextPaperContexts)
+      ? normalizedFullTextPaperContexts
       : fullTextPaperContexts === undefined
-        ? limitFullTextPaperContexts(
-            normalizePaperContexts([
-              activePaperContext,
-              ...normalizedFullTextPaperContexts,
-            ]),
-          )
-        : limitFullTextPaperContexts(normalizedFullTextPaperContexts),
+        ? normalizePaperContexts([
+            activePaperContext,
+            ...normalizedFullTextPaperContexts,
+          ])
+        : normalizedFullTextPaperContexts,
     activePaperContext,
   };
 }
-
-export const includeAutoLoadedPaperContextForTests =
-  includeAutoLoadedPaperContext;
 
 function syncComposeContextForInlineEdit(
   body: Element,
@@ -5713,18 +6540,10 @@ function syncComposeContextForInlineEdit(
         .filter(Boolean)
         .slice(0, MAX_SELECTED_IMAGES)
     : [];
-  if (screenshotImages.length) {
-    selectedImageCache.set(item.id, screenshotImages);
-  } else {
-    selectedImageCache.delete(item.id);
-  }
+  composeContextStore.images.replace(item.id, screenshotImages);
 
   const fileAttachments = normalizeEditableAttachments(userMessage.attachments);
-  if (fileAttachments.length) {
-    selectedFileAttachmentCache.set(item.id, fileAttachments);
-  } else {
-    selectedFileAttachmentCache.delete(item.id);
-  }
+  composeContextStore.files.replace(item.id, fileAttachments);
 
   const { paperContexts, pdfPaperContexts, fullTextPaperContexts } =
     normalizeStoredPaperContextRoutes({
@@ -5748,37 +6567,27 @@ function syncComposeContextForInlineEdit(
           ),
       )
     : composePaperContexts;
-  if (selectedPaperContexts.length) {
-    selectedPaperContextCache.set(item.id, selectedPaperContexts);
-  } else {
-    selectedPaperContextCache.delete(item.id);
-  }
+  composeContextStore.papers.replace(item.id, selectedPaperContexts);
   const selectedCollectionContexts = normalizeCollectionContexts(
     userMessage.selectedCollectionContexts,
   );
-  if (selectedCollectionContexts.length) {
-    selectedCollectionContextCache.set(item.id, selectedCollectionContexts);
-  } else {
-    selectedCollectionContextCache.delete(item.id);
-  }
+  composeContextStore.collections.replace(item.id, selectedCollectionContexts);
   const selectedTagContexts = normalizeTagContexts(
     userMessage.selectedTagContexts,
   );
-  if (selectedTagContexts.length) {
-    selectedTagContextCache.set(item.id, selectedTagContexts);
-  } else {
-    selectedTagContextCache.delete(item.id);
-  }
+  composeContextStore.tags.replace(item.id, selectedTagContexts);
+  // A chat the agent attached comes back as a user chip: sent again from
+  // the composer, it is the user's choice.
+  composeContextStore.attachedConversations.replace(
+    item.id,
+    withoutAgentAttachedMarker(
+      normalizeAttachedConversations(userMessage.attachedConversations),
+    ),
+  );
   // Clear existing mode overrides for this item, then set full-next for each full-text paper
-  const modePrefix = `${item.id}:`;
-  for (const key of Array.from(paperContextModeOverrides.keys())) {
-    if (key.startsWith(modePrefix)) paperContextModeOverrides.delete(key);
-  }
+  composeContextStore.paperSendModes.clearOwner(item.id);
   for (const paperContext of fullTextPaperContexts) {
-    paperContextModeOverrides.set(
-      `${item.id}:${buildPaperKey(paperContext)}`,
-      "full-next",
-    );
+    composeContextStore.paperSendModes.set(item.id, paperContext, "full-next");
   }
   for (const paperContext of composePaperContexts) {
     clearPaperContentSourceOverride(item.id, paperContext);
@@ -5789,7 +6598,7 @@ function syncComposeContextForInlineEdit(
     );
   }
 
-  initializedConversationComposeContextKeys.add(conversationKey);
+  composeContextStore.initializedConversations.mark(conversationKey);
   activeContextPanelStateSync.get(body)?.();
 }
 
@@ -5814,6 +6623,7 @@ export async function editLatestUserMessageAndRetry(
     fullTextPaperContexts,
     selectedCollectionContexts,
     selectedTagContexts,
+    attachedConversations,
     attachments,
     modelAttachments,
     localDocuments: _localDocuments,
@@ -5834,7 +6644,7 @@ export async function editLatestUserMessageAndRetry(
   if (requestId !== undefined) {
     if (!isRequestOwner(initialConversationKey, requestId)) return "stale";
   }
-  await ensureConversationLoaded(item);
+  await ensureConversationLoaded(item, { body });
   const conversationKey = getConversationKey(item);
   if (requestId !== undefined) {
     if (
@@ -5897,6 +6707,7 @@ export async function editLatestUserMessageAndRetry(
     modelProviderLabel,
     reasoning,
     advanced,
+    surface: resolveSelectionSurfaceForBody(body),
   });
   const retryConversationSystem = resolveEffectiveConversationSystem({
     item,
@@ -5939,11 +6750,6 @@ export async function editLatestUserMessageAndRetry(
   );
   const selectedTextPaperContextsForMessage =
     selectedTextContextsForMessage.map((context) => context.paperContext);
-  const selectedTextQuoteCitationsForMessage = buildSelectedTextQuoteCitations(
-    selectedTextsForMessage,
-    selectedTextSourcesForMessage,
-    selectedTextPaperContextsForMessage,
-  );
   const selectedTextNoteContextsForMessage = selectedTextContextsForMessage.map(
     (context) => context.noteContext,
   );
@@ -5968,7 +6774,7 @@ export async function editLatestUserMessageAndRetry(
   } = normalizeStoredPaperContextRoutes({
     paperContexts: normalizedPaperContextsInput,
     pdfPaperContexts: normalizePaperContexts(pdfPaperContexts),
-    fullTextPaperContexts: normalizeEditableFullTextPaperContexts(
+    fullTextPaperContexts: normalizeEditablePaperContexts(
       fullTextPaperContexts,
     ),
   });
@@ -6010,6 +6816,12 @@ export async function editLatestUserMessageAndRetry(
       enrichedFullTextPaperContexts || fullTextPaperContextsForMessage;
   }
   const attachmentsForMessage = normalizeEditableAttachments(attachments);
+  // The edit rewrites the edited row by its stored timestamp, taken before the
+  // edit gives it a new one. A send that lands meanwhile appends a later user
+  // row, and an exact-row write can never land on it.
+  const editedUserRowTarget: UpdateLatestUserMessageOptions = {
+    expectedTimestamp: retryPair.userMessage.timestamp,
+  };
   const updatedTimestamp = Date.now();
   const nextDisplayQuestion = sanitizeText(displayQuestion || "");
 
@@ -6039,6 +6851,7 @@ export async function editLatestUserMessageAndRetry(
       ? selectedTextNoteContextsForMessage
       : undefined;
   retryPair.userMessage.selectedTextExpandedIndex = -1;
+  retryPair.userMessage.selectedTextExpandedIndices = undefined;
   retryPair.userMessage.screenshotImages = screenshotImagesForMessage.length
     ? screenshotImagesForMessage
     : undefined;
@@ -6068,6 +6881,15 @@ export async function editLatestUserMessageAndRetry(
     selectedTagContextsForMessage.length
       ? selectedTagContextsForMessage
       : undefined;
+  if (attachedConversations !== undefined) {
+    const attachedConversationsForMessage = normalizeAttachedConversations(
+      attachedConversations,
+    );
+    retryPair.userMessage.attachedConversations =
+      attachedConversationsForMessage.length
+        ? attachedConversationsForMessage
+        : undefined;
+  }
   retryPair.userMessage.paperContextsExpanded = false;
   retryPair.userMessage.attachments = attachmentsForMessage.length
     ? attachmentsForMessage
@@ -6113,6 +6935,7 @@ export async function editLatestUserMessageAndRetry(
         selectedCollectionContexts:
           retryPair.userMessage.selectedCollectionContexts,
         selectedTagContexts: retryPair.userMessage.selectedTagContexts,
+        attachedConversations: retryPair.userMessage.attachedConversations,
         attachments: retryPair.userMessage.attachments,
         modelAttachments: retryPair.userMessage.modelAttachments,
         modelName: retryPair.userMessage.modelName,
@@ -6120,19 +6943,12 @@ export async function editLatestUserMessageAndRetry(
         modelProviderLabel: retryPair.userMessage.modelProviderLabel,
       },
       retryStorageSystem,
+      editedUserRowTarget,
     );
 
-    const storedMessages = await loadStoredConversationByKey(
+    await reconcileStoredConversationAttachmentRefs(
       conversationKey,
-      PERSISTED_HISTORY_LIMIT,
       retryStorageSystem,
-    );
-    const attachmentHashes =
-      collectAttachmentHashesFromStoredMessages(storedMessages);
-    await replaceOwnerAttachmentRefs(
-      "conversation",
-      conversationKey,
-      attachmentHashes,
       conversationGeneration,
     );
   } catch (err) {
@@ -6223,15 +7039,15 @@ export async function retryLatestAssistantResponse(
   if (requestId !== undefined) {
     thisRequestId = requestId;
     if (!isRequestOwner(initialConversationKey, thisRequestId)) return;
-    setRequestUIBusy(body, ui, initialConversationKey, "Preparing retry...");
+    setRequestUIBusy(body, ui, initialConversationKey, preparingStatus());
   } else {
-    const claimed = beginPanelRequest(body, item, "Preparing retry...");
+    const claimed = beginPanelRequest(body, item, preparingStatus());
     if (!claimed) return;
     thisRequestId = claimed.requestId;
   }
 
   try {
-    await ensureConversationLoaded(item);
+    await ensureConversationLoaded(item, { body });
   } catch (error) {
     finishPanelRequest(body, item, initialConversationKey, thisRequestId);
     throw error;
@@ -6321,7 +7137,6 @@ export async function retryLatestAssistantResponse(
     return;
   }
   const assistantMessage = retryPair.assistantMessage;
-  let codexActivityTrace: CodexNativeActivityTraceController | null = null;
   const assistantSnapshot = takeAssistantSnapshot(assistantMessage);
   const continueIncomplete = Boolean(
     retryOptions?.continueIncomplete &&
@@ -6341,6 +7156,11 @@ export async function retryLatestAssistantResponse(
   assistantMessage.reasoningDetails = undefined;
   assistantMessage.reasoningOpen = isReasoningExpandedByDefault();
   assistantMessage.agentRunId = undefined;
+  if (!continueIncomplete) {
+    // A new answer is not the previous answer's document.
+    assistantMessage.documentId = undefined;
+    assistantMessage.planDocumentId = undefined;
+  }
   assistantMessage.pendingAgentTraceEvents = undefined;
   assistantMessage.generatedImages = undefined;
   assistantMessage.streaming = true;
@@ -6361,6 +7181,7 @@ export async function retryLatestAssistantResponse(
     modelProviderLabel,
     reasoning,
     advanced,
+    surface: resolveSelectionSurfaceForBody(body),
   });
   const effectiveConversationSystem = resolveEffectiveConversationSystem({
     item,
@@ -6381,11 +7202,11 @@ export async function retryLatestAssistantResponse(
   assistantMessage.modelEntryId = effectiveRequestConfig.modelEntryId;
   assistantMessage.modelProviderLabel =
     effectiveRequestConfig.modelProviderLabel;
-  assistantMessage.waitingAnimationStartedAt =
-    assistantMessage.modelProviderLabel === "Claude Code" ||
-    assistantMessage.modelProviderLabel === "Codex"
-      ? Date.now()
-      : undefined;
+  assistantMessage.waitingAnimationStartedAt = isRuntimeProviderLabel(
+    assistantMessage.modelProviderLabel,
+  )
+    ? Date.now()
+    : undefined;
   const {
     refreshChatSafely,
     refreshAssistantMessageSafely,
@@ -6411,9 +7232,11 @@ export async function retryLatestAssistantResponse(
     return;
   }
 
-  const historyForLLM = history.slice(
-    0,
-    continueIncomplete ? retryPair.userIndex + 2 : retryPair.userIndex,
+  const historyForLLM = modelWindowOf(
+    history.slice(
+      0,
+      continueIncomplete ? retryPair.userIndex + 2 : retryPair.userIndex,
+    ),
   );
   const retrySelectedTextContexts = synthesizeSelectedTextContexts({
     selectedTextContexts: retryPair.userMessage.selectedTextContexts,
@@ -6443,6 +7266,7 @@ export async function retryLatestAssistantResponse(
   }
   const {
     question,
+    promptText: retryPromptText,
     screenshotImages,
     attachments,
     paperContexts,
@@ -6499,20 +7323,14 @@ export async function retryLatestAssistantResponse(
     return;
   }
 
+  // A retry streams a new answer into this panel's latest turn; follow it
+  // like a send does.
+  if (ui.chatBox) {
+    setFollowBottomChatScrollSnapshot(conversationKey, ui.chatBox);
+  }
   refreshChatSafely();
-  // Streaming flushes only mutate this assistant message, so re-render just
-  // its bubble; refreshChat falls back to a full rebuild if the wrapper is
-  // not in the DOM yet.
-  const streamingResponse = createStreamingResponse({
-    message: assistantMessage,
-    refreshMessage: () => refreshAssistantMessageSafely(assistantMessage),
-    createQueuedRefresh: (refresh) => createQueuedRefresh(refresh, body),
-  });
-  let streamedReasoningSummary: string | undefined;
-  let streamedReasoningDetails: string | undefined;
   // Local usage ledger for this retry. A retry's tokens are real and are
   // recorded, but the question was already counted when it was first asked.
-  let usageFlushReason: UsageTurnFlushReason = "complete";
   const usageRecorder = createTurnUsageRecorder({
     conversationKey,
     conversationGeneration,
@@ -6521,91 +7339,150 @@ export async function retryLatestAssistantResponse(
     model: effectiveRequestConfig.model,
     provider: effectiveRequestConfig.modelProviderLabel,
   });
+  // Streaming flushes only mutate this assistant message, so re-render just
+  // its bubble; refreshChat falls back to a full rebuild if the wrapper is
+  // not in the DOM yet.
+  const assistantTurn = createAssistantTurn({
+    message: assistantMessage,
+    conversationKey,
+    conversationGeneration,
+    requestId: thisRequestId,
+    isCodexNativeTurn,
+    usageRecorder,
+    refreshMessage: () => refreshAssistantMessageSafely(assistantMessage),
+    refreshChat: refreshChatSafely,
+    refreshCompletedTurn: () =>
+      refreshCompletedAssistantTurnSafely(assistantMessage),
+    setStatus: setStatusSafely,
+    createQueuedRefresh: (refresh) => createQueuedRefresh(refresh, body),
+    resolveRetryHint: resolveMultimodalRetryHint,
+  });
+  let streamedReasoningSummary: string | undefined;
+  let streamedReasoningDetails: string | undefined;
 
   const restoreOriginalTurn = () => {
-    streamingResponse.rollback();
+    assistantTurn.rollback();
     restoreAssistantSnapshot(assistantMessage, assistantSnapshot);
     restoreRetryUserSnapshot(retryPair.userMessage, userSnapshot);
+    // The retry started its question afresh: it lists the passages of the
+    // answer brought back.
+    syncTaskAnswerCitations(
+      conversationKey,
+      {
+        turn: taskTurnIndexFor(
+          chatHistory.get(conversationKey) || [],
+          retryPair.userMessage,
+        ),
+      },
+      assistantMessage,
+    );
     refreshChatSafely();
   };
-  const stopRetryPreparation = () => {
-    if (requestIsActive()) return false;
-    restoreOriginalTurn();
-    releaseRequest();
-    return true;
+  // Every retry write targets the retried pair's own user row by its stored
+  // timestamp, which a retry never changes. A send that arrives after Cancel
+  // appends a later user row; an exact-row write can never land on it.
+  const retryUserRowTarget: UpdateLatestUserMessageOptions = {
+    expectedTimestamp: retryPair.userMessage.timestamp,
   };
-  // Writes the user row as it currently stands in memory. Called once before
-  // the request goes out, and again after restoreOriginalTurn on a
-  // zero-output failure so the stored row rolls back with the answer.
+  // Writes the user row as it currently stands in memory. The restore paths
+  // call it after restoreOriginalTurn so the stored row rolls back with the
+  // answer; the first write before the request goes out is inline below.
   const persistRetryUserRow = async () => {
     await updateStoredLatestUserMessageByConversation(
       conversationKey,
-      {
+      toStoredUserRowPatch(retryPair.userMessage, {
         conversationGeneration,
-        text: retryPair.userMessage.text,
-        timestamp: retryPair.userMessage.timestamp,
-        runMode: retryPair.userMessage.runMode,
-        agentRunId: retryPair.userMessage.agentRunId,
-        selectedText: retryPair.userMessage.selectedText,
-        selectedTextContexts: retryPair.userMessage.selectedTextContexts,
         selectedTexts: retryPair.userMessage.selectedTexts || [],
-        selectedTextSources: retryPair.userMessage.selectedTextSources,
-        selectedTextPaperContexts:
-          retryPair.userMessage.selectedTextPaperContexts,
-        screenshotImages: retryPair.userMessage.screenshotImages,
-        paperContexts: retryPair.userMessage.paperContexts,
-        pdfPaperContexts: retryPair.userMessage.pdfPaperContexts,
-        fullTextPaperContexts: retryPair.userMessage.fullTextPaperContexts,
-        citationPaperContexts: retryPair.userMessage.citationPaperContexts,
-        selectedCollectionContexts:
-          retryPair.userMessage.selectedCollectionContexts,
-        attachments: retryPair.userMessage.attachments,
-        modelAttachments: retryPair.userMessage.modelAttachments,
-        modelName: retryPair.userMessage.modelName,
-        modelEntryId: retryPair.userMessage.modelEntryId,
-        modelProviderLabel: retryPair.userMessage.modelProviderLabel,
-      },
+      }),
       effectiveStorageSystem,
+      retryUserRowTarget,
     );
   };
-  const finalizeCancelledAssistant = async () => {
-    streamingResponse.flush("cancel");
-    // The turn never reached finish(), so the trace's own buffers are still
-    // holding commentary the model sent. Deliver it before the store write.
-    codexActivityTrace?.flushBufferedProgress("cancel");
-    finalizeCancelledAssistantMessage(assistantMessage);
-    await codexActivityTrace?.persist(
+  // The answer writes target the retried pair's own assistant row in the same
+  // way. Unlike the user row, the answer row takes a new timestamp when it is
+  // written, so the target follows the row after each write. A save that
+  // committed but then failed (and is retried) finds its row at the new
+  // timestamp instead.
+  let retryAssistantRowTimestamp = assistantSnapshot.timestamp;
+  const writeRetryAssistantRow = async (
+    row: Parameters<typeof updateStoredLatestAssistantMessageByConversation>[1],
+  ) => {
+    if (row.generatedImages?.length) {
+      row = {
+        ...row,
+        generatedImages: await keepGeneratedImageFiles(row.generatedImages),
+      };
+    }
+    let written = await updateStoredLatestAssistantMessageByConversation(
       conversationKey,
-      conversationGeneration,
-      "cancelled",
-    );
-    refreshChatSafely();
-    const latestContextSnapshot = contextUsageSnapshots.get(conversationKey);
-    await updateStoredLatestAssistantMessageByConversation(
-      conversationKey,
-      {
-        conversationGeneration,
-        text: assistantMessage.text,
-        timestamp: assistantMessage.timestamp,
-        runMode: assistantMessage.runMode,
-        agentRunId: assistantMessage.agentRunId,
-        documentId: assistantMessage.documentId,
-        planDocumentId: assistantMessage.planDocumentId,
-        interrupted: assistantMessage.interrupted,
-        modelName: assistantMessage.modelName,
-        modelEntryId: assistantMessage.modelEntryId,
-        modelProviderLabel: assistantMessage.modelProviderLabel,
-        reasoningSummary: assistantMessage.reasoningSummary,
-        reasoningDetails: assistantMessage.reasoningDetails,
-        compactMarker: assistantMessage.compactMarker,
-        contextTokens: latestContextSnapshot?.contextTokens,
-        contextWindow: latestContextSnapshot?.contextWindow,
-        quoteCitations: assistantMessage.quoteCitations,
-        generatedImages: assistantMessage.generatedImages,
-      },
+      row,
       effectiveStorageSystem,
+      { expectedTimestamp: retryAssistantRowTimestamp },
     );
-    setStatusSafely("Cancelled", "ready");
+    if (
+      !written &&
+      Number.isFinite(row.timestamp) &&
+      row.timestamp !== retryAssistantRowTimestamp
+    ) {
+      written = await updateStoredLatestAssistantMessageByConversation(
+        conversationKey,
+        row,
+        effectiveStorageSystem,
+        { expectedTimestamp: row.timestamp },
+      );
+    }
+    if (written) {
+      retryAssistantRowTimestamp = row.timestamp;
+      // The answer's files are the chat's now: its references keep them.
+      if (row.generatedImages?.length) {
+        await reconcileStoredConversationAttachmentRefs(
+          conversationKey,
+          effectiveStorageSystem,
+          conversationGeneration,
+        );
+      }
+    }
+    return written;
+  };
+  let retryUserRowWritten = false;
+  let retryDispatched = false;
+  // The one way a retry that never reached the provider ends: put the
+  // previous turn back in memory and, once the retry wrote its user row,
+  // write the restored row back too. The answer row was never touched.
+  const restorePreparedTurn = async () => {
+    restoreOriginalTurn();
+    // The write-back targets the retried pair's own row, so it is safe even
+    // when a send that arrived after Cancel already owns the latest row.
+    if (!retryUserRowWritten) return;
+    try {
+      await persistRetryUserRow();
+    } catch (error) {
+      appLogger.warn("LLM: Failed to restore the retried user row", error);
+    }
+  };
+  const stopRetryPreparation = async () => {
+    if (requestIsActive()) return false;
+    await restorePreparedTurn();
+    releaseRequest();
+    return true;
+  };
+  // The retry persists the cancelled trace before repainting, then writes its
+  // row through the store UPDATE, which throws on failure (no once-guard).
+  const finalizeCancelledAssistant = async () => {
+    await assistantTurn.cancel({
+      order: "trace-first",
+      persist: async () => {
+        const latestContextSnapshot =
+          contextUsageSnapshots.get(conversationKey);
+        await writeRetryAssistantRow({
+          ...toStoredAssistantRow(assistantMessage, conversationGeneration),
+          documentId: assistantMessage.documentId,
+          planDocumentId: assistantMessage.planDocumentId,
+          contextTokens: latestContextSnapshot?.contextTokens,
+          contextWindow: latestContextSnapshot?.contextWindow,
+        });
+      },
+    });
   };
   if (
     shouldApplyCodexAppServerNativeAttachmentPolicy({
@@ -6636,7 +7513,7 @@ export async function retryLatestAssistantResponse(
       modelAttachmentsOverride,
       effectiveRequestConfig,
     });
-    if (stopRetryPreparation()) return;
+    if (await stopRetryPreparation()) return;
     retryScreenshotImages = retryModelInputs.screenshotImages;
     retryPair.userMessage.screenshotImages = retryScreenshotImages.length
       ? retryScreenshotImages
@@ -6671,28 +7548,87 @@ export async function retryLatestAssistantResponse(
     return;
   }
 
+  // The runtime's session holds the turn this retry replaces; continuing an
+  // incomplete answer keeps it (runtimeSessionReset.ts).
+  if (
+    !continueIncomplete &&
+    isRuntimeConversationSystem(effectiveConversationSystem)
+  ) {
+    const detached = await detachRuntimeSessionForResend({
+      conversationKey,
+      conversationGeneration,
+      storageSystem: effectiveStorageSystem,
+      kind:
+        resolveDisplayConversationKind(item) === "paper" ? "paper" : "global",
+    });
+    if (await stopRetryPreparation()) return;
+    if (!detached) {
+      await restorePreparedTurn();
+      releaseRequest();
+      setStatusSafely(
+        "Could not reset the conversation's session for the retry.",
+        "error",
+      );
+      return;
+    }
+  }
+
   try {
+    // As the first send does (sendsLocalPdfFiles); a Codex conversation runs
+    // on the Codex runtime only through the app server.
     const usesLocalPdfTransport =
-      effectiveConversationSystem === "claude_code" || isCodexNativeTurn;
+      isRuntimeConversationSystem(effectiveConversationSystem) &&
+      (effectiveConversationSystem !== "codex" || isCodexNativeTurn) &&
+      sendsLocalPdfFiles(effectiveConversationSystem);
     const retryLocalDocuments =
       usesLocalPdfTransport && pdfPaperContexts.length
         ? await createLocalPdfResourceResolver().resolve(pdfPaperContexts)
         : undefined;
-    if (stopRetryPreparation()) return;
+    if (await stopRetryPreparation()) return;
     if (
       retryLocalDocuments?.length &&
       effectiveConversationSystem === "claude_code"
     ) {
       await preflightClaudeBridgeLocalPdfCapability();
-      if (stopRetryPreparation()) return;
+      if (await stopRetryPreparation()) return;
     }
-    const llmHistory = buildLLMHistoryMessages(historyForLLM);
-    const cprPaperSessionId = resolveCprPaperSessionId(
+    const rawLLMHistory = buildLLMHistoryMessages(historyForLLM);
+    // Attached past chats go into the model messages only; historyForLLM
+    // (the chat messages) stays as it is for the retry bookkeeping. The
+    // retried question is the prompt, so its chats go last, unless the
+    // retry continues an answer and the question is still in the history.
+    const pastChatReadAvailable = shouldUseCodexNativeLightContext({
+      isCodexNativeTurn,
+    });
+    const retriedMessage = continueIncomplete
+      ? undefined
+      : retryPair.userMessage;
+    const llmHistory = await addAttachedPastChatsToSimpleChatHistory({
       conversationKey,
-      !llmHistory.some(
-        (message) => message.role === "user" || message.role === "assistant",
+      conversationSystem: effectiveConversationSystem,
+      includeCodex: isCodexNativeTurn,
+      pastChatReadAvailable,
+      libraryID: item.libraryID,
+      messages: historyForLLM,
+      rawHistory: rawLLMHistory,
+      currentMessage: pastChatHistoryCurrentMessage(
+        isCodexNativeTurn,
+        retriedMessage,
       ),
-    );
+      effectiveRequestConfig,
+    });
+    // A retry sends the block into the thread again, as it sends the
+    // question again.
+    const codexPastChatText = isCodexNativeTurn
+      ? await renderCodexCurrentTurnPastChatText({
+          conversationKey,
+          libraryID: item.libraryID,
+          message: retriedMessage,
+          pastChatReadAvailable,
+          effectiveRequestConfig,
+        })
+      : null;
+    if (await stopRetryPreparation()) return;
     const recentPaperContexts = collectRecentPaperContexts(historyForLLM);
     if (effectiveConversationSystem === "upstream") {
       await preflightRequestModelCapabilities({
@@ -6704,7 +7640,7 @@ export async function retryLatestAssistantResponse(
         providerProtocol: effectiveRequestConfig.providerProtocol,
         profileOverride: effectiveRequestConfig.advanced?.profileOverride,
       });
-      if (stopRetryPreparation()) return;
+      if (await stopRetryPreparation()) return;
     }
 
     const contextPlan = shouldUseCodexNativeLightContext({ isCodexNativeTurn })
@@ -6725,6 +7661,7 @@ export async function retryLatestAssistantResponse(
           paperContexts: retryPaperContexts,
           fullTextPaperContexts: retryFullTextPaperContexts,
           selectedCollectionContexts,
+          selectedTagContexts,
           recentPaperContexts,
           history: llmHistory,
           effectiveRequestConfig,
@@ -6735,7 +7672,7 @@ export async function retryLatestAssistantResponse(
           signal: getAbortController(conversationKey)?.signal,
           setStatusSafely,
         });
-    if (stopRetryPreparation()) return;
+    if (await stopRetryPreparation()) return;
     const combinedContext = contextPlan.combinedContext;
     assistantMessage.quoteCitations = mergeQuoteCitations(
       assistantMessage.quoteCitations,
@@ -6756,26 +7693,28 @@ export async function retryLatestAssistantResponse(
       selectedCollectionContexts.length
         ? selectedCollectionContexts
         : undefined;
-    await persistRetryUserRow();
-    if (getCancelledRequestId(conversationKey) >= thisRequestId) {
-      getAbortController(conversationKey)?.abort();
-      await finalizeCancelledAssistant();
-      return;
-    }
+    // The first write is skipped when the retry was cancelled while it waited
+    // for the lock, so a cancelled retry never changes the stored row.
+    let wrote = false;
+    await withConversationWriteLock(conversationKey, async () => {
+      if (!requestIsActive()) return;
+      wrote = true;
+      await updateStoredLatestUserMessageByConversationUnlocked(
+        conversationKey,
+        toStoredUserRowPatch(retryPair.userMessage, {
+          conversationGeneration,
+          selectedTexts: retryPair.userMessage.selectedTexts || [],
+        }),
+        effectiveStorageSystem,
+        retryUserRowTarget,
+      );
+    });
+    retryUserRowWritten = wrote;
+    if (await stopRetryPreparation()) return;
 
-    const queueRefresh = streamingResponse.queueRefresh;
-    codexActivityTrace = isCodexNativeTurn
-      ? createCodexNativeActivityTraceController(assistantMessage, queueRefresh)
-      : null;
-    noteExplicitCodexNativeSkillInvocations(
-      codexActivityTrace,
-      retryPair.userMessage.forcedSkillIds,
-    );
-    if (getCancelledRequestId(conversationKey) >= thisRequestId) {
-      getAbortController(conversationKey)?.abort();
-      await finalizeCancelledAssistant();
-      return;
-    }
+    const queueRefresh = assistantTurn.queueRefresh;
+    assistantTurn.attachCodexTrace(retryPair.userMessage.forcedSkillIds);
+    if (await stopRetryPreparation()) return;
 
     // Models resolved as image-disabled reject image_url content, so drop all images.
     const allImages = supportsImageInputs(effectiveRequestConfig)
@@ -6784,6 +7723,7 @@ export async function retryLatestAssistantResponse(
     const requestParams = {
       prompt: dispatchQuestion,
       context: combinedContext,
+      contextPlacement: contextPlan.contextPlacement,
       history: llmHistory,
       signal: getAbortController(conversationKey)?.signal,
       images: allImages.length ? allImages : undefined,
@@ -6794,6 +7734,7 @@ export async function retryLatestAssistantResponse(
       authMode: effectiveRequestConfig.authMode,
       providerProtocol: effectiveRequestConfig.providerProtocol,
       reasoning: effectiveRequestConfig.reasoning,
+      serviceTier: effectiveRequestConfig.codexServiceTier,
       temperature: effectiveRequestConfig.advanced?.temperature,
       outputTokenLimit: effectiveRequestConfig.advanced?.outputTokenLimit,
       inputTokenCap: effectiveRequestConfig.advanced?.inputTokenCap,
@@ -6802,7 +7743,7 @@ export async function retryLatestAssistantResponse(
       contextCache: contextPlan.contextCache,
       requestScope: createProviderRequestScope(conversationKey),
       cprPaperItemId: resolveConversationBaseItem(item)?.id,
-      cprPaperSessionId,
+      cprPaperSessionId: resolveCprPaperSessionId(conversationKey, !llmHistory.some(m => m.role === "user" || m.role === "assistant")),
       cprPaperContexts: pdfPaperContexts,
     };
     const { finalPrepared, systemMessages, workflowTestIntercepted } =
@@ -6810,8 +7751,9 @@ export async function retryLatestAssistantResponse(
         requestParams,
         contextPlan,
         combinedContext,
+        conversationKey,
       });
-    if (stopRetryPreparation()) return;
+    if (await stopRetryPreparation()) return;
     if (workflowTestIntercepted) {
       assistantMessage.text = "Workflow request intercepted before dispatch.";
       assistantMessage.streaming = false;
@@ -6828,10 +7770,10 @@ export async function retryLatestAssistantResponse(
     });
     renderContextUsageSnapshot(body, ui.tokenUsageEl, estimatedContextSnapshot);
 
-    streamingResponse.start();
+    assistantTurn.start();
     const handleReasoning = createStreamReasoningHandler({
       assistantMessage,
-      flushResponseStream: streamingResponse.flush,
+      flushResponseStream: assistantTurn.flush,
       queueRefresh,
       onReasoningCaptured: () => {
         streamedReasoningSummary = assistantMessage.reasoningSummary;
@@ -6843,7 +7785,6 @@ export async function retryLatestAssistantResponse(
       tokenUsageEl: ui.tokenUsageEl,
       conversationKey,
       conversationGeneration,
-      contextCache: contextPlan.contextCache,
       fallbackContextWindow: finalPrepared.inputCap.limitTokens,
       fallbackInputLimitSource: finalPrepared.inputCap.limitSource,
       usageRecorder,
@@ -6857,37 +7798,31 @@ export async function retryLatestAssistantResponse(
           }),
         )
       : null;
+    // Read at each use, so the request and the skill context see the flow's
+    // locals when they are built, as the inline literals did.
+    const codexRetryRequestSite = (): CodexRetryRequestSite => ({
+      conversationKey,
+      conversationGeneration,
+      retryPair,
+      item,
+      userText: continueIncomplete ? dispatchQuestion : retryPromptText,
+      retrySelectedTextContexts,
+      retryResolvedSelectedTextAnchors,
+      contextPlan,
+      selectedCollectionContexts,
+      selectedTagContexts,
+      attachments,
+      retryLocalDocuments,
+      allImages,
+      effectiveRequestConfig,
+      llmHistory,
+    });
     const codexExecutionRequest = isCodexNativeTurn
       ? await initAgentSubsystem().then(async (runtime) =>
           runtime.prepareExecutionRequest(
-            await buildAgentRuntimeRequest({
-              conversationKey,
-              conversationGeneration,
-              sourceMessageTimestamp: retryPair.userMessage.timestamp,
-              item,
-              userText: question,
-              selectedTextContexts: retrySelectedTextContexts,
-              resolvedSelectedTextAnchors: retryResolvedSelectedTextAnchors,
-              selectedTexts: retryPair.userMessage.selectedTexts || [],
-              selectedTextSources: retryPair.userMessage.selectedTextSources,
-              selectedTextPaperContexts:
-                retryPair.userMessage.selectedTextPaperContexts,
-              selectedTextNoteContexts:
-                retryPair.userMessage.selectedTextNoteContexts,
-              paperContexts: contextPlan.paperContexts,
-              pdfPaperContexts: retryPair.userMessage.pdfPaperContexts,
-              fullTextPaperContexts: contextPlan.fullTextPaperContexts,
-              citationPaperContexts:
-                retryPair.userMessage.citationPaperContexts,
-              selectedCollectionContexts,
-              selectedTagContexts,
-              attachments,
-              localDocuments: retryLocalDocuments,
-              screenshots: allImages,
-              forcedSkillIds: retryPair.userMessage.forcedSkillIds,
-              effectiveRequestConfig,
-              history: llmHistory,
-            }),
+            await buildAgentRuntimeRequest(
+              codexRetryRequestParams(codexRetryRequestSite()),
+            ),
             {
               signal: getAbortController(conversationKey)?.signal,
               permissionOwner: "external_runtime",
@@ -6895,7 +7830,7 @@ export async function retryLatestAssistantResponse(
           ),
         )
       : undefined;
-    if (stopRetryPreparation()) return;
+    if (await stopRetryPreparation()) return;
     if (
       !notifyProviderDispatch(
         body,
@@ -6908,140 +7843,75 @@ export async function retryLatestAssistantResponse(
       return;
     // The request is going out: from here the provider bills whatever it
     // produces, including on abort, so the turn owes a usage row.
-    usageRecorder.markDispatched();
+    assistantTurn.dispatched();
+    retryDispatched = true;
     const modelOutcome: ModelTurnOutcome = isCodexNativeTurn
-      ? await (async () => {
-          const result = await runCodexAppServerNativeTurn({
+      ? await runCodexNativePanelTurn(
+          {
             executionRequest: codexExecutionRequest!,
             scope: codexScope!,
             conversationGeneration,
             model: effectiveRequestConfig.model,
             messages: finalPrepared.messages,
+            attachedPastChatText: codexPastChatText || undefined,
             reasoning: effectiveRequestConfig.reasoning,
+            serviceTier: effectiveRequestConfig.codexServiceTier,
             signal: getAbortController(conversationKey)?.signal,
             codexPath: getEffectiveCodexAppServerBinaryPath(
               effectiveRequestConfig.apiBase,
             ),
-            skillContext: buildCodexNativeSkillContext({
-              forcedSkillIds: retryPair.userMessage.forcedSkillIds,
-              selectedTextContexts: retrySelectedTextContexts,
-              resolvedSelectedTextAnchors: retryResolvedSelectedTextAnchors,
-              selectedTexts: retryPair.userMessage.selectedTexts || [],
-              selectedTextSources: retryPair.userMessage.selectedTextSources,
-              selectedTextPaperContexts:
-                retryPair.userMessage.selectedTextPaperContexts,
-              selectedTextNoteContexts:
-                retryPair.userMessage.selectedTextNoteContexts,
-              paperContexts: contextPlan.paperContexts,
-              pdfPaperContexts: retryPair.userMessage.pdfPaperContexts,
-              localDocuments: retryLocalDocuments,
-              fullTextPaperContexts: contextPlan.fullTextPaperContexts,
-              pinnedPaperContexts: retryPair.userMessage.pinnedPaperContexts,
-              selectedCollectionContexts,
-              selectedTagContexts,
-              screenshots: allImages,
-              attachments,
-            }),
-            ...buildCodexNativeTurnCallbacks({
-              body,
-              item,
-              assistantMessage,
-              codexActivityTrace,
-              flushResponseStream: streamingResponse.flush,
-              setStatusSafely,
-              handleDelta: streamingResponse.push,
-              handleReasoning,
-              handleUsage,
-              conversationKey,
-              conversationGeneration,
-            }),
-          });
-          assistantMessage.agentRunId = result.agentRunId;
-          if (result.documentId) {
-            assistantMessage.documentId = result.documentId;
-          }
-          return {
-            text: result.text,
-            completion: { status: "complete" as const },
-          };
-        })()
+            skillContext: codexRetrySkillContext(codexRetryRequestSite()),
+          },
+          {
+            body,
+            item,
+            assistantMessage,
+            codexActivityTrace: assistantTurn.codexTrace,
+            flushResponseStream: assistantTurn.flush,
+            setStatusSafely,
+            handleDelta: assistantTurn.push,
+            handleReasoning,
+            handleUsage,
+            conversationKey,
+            conversationGeneration,
+          },
+        )
       : await callDirectChatTurnWithRecovery({
           request: {
             ...requestParams,
             systemMessages,
           },
-          onDelta: streamingResponse.push,
+          onDelta: assistantTurn.push,
           onReasoning: handleReasoning,
           onUsage: handleUsage,
         });
 
-    if (
-      getCancelledRequestId(conversationKey) >= thisRequestId ||
-      Boolean(getAbortController(conversationKey)?.signal.aborted)
-    ) {
-      usageFlushReason = "abort";
+    if (assistantTurn.wasCancelled()) {
+      assistantTurn.noteUsageOutcome("abort");
       await finalizeCancelledAssistant();
       return;
     }
 
-    if (
-      resolveConfiguredModelCapabilities({
-        entryId: effectiveRequestConfig.modelEntryId,
-        model: effectiveRequestConfig.model,
-        apiBase: effectiveRequestConfig.apiBase,
-      }).paperRegistry
-    ) {
-      assistantMessage.attachments = [
-        ...(assistantMessage.attachments || []).filter(
-          (entry) => entry.mimeType !== CPR_RICH_CHART_MIME,
-        ),
-        ...toCprChartAttachments(modelOutcome.richWidgets || []),
-      ];
-    }
-
-    streamingResponse.flush("final");
-    const hasGeneratedOutput = normalizeGeneratedChatImages(
-      assistantMessage.generatedImages,
-    ).length;
-    const outputLimited =
-      modelOutcome.completion.status === "incomplete" &&
-      modelOutcome.completion.reason === "output_limit";
-    const responseText = resolveDirectChatResponseText(
-      modelOutcome,
-      streamingResponse.getStreamedText(),
-    );
+    const emptyOutputText = assistantTurn.beginCompletion(modelOutcome);
+    // The retry's own text policy: a continuation appends to the previous
+    // answer, and a document answer keeps the text it streamed.
+    const responseText =
+      sanitizeText(modelOutcome.text) || assistantTurn.getStreamedText() || "";
     const visibleResponseText = continueIncomplete
       ? appendContinuationText(assistantSnapshot.text, responseText)
       : responseText;
     assistantMessage.text =
       (assistantMessage.documentId || assistantMessage.planDocumentId
         ? assistantMessage.text
-        : visibleResponseText) ||
-      (hasGeneratedOutput
-        ? ""
-        : outputLimited
-          ? EMPTY_OUTPUT_LIMIT_MESSAGE
-          : resolveEmptyModelOutcomeMessage(modelOutcome.completion));
-    assistantMessage.completionStatus = modelOutcome.completion.status;
-    assistantMessage.completionReason =
-      "reason" in modelOutcome.completion
-        ? modelOutcome.completion.reason
-        : undefined;
-    await finalizeAssistantMessageQuoteCitations(assistantMessage, {
+        : visibleResponseText) || emptyOutputText;
+    await assistantTurn.recordCompletion(modelOutcome, {
       pairedUserMessage: retryPair.userMessage,
       paperContexts: contextPlan.paperContexts,
       fullTextPaperContexts: contextPlan.fullTextPaperContexts,
       citationPaperContexts: contextPlan.citationPaperContexts,
       conversationKey,
     });
-    codexActivityTrace?.finish(assistantMessage.text);
-    if (codexActivityTrace) {
-      completeTaskRun(conversationKey, {
-        runId: assistantMessage.agentRunId,
-        quoteCitations: assistantMessage.quoteCitations,
-      });
-    }
-    await codexActivityTrace?.persist(conversationKey, conversationGeneration);
+    await assistantTurn.persistTrace();
     assistantMessage.timestamp = Date.now();
     assistantMessage.modelName = effectiveRequestConfig.model;
     assistantMessage.modelEntryId = effectiveRequestConfig.modelEntryId;
@@ -7050,77 +7920,63 @@ export async function retryLatestAssistantResponse(
     assistantMessage.reasoningSummary = streamedReasoningSummary;
     assistantMessage.reasoningDetails = streamedReasoningDetails;
     assistantMessage.reasoningOpen = isReasoningExpandedByDefault();
-    assistantMessage.compactMarker = isCompactCommandText(question);
-    if (assistantMessage.compactMarker && !assistantMessage.text.trim()) {
-      assistantMessage.text = "Conversation compacted";
-    }
-    assistantMessage.interrupted = undefined;
-    assistantMessage.streaming = false;
-    refreshCompletedAssistantTurnSafely(assistantMessage);
+    assistantTurn.presentCompletion({
+      compactMarker: isCompactCommandText(question),
+    });
 
     const latestContextSnapshot = contextUsageSnapshots.get(conversationKey);
-    await updateStoredLatestAssistantMessageByConversation(
-      conversationKey,
-      {
-        conversationGeneration,
-        text: assistantMessage.text,
-        timestamp: assistantMessage.timestamp,
-        runMode: assistantMessage.runMode,
-        agentRunId: assistantMessage.agentRunId,
+    // The answer is complete: a failed save is the turn owner's to handle,
+    // not a stream failure. The row UPDATE is safe to run a second time.
+    const saved = await assistantTurn.saveCompletion(async () => {
+      const written = await writeRetryAssistantRow({
+        ...toStoredAssistantRow(assistantMessage, conversationGeneration),
         documentId: assistantMessage.documentId,
         planDocumentId: assistantMessage.planDocumentId,
-        interrupted: assistantMessage.interrupted,
         completionStatus: assistantMessage.completionStatus,
         completionReason: assistantMessage.completionReason,
-        modelName: assistantMessage.modelName,
-        modelEntryId: assistantMessage.modelEntryId,
-        modelProviderLabel: assistantMessage.modelProviderLabel,
-        reasoningSummary: assistantMessage.reasoningSummary,
-        reasoningDetails: assistantMessage.reasoningDetails,
-        compactMarker: assistantMessage.compactMarker,
         contextTokens: latestContextSnapshot?.contextTokens,
         contextWindow: latestContextSnapshot?.contextWindow,
-        quoteCitations: assistantMessage.quoteCitations,
-        generatedImages: assistantMessage.generatedImages,
-        attachments: assistantMessage.attachments,
-      },
-      effectiveStorageSystem,
-    );
+      });
+      // A deleted or reset conversation skips the write on purpose. Any other
+      // miss (the stored row no longer has the answer's timestamp, as after
+      // an earlier failed save) is a lost answer, so the owner reports it
+      // instead of calling the turn saved.
+      if (
+        !written &&
+        !areConversationWritesFrozen(conversationKey) &&
+        isConversationWriteGenerationCurrent(
+          conversationKey,
+          conversationGeneration,
+        )
+      ) {
+        throw new Error("The retried answer's stored row was not found");
+      }
+    });
 
-    setStatusSafely("Ready", "ready");
+    if (saved) setStatusSafely("Ready", "ready");
     return true;
   } catch (err) {
-    const isCancelled =
-      getCancelledRequestId(conversationKey) >= thisRequestId ||
-      Boolean(getAbortController(conversationKey)?.signal.aborted) ||
-      (err as { name?: string }).name === "AbortError";
-    usageFlushReason = isCancelled ? "abort" : "error";
+    const isCancelled = assistantTurn.wasCancelled(err);
+    assistantTurn.noteUsageOutcome(isCancelled ? "abort" : "error");
     if (isCancelled) {
-      await finalizeCancelledAssistant();
+      // A cancel that aborted the preparation restores like any other
+      // pre-dispatch stop; after dispatch the turn keeps what streamed.
+      if (retryDispatched) await finalizeCancelledAssistant();
+      else {
+        await restorePreparedTurn();
+        setStatusSafely("Cancelled", "ready");
+      }
       return;
     }
 
-    const technicalErrMsg = (err as Error).message || "Error";
-    const errMsg = isCodexNativeTurn
-      ? formatCodexZoteroMcpError(err, "Native conversation retry failed")
-      : technicalErrMsg;
-    const retryHint = resolveMultimodalRetryHint(
-      errMsg,
-      screenshotImages.length,
-    );
     // Preserve whatever streamed during the retry before the drop. Only fall
-    // back to restoring the previous answer when nothing new streamed. The
-    // message-text fallback covers content that was flushed out of a
-    // stream torn down before the throw (same chain as the send path).
-    const partialText = sanitizeText(
-      streamingResponse.getStreamedText() || assistantMessage.text || "",
-    );
-    streamingResponse.dispose();
-    const outcome = resolveStreamInterruptionOutcome({
-      partialText,
-      errorMessage: errMsg,
-      retryHint,
+    // back to restoring the previous answer when nothing new streamed.
+    const outcome = assistantTurn.readInterruption(err, {
+      codexLabel: "Native conversation retry failed",
+      imageCount: screenshotImages.length,
     });
+    const errMsg = outcome.errorMessage;
+    const retryHint = outcome.retryHint;
     if (outcome.interrupted) {
       assistantMessage.text = outcome.text;
       assistantMessage.interrupted = true;
@@ -7133,35 +7989,17 @@ export async function retryLatestAssistantResponse(
       assistantMessage.reasoningDetails = streamedReasoningDetails;
       assistantMessage.reasoningOpen = isReasoningExpandedByDefault();
       assistantMessage.streaming = false;
-      codexActivityTrace?.flushBufferedProgress("cancel");
-      await codexActivityTrace?.persist(
-        conversationKey,
-        conversationGeneration,
-      );
+      assistantTurn.codexTrace?.flushBufferedProgress("cancel");
+      await assistantTurn.persistTrace();
       refreshChatSafely();
       const latestContextSnapshot = contextUsageSnapshots.get(conversationKey);
-      await updateStoredLatestAssistantMessageByConversation(
-        conversationKey,
-        {
-          conversationGeneration,
-          text: assistantMessage.text,
-          timestamp: assistantMessage.timestamp,
-          runMode: assistantMessage.runMode,
-          agentRunId: assistantMessage.agentRunId,
-          interrupted: assistantMessage.interrupted,
-          modelName: assistantMessage.modelName,
-          modelEntryId: assistantMessage.modelEntryId,
-          modelProviderLabel: assistantMessage.modelProviderLabel,
-          reasoningSummary: assistantMessage.reasoningSummary,
-          reasoningDetails: assistantMessage.reasoningDetails,
-          compactMarker: assistantMessage.compactMarker,
-          contextTokens: latestContextSnapshot?.contextTokens,
-          contextWindow: latestContextSnapshot?.contextWindow,
-          quoteCitations: assistantMessage.quoteCitations,
-          generatedImages: assistantMessage.generatedImages,
-        },
-        effectiveStorageSystem,
-      );
+      await writeRetryAssistantRow({
+        ...toStoredAssistantRow(assistantMessage, conversationGeneration),
+        // The interrupted row keeps omitting documentId, planDocumentId,
+        // and the completion fields, as it always has.
+        contextTokens: latestContextSnapshot?.contextTokens,
+        contextWindow: latestContextSnapshot?.contextWindow,
+      });
     } else {
       restoreOriginalTurn();
       // The user row was already persisted with the failed retry's model and
@@ -7175,100 +8013,11 @@ export async function retryLatestAssistantResponse(
     );
   } finally {
     // The turn is over on every path through this flow, including the
-    // interrupted and failed ones: the trace controller must stop here or a
-    // buffered flush lands on a message that was already persisted.
-    codexActivityTrace?.dispose();
-    // Every path through this flow -- completion, error, abort -- ends here,
-    // so this is where the one usage row for the turn is written. It never
-    // throws and is deliberately not awaited: usage must not delay the turn.
-    void usageRecorder.flush(usageFlushReason);
+    // interrupted and failed ones: stop the trace and write the one usage
+    // row (unawaited) before the request is released.
+    assistantTurn.end();
     releaseRequest();
   }
-}
-
-/**
- * Detach provider history before an edit truncates local turns. Provider
- * threads/sessions contain the deleted trailing turns even after their local
- * rows are gone; retrying on the old session would silently reintroduce that
- * context. The cleanup obligation is persisted before the provider call so an
- * outage cannot turn the edit into an untracked provider leak.
- */
-async function detachProviderForEdit(
-  conversationKey: number,
-  catalog: Awaited<ReturnType<typeof conversationRepository.getCatalogEntry>>,
-): Promise<boolean> {
-  if (!catalog) return false;
-  const providerSessionId = String(catalog.providerSessionId || "").trim();
-  if (catalog.system === "codex") {
-    if (!providerSessionId) return true;
-    const job = await enqueueConversationCleanupJob({
-      operation: "codex_archive",
-      system: "codex",
-      conversationKey,
-      instanceID: catalog.instanceID,
-      conversationKind: catalog.kind,
-      libraryID: catalog.libraryID,
-      paperItemID: catalog.paperItemID,
-      providerSessionId,
-    });
-    if (!job) return false;
-    const attempt = await performConversationCleanupJobAttempt(
-      job,
-      async () => {
-        try {
-          await archiveCodexAppServerThread({ threadId: providerSessionId });
-        } catch (error) {
-          if (!/not found|unknown thread|does not exist/i.test(String(error))) {
-            throw error;
-          }
-        }
-      },
-    );
-    if (!attempt.ok) return false;
-    await clearCodexConversationSessionMetadata(
-      conversationKey,
-      providerSessionId,
-      catalog.instanceID,
-    );
-    return true;
-  }
-  if (catalog.system === "claude_code") {
-    const scope = buildClaudeScope({
-      libraryID: catalog.libraryID,
-      kind: catalog.kind,
-      paperItemID: catalog.paperItemID,
-    });
-    if (!catalog.instanceID || (!providerSessionId && !scope.scopeId)) {
-      return !providerSessionId;
-    }
-    const job = await enqueueConversationCleanupJob({
-      operation: "claude_invalidate",
-      system: "claude_code",
-      conversationKey,
-      instanceID: catalog.instanceID,
-      conversationKind: catalog.kind,
-      libraryID: catalog.libraryID,
-      paperItemID: catalog.paperItemID,
-      providerScope: scope,
-      providerSessionId,
-    });
-    if (!job) return false;
-    const attempt = await performConversationCleanupJobAttempt(job, async () =>
-      invalidateClaudeConversationSessionWithinWriteLock(
-        await initAgentSubsystem(),
-        {
-          conversationKey,
-          scope,
-          metadata: {
-            ...(providerSessionId ? { providerSessionId } : {}),
-            instanceID: catalog.instanceID,
-          },
-        },
-      ),
-    );
-    if (!attempt.ok) return false;
-  }
-  return true;
 }
 
 /**
@@ -7296,6 +8045,7 @@ export async function editUserTurnAndRetry(opts: {
   fullTextPaperContexts?: PaperContextRef[];
   selectedCollectionContexts?: CollectionContextRef[];
   selectedTagContexts?: TagContextRef[];
+  attachedConversations?: AttachedConversationRef[];
   attachments?: ChatAttachment[];
   modelAttachments?: ChatAttachment[];
   localDocuments?: readonly import("../../shared/types").LocalDocumentResource[];
@@ -7323,7 +8073,6 @@ export async function editUserTurnAndRetry(opts: {
     onProviderDispatch,
     contextSource,
     userTimestamp,
-    assistantTimestamp,
     newText,
     selectedTextContexts,
     selectedTexts,
@@ -7336,6 +8085,7 @@ export async function editUserTurnAndRetry(opts: {
     fullTextPaperContexts,
     selectedCollectionContexts,
     selectedTagContexts,
+    attachedConversations,
     attachments,
     modelAttachments,
     localDocuments: _localDocuments,
@@ -7355,7 +8105,7 @@ export async function editUserTurnAndRetry(opts: {
   if (requestId !== undefined) {
     if (!isRequestOwner(initialConversationKey, requestId)) return false;
   }
-  await ensureConversationLoaded(item);
+  await ensureConversationLoaded(item, { body });
   const conversationKey = getConversationKey(item);
   if (requestId !== undefined) {
     if (
@@ -7435,6 +8185,7 @@ export async function editUserTurnAndRetry(opts: {
     modelProviderLabel,
     reasoning,
     advanced,
+    surface: resolveSelectionSurfaceForBody(body),
   });
   const retryConversationSystem = resolveEffectiveConversationSystem({
     item,
@@ -7477,40 +8228,13 @@ export async function editUserTurnAndRetry(opts: {
   }
 
   if (subsequentPairs.length) {
-    const providerReset = await withConversationWriteLock(
+    const providerReset = await detachRuntimeSessionForResend({
       conversationKey,
-      async () => {
-        if (
-          areConversationWritesFrozen(conversationKey) ||
-          !isConversationWriteGenerationCurrent(
-            conversationKey,
-            conversationGeneration,
-          )
-        ) {
-          return false;
-        }
-        const catalog = await conversationRepository.getCatalogEntry({
-          system: retryStorageSystem,
-          kind:
-            resolveDisplayConversationKind(item) === "paper"
-              ? "paper"
-              : "global",
-          conversationKey,
-        });
-        const detached = await detachProviderForEdit(conversationKey, catalog);
-        if (!detached) return false;
-        if (retryStorageSystem === "codex") {
-          clearCodexNativeReadLedgerForConversation({
-            conversationKey,
-            instanceID: catalog?.instanceID,
-          });
-        }
-        return isConversationWriteGenerationCurrent(
-          conversationKey,
-          conversationGeneration,
-        );
-      },
-    );
+      conversationGeneration,
+      storageSystem: retryStorageSystem,
+      kind:
+        resolveDisplayConversationKind(item) === "paper" ? "paper" : "global",
+    });
     if (!providerReset) {
       appLogger.warn(
         "LLM: editUserTurnAndRetry — provider history could not be detached",
@@ -7523,57 +8247,27 @@ export async function editUserTurnAndRetry(opts: {
   history.splice(assistantIndex + 1);
 
   // Delete persisted subsequent turns
-  let trailingDeleteFailed = false;
-  for (const p of subsequentPairs) {
-    try {
-      const deleted = await withConversationWriteLock(
-        conversationKey,
-        async () => {
-          if (
-            !isConversationWriteGenerationCurrent(
-              conversationKey,
-              conversationGeneration,
-            ) ||
-            areConversationWritesFrozen(conversationKey)
-          ) {
-            return false;
-          }
-          const storageSystem = resolveConversationStorageSystem({
-            conversationKey,
-            conversationSystem: retryStorageSystem,
-          });
-          if (!storageSystem) return false;
-          await conversationRepository.deleteTurnMessages({
-            system: storageSystem,
-            conversationKey,
-            userTimestamp: p.userTs,
-            assistantTimestamp: p.assistantTs,
-            onBeforeCommit: () =>
-              clearPersistedAgentConversationRowsInTransaction(conversationKey),
-          });
-          return true;
-        },
-      );
-      if (!deleted) {
-        trailingDeleteFailed = true;
-        break;
-      }
-    } catch (err) {
-      appLogger.warn("LLM: Failed to delete subsequent stored turn", err);
-      trailingDeleteFailed = true;
-      break;
-    }
-  }
+  const trailingDeleteFailed = !(await deleteTrailingTurnPairs({
+    conversationKey,
+    pairs: subsequentPairs,
+    conversationGeneration,
+    conversationSystem: retryStorageSystem,
+  }));
   if (trailingDeleteFailed) {
     try {
       const restored = await loadStoredConversationByKey(
         conversationKey,
-        PERSISTED_HISTORY_LIMIT,
+        RECENT_MESSAGE_WINDOW,
         retryStorageSystem,
       );
-      chatHistory.set(
-        conversationKey,
-        restored.map((message) => toPanelMessage(message)),
+      const restoredMessages = restored.map((message) =>
+        toPanelMessage(message),
+      );
+      chatHistory.set(conversationKey, restoredMessages);
+      noteWindowLoaded(
+        restoredMessages,
+        restored.length,
+        RECENT_MESSAGE_WINDOW,
       );
     } catch (err) {
       appLogger.warn(
@@ -7584,22 +8278,17 @@ export async function editUserTurnAndRetry(opts: {
     return false;
   }
   // The edit path deletes trailing message rows directly rather than through
-  // the queued-turn coordinator.  Persistent agent state is conversation-key
-  // scoped, so clear its in-memory/trace participants after the atomic row
-  // purge before the edited retry can build a prompt.
-  if (subsequentPairs.length) {
-    try {
-      await clearAgentConversationState(conversationKey);
-    } catch (err) {
-      appLogger.warn(
-        "LLM: Failed to clear agent state after edit truncation",
-        err,
-      );
-    }
-  }
+  // the queued-turn coordinator; deleteTrailingTurnPairs has already cleared
+  // the agent state's in-memory/trace participants after the atomic row
+  // purge, before the edited retry can build a prompt.
 
   // Update user message text + timestamp
   const userMsg = history[userIndex]!;
+  // The edited row is rewritten by the timestamp it was found by, before the
+  // edit gives it a new one, never as "the latest user row".
+  const editedUserRowTarget: UpdateLatestUserMessageOptions = {
+    expectedTimestamp: userMsg.timestamp,
+  };
   userMsg.text = sanitizeText(newText) || newText;
   userMsg.timestamp = Date.now();
   userMsg.runMode = retryRuntimeMode;
@@ -7640,8 +8329,9 @@ export async function editUserTurnAndRetry(opts: {
   const normalizedPdfPaperContexts = normalizePaperContexts(
     pdfPaperContexts,
   ).map((paper) => ({ ...paper, contentSourceMode: "pdf" as const }));
-  const normalizedFullTextPaperContexts =
-    normalizeEditableFullTextPaperContexts(fullTextPaperContexts);
+  const normalizedFullTextPaperContexts = normalizeEditablePaperContexts(
+    fullTextPaperContexts,
+  );
   const selectedCollectionContextsForMessage = normalizeCollectionContexts(
     selectedCollectionContexts,
   );
@@ -7686,6 +8376,7 @@ export async function editUserTurnAndRetry(opts: {
     ? selectedTextNoteContextsForMessage
     : undefined;
   userMsg.selectedTextExpandedIndex = -1;
+  userMsg.selectedTextExpandedIndices = undefined;
   userMsg.screenshotImages = screenshotImagesForMessage.length
     ? screenshotImagesForMessage
     : undefined;
@@ -7709,6 +8400,14 @@ export async function editUserTurnAndRetry(opts: {
   userMsg.selectedTagContexts = selectedTagContextsForMessage.length
     ? selectedTagContextsForMessage
     : undefined;
+  if (attachedConversations !== undefined) {
+    const attachedConversationsForMessage = normalizeAttachedConversations(
+      attachedConversations,
+    );
+    userMsg.attachedConversations = attachedConversationsForMessage.length
+      ? attachedConversationsForMessage
+      : undefined;
+  }
   userMsg.paperContextsExpanded = false;
   userMsg.attachments = attachmentsForMessage.length
     ? attachmentsForMessage
@@ -7748,6 +8447,7 @@ export async function editUserTurnAndRetry(opts: {
         citationPaperContexts: getMessageCitationPaperContexts(userMsg),
         selectedCollectionContexts: userMsg.selectedCollectionContexts,
         selectedTagContexts: userMsg.selectedTagContexts,
+        attachedConversations: userMsg.attachedConversations,
         attachments: userMsg.attachments,
         modelAttachments: userMsg.modelAttachments,
         modelName: userMsg.modelName,
@@ -7755,18 +8455,24 @@ export async function editUserTurnAndRetry(opts: {
         modelProviderLabel: userMsg.modelProviderLabel,
       },
       retryStorageSystem,
+      editedUserRowTarget,
     );
   } catch (err) {
     appLogger.warn("LLM: Failed to persist edited user message", err);
     try {
       const restored = await loadStoredConversationByKey(
         conversationKey,
-        PERSISTED_HISTORY_LIMIT,
+        RECENT_MESSAGE_WINDOW,
         retryStorageSystem,
       );
-      chatHistory.set(
-        conversationKey,
-        restored.map((message) => toPanelMessage(message)),
+      const restoredMessages = restored.map((message) =>
+        toPanelMessage(message),
+      );
+      chatHistory.set(conversationKey, restoredMessages);
+      noteWindowLoaded(
+        restoredMessages,
+        restored.length,
+        RECENT_MESSAGE_WINDOW,
       );
     } catch (restoreError) {
       appLogger.warn(
@@ -7778,15 +8484,9 @@ export async function editUserTurnAndRetry(opts: {
   }
 
   try {
-    const storedAfterEdit = await loadStoredConversationByKey(
+    await reconcileStoredConversationAttachmentRefs(
       conversationKey,
-      PERSISTED_HISTORY_LIMIT,
       retryStorageSystem,
-    );
-    await replaceOwnerAttachmentRefs(
-      "conversation",
-      conversationKey,
-      collectAttachmentHashesFromStoredMessages(storedAfterEdit),
       conversationGeneration,
     );
   } catch (err) {
@@ -7835,39 +8535,14 @@ export async function editUserTurnAndRetry(opts: {
   return retrySucceeded === true;
 }
 
-export type BuildAgentRuntimeRequestParams = {
-  conversationKey: number;
-  conversationGeneration?: number;
-  sourceMessageTimestamp?: number;
-  item: Zotero.Item;
-  activePaperContext?: PaperContextRef;
-  userText: string;
-  selectedTextContexts?: SelectedTextContext[];
-  resolvedSelectedTextAnchors?: ResolvedSelectedTextAnchor[];
-  selectedTexts: string[];
-  selectedTextSources?: SelectedTextSource[];
-  selectedTextPaperContexts?: (PaperContextRef | undefined)[];
-  selectedTextNoteContexts?: (NoteContextRef | undefined)[];
-  paperContexts: PaperContextRef[];
-  pdfPaperContexts?: PaperContextRef[];
-  fullTextPaperContexts: PaperContextRef[];
-  citationPaperContexts?: PaperContextRef[];
-  selectedCollectionContexts?: CollectionContextRef[];
-  selectedTagContexts?: TagContextRef[];
-  attachments: ChatAttachment[] | undefined;
-  localDocuments?: readonly import("../../shared/types").LocalDocumentResource[];
-  screenshots: string[] | undefined;
-  forcedSkillIds?: string[];
-  effectiveRequestConfig: EffectiveRequestConfig;
-  history: ChatMessage[];
-};
-
+/** The open note this conversation carries (its chip), for the agent. */
 function buildActiveNoteRuntimeContext(
-  item: Zotero.Item,
+  conversationKey: number,
 ): AgentRuntimeRequest["activeNoteContext"] {
-  const noteSession = resolveActiveNoteSession(item);
+  const note = getAttachedOpenNote(conversationKey);
+  const noteSession = resolveNoteEditingScope(note);
   if (!noteSession) return undefined;
-  const snapshot = readNoteSnapshot(item);
+  const snapshot = readNoteSnapshot(note);
   if (!snapshot) return undefined;
   // Only send raw HTML when the note is a styled template (has inline
   // style= attributes).  Plain notes don't need it — noteText suffices.
@@ -7886,7 +8561,7 @@ function buildActiveNoteRuntimeContext(
     title: noteSession.title,
     noteKind: noteSession.noteKind,
     parentItemId: noteSession.parentItemId,
-    noteText: snapshot.text,
+    noteText: noteHtmlToModelText(snapshot.html),
     noteHtml,
   };
 }
@@ -8182,12 +8857,20 @@ async function buildAgentRuntimeRequest(
     enrichPaperContextsWithMineruCache(params.fullTextPaperContexts),
   ]);
   const requestLibraryID = Math.floor(Number(params.item.libraryID)) || 0;
+  const readerRuntime = readerRuntimeKeyForSystem(
+    params.conversationSystem ||
+      resolveEffectiveConversationSystem({
+        item: params.item,
+        authMode: params.effectiveRequestConfig.authMode,
+        providerProtocol: params.effectiveRequestConfig.providerProtocol,
+        modelProviderLabel: params.effectiveRequestConfig.modelProviderLabel,
+      }),
+  );
+  const readerSurface =
+    params.surface || resolveSurfaceForMountedItem(params.item);
   const baseItem = resolveConversationBaseItem(params.item);
-  const activeNoteSession = resolveActiveNoteSession(params.item);
   const conversationKind =
-    activeNoteSession?.conversationKind ||
-    resolveDisplayConversationKind(params.item) ||
-    undefined;
+    resolveDisplayConversationKind(params.item) || undefined;
   const completePaperKey = (paper: PaperContextRef) =>
     `${Math.floor(Number(paper.libraryID || requestLibraryID))}:${Math.floor(
       Number(paper.itemId),
@@ -8224,13 +8907,28 @@ async function buildAgentRuntimeRequest(
     // is temporarily unavailable.
   }
   const conversationInstanceID = registeredConversation?.instanceID;
+  // Edits since the last turn (by hand, in an editor) are the user's; what
+  // changes from here until the reply is shown is the agent's.
+  await reconcileMemoryFiles("user");
+  const memory = await memoryForConversation(params.conversationKey);
+  const attachedConversations = normalizeAttachedConversations(
+    params.attachedConversations,
+  );
+  const attachedConversationScope = collectAttachedConversationScope(
+    params.conversationKey,
+    attachedConversations,
+  );
+  // A carried-over list can hold more than one message's three chats.
+  const deliveredConversations = normalizeAttachedConversationScope(
+    params.deliveredConversations,
+  );
   return {
     conversationKey: params.conversationKey,
     conversationGeneration: params.conversationGeneration,
     mode: "agent",
     userText: params.userText,
     conversationKind,
-    activeItemId: activeNoteSession?.noteId || baseItem?.id,
+    activeItemId: baseItem?.id,
     activePaperContext: activePaperContext
       ? {
           ...activePaperContext,
@@ -8265,6 +8963,15 @@ async function buildAgentRuntimeRequest(
       params.selectedCollectionContexts,
     ),
     selectedTagContexts: normalizeTagContexts(params.selectedTagContexts),
+    attachedConversations: attachedConversations.length
+      ? attachedConversations
+      : undefined,
+    deliveredConversations: deliveredConversations.length
+      ? deliveredConversations
+      : undefined,
+    attachedConversationScope: attachedConversationScope.length
+      ? attachedConversationScope
+      : undefined,
     availableAttachmentResources: attachmentResourcePool.resources,
     attachmentResourceSummaries: attachmentResourcePool.summaries,
     attachments: params.attachments,
@@ -8279,7 +8986,9 @@ async function buildAgentRuntimeRequest(
     claudeEffortLevel:
       typeof params.effectiveRequestConfig.reasoning?.level === "string"
         ? ((params.effectiveRequestConfig.reasoning.level === "xhigh"
-            ? getClaudeReasoningModePref() === "max"
+            ? surfaceChoices.claudeReasoningMode.get(
+                params.surface || resolveSurfaceForMountedItem(params.item),
+              ) === "max"
               ? "max"
               : "xhigh"
             : params.effectiveRequestConfig.reasoning.level) as
@@ -8289,13 +8998,24 @@ async function buildAgentRuntimeRequest(
             | "xhigh"
             | "max")
         : undefined,
+    codexServiceTier: params.effectiveRequestConfig.codexServiceTier,
+    claudeFastMode:
+      surfaceChoices.claudeFastMode.get(
+        params.surface || resolveSurfaceForMountedItem(params.item),
+      ) || undefined,
     advanced: params.effectiveRequestConfig.advanced,
+    // The reader model and its thinking level, picked for this runtime in
+    // the composer's model menu.
+    readerSelection:
+      getReaderSelectionForSurface(readerRuntime, readerSurface) || undefined,
+    readerLevel: getReaderLevelForSurface(readerRuntime, readerSurface),
     history: params.history,
     item: params.item,
-    systemPrompt: getStringPref("systemPrompt") || undefined,
+    systemPrompt: memory.instructions || undefined,
+    userMemory: memory.memory || undefined,
     modelProviderLabel: params.effectiveRequestConfig.modelProviderLabel,
     libraryID: params.item.libraryID,
-    activeNoteContext: buildActiveNoteRuntimeContext(params.item),
+    activeNoteContext: buildActiveNoteRuntimeContext(params.conversationKey),
     metadata: {
       sourceMessageTimestamp: params.sourceMessageTimestamp,
       claudeAutoCompactEligible:
@@ -8312,8 +9032,6 @@ async function buildAgentRuntimeRequest(
     },
   };
 }
-
-export const buildAgentRuntimeRequestForTests = buildAgentRuntimeRequest;
 
 function buildAgentEngineDeps(
   currentItem?: Zotero.Item,
@@ -8375,10 +9093,33 @@ function buildAgentEngineDeps(
       scheduleQueuedInputDrain(body, scope);
     },
     createPanelUpdateHelpers,
-    ensureConversationLoaded,
+    ensureConversationLoaded: (targetItem) =>
+      ensureConversationLoaded(targetItem, { body: panelBody }),
     getConversationKey,
     buildLLMHistoryMessages,
-    buildAgentRuntimeRequest,
+    buildAgentRuntimeRequest: async (requestParams) => {
+      const runtimeRequest = await buildAgentRuntimeRequest({
+        ...requestParams,
+        conversationSystem: effectiveConversationSystem,
+        ...(panelBody && !requestParams.surface
+          ? { surface: resolveSelectionSurfaceForBody(panelBody) }
+          : {}),
+      });
+      // The agent turn's papers are final here: read their PDF page text
+      // while the agent works, so its quote cards can be checked at the end.
+      void prewarmQuoteSourcePageText({
+        conversationKey: runtimeRequest.conversationKey,
+        paperContexts: [
+          runtimeRequest.selectedTextPaperContexts?.filter(
+            (paper): paper is PaperContextRef => Boolean(paper),
+          ),
+          runtimeRequest.selectedPaperContexts,
+          runtimeRequest.fullTextPaperContexts,
+          runtimeRequest.citationPaperContexts,
+        ],
+      });
+      return runtimeRequest;
+    },
     resolveLocalPdfResources: (paperContexts) =>
       createLocalPdfResourceResolver().resolve(paperContexts),
     preflightLocalPdfCapability: async () => {
@@ -8405,6 +9146,24 @@ function buildAgentEngineDeps(
     normalizePaperContexts,
     includeAutoLoadedPaperContext,
     findLatestRetryPair,
+    detachRuntimeSessionForResend: (conversationKey: number) =>
+      currentItem
+        ? detachRuntimeSessionForResend({
+            conversationKey,
+            conversationGeneration:
+              conversationGeneration ??
+              getConversationWriteGeneration(conversationKey),
+            storageSystem:
+              resolveConversationStorageSystemForItem({
+                item: currentItem,
+                conversationSystem: effectiveConversationSystem,
+              }) || effectiveConversationSystem,
+            kind:
+              resolveDisplayConversationKind(currentItem) === "paper"
+                ? "paper"
+                : "global",
+          })
+        : Promise.resolve(false),
     reconstructRetryPayload,
     isReasoningExpandedByDefault,
     createQueuedRefresh: (refresh) => createQueuedRefresh(refresh, panelBody),
@@ -8525,12 +9284,25 @@ function buildAgentEngineDeps(
       );
     },
     sendChatFallback: sendQuestion,
-    getAgentRuntime: () =>
-      getEffectiveConversationSystem() === "claude_code"
-        ? (getClaudeBridgeRuntime(
-            getCoreAgentRuntime(),
-          ) as unknown as ReturnType<typeof getCoreAgentRuntime>)
-        : getCoreAgentRuntime(),
+    // The turn's own system decides, not the saved one: the other chat
+    // surface may have switched backend since (surfaceChoices.ts).
+    getAgentRuntime: () => {
+      const coreRuntime = getCoreAgentRuntime();
+      switch (getEffectiveConversationSystem()) {
+        case "claude_code":
+          return bindClaudeBridgeConversationSystem(
+            getClaudeBridgeRuntime(coreRuntime),
+            "claude_code",
+          ) as unknown as typeof coreRuntime;
+        case "antigravity":
+          return getAntigravityRuntime(
+            coreRuntime,
+          ) as unknown as typeof coreRuntime;
+        default:
+          // Codex turns run natively and never reach the agent engine.
+          return coreRuntime;
+      }
+    },
     maxSelectedImages: MAX_SELECTED_IMAGES,
   };
 }
@@ -8598,6 +9370,12 @@ async function retryLatestAgentResponse(
   if (!retryIsActive()) return true;
   await initAgentSubsystem();
   if (!retryIsActive()) return true;
+  // A retry streams a new answer into this panel's latest turn; follow it
+  // like a send does.
+  const retryChatBox = getPanelRequestUI(body).chatBox;
+  if (agentRetryConversationKey && retryChatBox) {
+    setFollowBottomChatScrollSnapshot(agentRetryConversationKey, retryChatBox);
+  }
   await retryAgentTurn(
     body,
     item,
@@ -8625,11 +9403,48 @@ async function retryLatestAgentResponse(
   return true;
 }
 
-async function sendAgentQuestion(
-  opts: import("./types").SendQuestionOptions & {
-    conversationSystem?: ConversationSystem;
-  },
-): Promise<void> {
+async function sendAgentQuestion(opts: Pick<import("./types").SendQuestionOptions, "annotationReply" | "onAnnotationReplyComplete"> & {
+  body: Element;
+  item: Zotero.Item;
+  requestId?: number;
+  onProviderDispatch?: () => void;
+  contextSource?: ResolvedContextSource | null;
+  question: string;
+  images?: string[];
+  model?: string;
+  apiBase?: string;
+  apiKey?: string;
+  authMode?:
+    | "api_key"
+    | "codex_auth"
+    | "codex_app_server"
+    | "copilot_auth"
+    | "webchat";
+  providerProtocol?: ProviderProtocol;
+  modelEntryId?: string;
+  modelProviderLabel?: string;
+  reasoning?: LLMReasoningConfig;
+  advanced?: AdvancedModelParams;
+  displayQuestion?: string;
+  selectedTextContexts?: SelectedTextContext[];
+  resolvedSelectedTextAnchors?: ResolvedSelectedTextAnchor[];
+  selectedTexts?: string[];
+  selectedTextSources?: SelectedTextSource[];
+  selectedTextPaperContexts?: (PaperContextRef | undefined)[];
+  selectedTextNoteContexts?: (NoteContextRef | undefined)[];
+  paperContexts?: PaperContextRef[];
+  pdfPaperContexts?: PaperContextRef[];
+  fullTextPaperContexts?: PaperContextRef[];
+  selectedCollectionContexts?: CollectionContextRef[];
+  selectedTagContexts?: TagContextRef[];
+  attachedConversations?: AttachedConversationRef[];
+  attachments?: ChatAttachment[];
+  modelAttachments?: ChatAttachment[];
+  localDocuments?: readonly import("../../shared/types").LocalDocumentResource[];
+  forcedSkillIds?: string[];
+  pdfUploadSystemMessages?: string[];
+  conversationSystem?: ConversationSystem;
+}): Promise<void> {
   const ownershipLease = capturePanelOperationLease(opts.body);
   const isOwnershipCurrent = (operation: string) =>
     Boolean(
@@ -8703,6 +9518,7 @@ export async function sendQuestion(
     fullTextPaperContexts,
     selectedCollectionContexts,
     selectedTagContexts,
+    attachedConversations,
     attachments,
     modelAttachments,
     localDocuments,
@@ -8724,7 +9540,7 @@ export async function sendQuestion(
     thisRequestId = opts.requestId;
     if (!isRequestOwner(initialConversationKey, thisRequestId)) return;
   } else {
-    const claimed = beginPanelRequest(body, item, "Preparing request...");
+    const claimed = beginPanelRequest(body, item, preparingStatus());
     if (!claimed) return;
     thisRequestId = claimed.requestId;
   }
@@ -8806,16 +9622,46 @@ export async function sendQuestion(
       item,
       conversationSystem: effectiveConversationSystem,
     }) || effectiveConversationSystem;
-  const effectiveRuntimeMode: ChatRuntimeMode =
-    effectiveConversationSystem === "claude_code"
-      ? "agent"
-      : effectiveConversationSystem === "codex"
-        ? "chat"
-        : runtimeMode;
+  const effectiveRuntimeMode = resolveConversationSystemRuntimeMode(
+    effectiveConversationSystem,
+    runtimeMode,
+  );
   if (effectiveRuntimeMode === "agent" && !skipAgentDispatch) {
     try {
       await sendAgentQuestion({
-        ...opts,
+        annotationReply: opts.annotationReply, onAnnotationReplyComplete: opts.onAnnotationReplyComplete, onProviderDispatch: opts.onProviderDispatch,
+        body,
+        item,
+        contextSource: opts.contextSource,
+        question,
+        images,
+        model,
+        apiBase,
+        apiKey,
+        authMode: opts.authMode,
+        providerProtocol: opts.providerProtocol,
+        modelEntryId: opts.modelEntryId,
+        modelProviderLabel: opts.modelProviderLabel,
+        reasoning,
+        advanced,
+        displayQuestion,
+        selectedTextContexts,
+        resolvedSelectedTextAnchors,
+        selectedTexts,
+        selectedTextSources,
+        selectedTextPaperContexts,
+        selectedTextNoteContexts,
+        paperContexts,
+        pdfPaperContexts,
+        fullTextPaperContexts,
+        selectedCollectionContexts,
+        selectedTagContexts,
+        attachedConversations,
+        attachments,
+        modelAttachments,
+        localDocuments,
+        forcedSkillIds: opts.forcedSkillIds,
+        pdfUploadSystemMessages: opts.pdfUploadSystemMessages,
         conversationSystem: effectiveConversationSystem,
         requestId: thisRequestId,
       });
@@ -8836,11 +9682,11 @@ export async function sendQuestion(
   }
 
   // Show cancel, hide send
-  setRequestUIBusy(body, ui, initialConversationKey, "Preparing request...");
+  setRequestUIBusy(body, ui, initialConversationKey, preparingStatus());
 
   const shownQuestion = displayQuestion || question;
   try {
-    await ensureConversationLoaded(item);
+    await ensureConversationLoaded(item, { body });
   } catch (error) {
     finishBeforeDispatch();
     throw error;
@@ -8899,6 +9745,12 @@ export async function sendQuestion(
   };
   if (!reuseAgentFallbackPlaceholder) {
     provisionalHistory.push(optimisticUserMessage, optimisticAssistantMessage);
+    // A send moves this panel to the new turn; a panel left in manual mode
+    // would otherwise draw it below the fold. Other surfaces keep their own
+    // position, and the reader can still scroll away while the answer streams.
+    if (ui.chatBox) {
+      setFollowBottomChatScrollSnapshot(provisionalConversationKey, ui.chatBox);
+    }
   }
   const optimisticHelpers = createPanelUpdateHelpers(
     body,
@@ -8906,10 +9758,7 @@ export async function sendQuestion(
     provisionalConversationKey,
     ui,
   );
-  optimisticHelpers.setStatusSafely(
-    "Checking the request against the attached context.",
-    "sending",
-  );
+  optimisticHelpers.setStatusSafely(preparingStatus(), "sending");
   optimisticHelpers.refreshChatSafely();
 
   const conversationKey = getConversationKey(item);
@@ -8954,9 +9803,11 @@ export async function sendQuestion(
     history[history.length - 1] === optimisticAssistantMessage;
   // finalizeTurnsForConversation above is best-effort; when a finalizer fails
   // the turn is still queued (and hidden), so the prompt must exclude it here.
-  const historyForLLM = filterMessagesInPendingTurns(
-    conversationKey,
-    reuseOptimisticPair ? history.slice(0, -2) : history.slice(),
+  const historyForLLM = modelWindowOf(
+    filterMessagesInPendingTurns(
+      conversationKey,
+      reuseOptimisticPair ? history.slice(0, -2) : history.slice(),
+    ),
   );
   const effectiveRequestConfig = resolveEffectiveRequestConfig({
     item,
@@ -8969,6 +9820,7 @@ export async function sendQuestion(
     modelProviderLabel: opts.modelProviderLabel,
     reasoning,
     advanced,
+    surface: resolveSelectionSurfaceForBody(body),
   });
   const shouldPersistTurn =
     effectiveRequestConfig.providerProtocol !== "web_sync";
@@ -9003,9 +9855,6 @@ export async function sendQuestion(
     compactMessage.reasoningOpen = false;
     compactMessage.quoteCitations = undefined;
     history.push(compactMessage);
-    if (history.length > PERSISTED_HISTORY_LIMIT) {
-      history.splice(0, history.length - PERSISTED_HISTORY_LIMIT);
-    }
 
     const { refreshChatSafely, setStatusSafely } = createPanelUpdateHelpers(
       body,
@@ -9107,7 +9956,7 @@ export async function sendQuestion(
         return;
       }
       await persistCompactError(errMsg);
-      setStatusSafely(`Error: ${errMsg.slice(0, 40)}`, "error");
+      setStatusSafely(failedAnswerStatus(errMsg, true), "error");
     } finally {
       if (
         clearPendingRequestIdAndSync(conversationKey, body, item, thisRequestId)
@@ -9174,6 +10023,9 @@ export async function sendQuestion(
   );
   const selectedTagContextsForMessage =
     normalizeTagContexts(selectedTagContexts);
+  const attachedConversationsForMessage = normalizeAttachedConversations(
+    attachedConversations,
+  );
   let {
     paperContexts: paperContextsForMessage,
     fullTextPaperContexts: fullTextPaperContextsForMessage,
@@ -9262,6 +10114,9 @@ export async function sendQuestion(
     selectedTagContexts: selectedTagContextsForMessage.length
       ? selectedTagContextsForMessage
       : undefined,
+    attachedConversations: attachedConversationsForMessage.length
+      ? attachedConversationsForMessage
+      : undefined,
     forcedSkillIds: opts.forcedSkillIds?.length
       ? opts.forcedSkillIds.slice()
       : undefined,
@@ -9307,6 +10162,7 @@ export async function sendQuestion(
         citationPaperContexts: userMessage.citationPaperContexts,
         selectedCollectionContexts: userMessage.selectedCollectionContexts,
         selectedTagContexts: userMessage.selectedTagContexts,
+        attachedConversations: userMessage.attachedConversations,
         screenshotImages: userMessage.screenshotImages,
         attachments: userMessage.attachments,
         modelAttachments: userMessage.modelAttachments,
@@ -9327,20 +10183,17 @@ export async function sendQuestion(
     modelName: effectiveRequestConfig.model,
     modelEntryId: effectiveRequestConfig.modelEntryId,
     modelProviderLabel: effectiveRequestConfig.modelProviderLabel,
-    waitingAnimationStartedAt:
-      effectiveRequestConfig.modelProviderLabel === "Claude Code" ||
-      effectiveRequestConfig.modelProviderLabel === "Codex"
-        ? optimisticAssistantMessage.waitingAnimationStartedAt || Date.now()
-        : undefined,
+    waitingAnimationStartedAt: isRuntimeProviderLabel(
+      effectiveRequestConfig.modelProviderLabel,
+    )
+      ? optimisticAssistantMessage.waitingAnimationStartedAt || Date.now()
+      : undefined,
     reasoningOpen: isReasoningExpandedByDefault(),
   };
   if (reuseOptimisticPair) {
     history[history.length - 1] = assistantMessage;
   } else {
     history.push(assistantMessage);
-  }
-  if (history.length > PERSISTED_HISTORY_LIMIT) {
-    history.splice(0, history.length - PERSISTED_HISTORY_LIMIT);
   }
   const {
     refreshChatSafely,
@@ -9350,68 +10203,96 @@ export async function sendQuestion(
   } = createPanelUpdateHelpers(body, item, conversationKey, ui);
   refreshChatSafely();
 
+  // Local usage ledger for this turn: one question, one row.
+  const usageRecorder = createTurnUsageRecorder({
+    conversationKey,
+    conversationGeneration,
+    runtime: isCodexNativeTurn ? "codex" : "chat",
+    model: effectiveRequestConfig.model,
+    provider: effectiveRequestConfig.modelProviderLabel,
+  });
+  // Streaming flushes only mutate this assistant message, so re-render just
+  // its bubble; refreshChat falls back to a full rebuild if the wrapper is
+  // not in the DOM yet.
+  const assistantTurn = createAssistantTurn({
+    message: assistantMessage,
+    conversationKey,
+    conversationGeneration,
+    requestId: thisRequestId,
+    isCodexNativeTurn,
+    usageRecorder,
+    refreshMessage: () => refreshAssistantMessageSafely(assistantMessage),
+    refreshChat: refreshChatSafely,
+    refreshCompletedTurn: () =>
+      refreshCompletedAssistantTurnSafely(assistantMessage),
+    setStatus: setStatusSafely,
+    createQueuedRefresh: (refresh) => createQueuedRefresh(refresh, body),
+    resolveRetryHint: resolveMultimodalRetryHint,
+  });
   let assistantPersisted = false;
-  let codexActivityTrace: CodexNativeActivityTraceController | null = null;
+  const writeAssistantRow = async (options?: { rethrow?: boolean }) => {
+    // Like the retry rows, the send row stores the context-usage snapshot,
+    // so a reopened chat shows this turn's context count.
+    const latestContextSnapshot = contextUsageSnapshots.get(conversationKey);
+    await persistConversationMessage(
+      conversationKey,
+      {
+        ...toStoredAssistantRow(assistantMessage, conversationGeneration),
+        role: "assistant",
+        documentId: assistantMessage.documentId,
+        planDocumentId: assistantMessage.planDocumentId,
+        completionStatus: assistantMessage.completionStatus,
+        completionReason: assistantMessage.completionReason,
+        webchatRunState: assistantMessage.webchatRunState,
+        webchatCompletionReason: assistantMessage.webchatCompletionReason,
+        webchatChatUrl: assistantMessage.webchatChatUrl,
+        webchatChatId: assistantMessage.webchatChatId,
+        contextTokens: latestContextSnapshot?.contextTokens,
+        contextWindow: latestContextSnapshot?.contextWindow,
+      },
+      effectiveStorageSystem,
+      options,
+    );
+  };
   const persistAssistantOnce = async (
     status?: import("../../agent/types").AgentRunStatus,
   ) => {
     if (assistantPersisted) return;
     assistantPersisted = true;
     if (!shouldPersistTurn) return;
-    await codexActivityTrace?.persist(
-      conversationKey,
-      conversationGeneration,
-      status,
-    );
-    await persistConversationMessage(
-      conversationKey,
-      {
-        conversationGeneration,
-        role: "assistant",
-        text: assistantMessage.text,
-        timestamp: assistantMessage.timestamp,
-        runMode: assistantMessage.runMode,
-        agentRunId: assistantMessage.agentRunId,
-        documentId: assistantMessage.documentId,
-        planDocumentId: assistantMessage.planDocumentId,
-        modelName: assistantMessage.modelName,
-        modelEntryId: assistantMessage.modelEntryId,
-        modelProviderLabel: assistantMessage.modelProviderLabel,
-        interrupted: assistantMessage.interrupted,
-        completionStatus: assistantMessage.completionStatus,
-        completionReason: assistantMessage.completionReason,
-        reasoningSummary: assistantMessage.reasoningSummary,
-        reasoningDetails: assistantMessage.reasoningDetails,
-        webchatRunState: assistantMessage.webchatRunState,
-        webchatCompletionReason: assistantMessage.webchatCompletionReason,
-        webchatChatUrl: assistantMessage.webchatChatUrl,
-        webchatChatId: assistantMessage.webchatChatId,
-        quoteCitations: assistantMessage.quoteCitations,
-        generatedImages: assistantMessage.generatedImages,
-        attachments: assistantMessage.attachments,
-        compactMarker: assistantMessage.compactMarker,
-      },
-      effectiveStorageSystem,
-    );
+    await assistantTurn.persistTrace(status);
+    await writeAssistantRow();
   };
-  // Streaming flushes only mutate this assistant message, so re-render just
-  // its bubble; refreshChat falls back to a full rebuild if the wrapper is
-  // not in the DOM yet.
-  const streamingResponse = createStreamingResponse({
-    message: assistantMessage,
-    refreshMessage: () => refreshAssistantMessageSafely(assistantMessage),
-    createQueuedRefresh: (refresh) => createQueuedRefresh(refresh, body),
-  });
-  const markCancelled = async () => {
-    streamingResponse.flush("cancel");
-    // Same reason as the retry flow: finish() never ran, so flush the trace's
-    // buffered commentary before persistAssistantOnce writes the turn.
-    codexActivityTrace?.flushBufferedProgress("cancel");
-    finalizeCancelledAssistantMessage(assistantMessage);
-    refreshChatSafely();
-    await persistAssistantOnce("cancelled");
-    setStatusSafely("Cancelled", "ready");
+  // The completed answer's save, under the same once-guard. A failed save is
+  // the turn owner's to handle, not a stream failure. The row is appended,
+  // so before the second attempt a row the first attempt already stored
+  // (its failure came after the append) counts as saved: no duplicate row.
+  const persistCompletedAssistantOnce = async (): Promise<boolean> => {
+    if (assistantPersisted) return true;
+    assistantPersisted = true;
+    if (!shouldPersistTurn) return true;
+    await assistantTurn.persistTrace();
+    return assistantTurn.saveCompletion(async (attempt) => {
+      if (
+        attempt > 0 &&
+        (await isAssistantRowStored(
+          conversationKey,
+          assistantMessage.timestamp,
+          effectiveStorageSystem,
+        ))
+      ) {
+        return;
+      }
+      await writeAssistantRow({ rethrow: true });
+    });
   };
+  // The send repaints before it writes, and its once-guarded persist writes
+  // the cancelled trace together with the row.
+  const markCancelled = () =>
+    assistantTurn.cancel({
+      order: "refresh-first",
+      persist: persistAssistantOnce,
+    });
   const stopInactiveRequest = async () => {
     if (requestIsActive(conversationKey)) return false;
     if (isRequestOwner(conversationKey, thisRequestId)) {
@@ -9587,27 +10468,43 @@ export async function sendQuestion(
     return;
   }
 
-  // Local usage ledger for this turn: one question, one row.
-  const usageRecorder = createTurnUsageRecorder({
-    conversationKey,
-    conversationGeneration,
-    runtime: isCodexNativeTurn ? "codex" : "chat",
-    model: effectiveRequestConfig.model,
-    provider: effectiveRequestConfig.modelProviderLabel,
-  });
-  let usageFlushReason: UsageTurnFlushReason = "complete";
-
   try {
     const rawLLMHistory = buildLLMHistoryMessages(historyForLLM);
     // Apply auto-summary compression when the history grows long.
-    const llmHistory =
+    const compressedLLMHistory =
       applyHistoryCompression(conversationKey, rawLLMHistory) ?? rawLLMHistory;
-    const cprPaperSessionId = resolveCprPaperSessionId(
+    // Attached past chats go into the model messages only, never into
+    // historyForLLM or the summary input. The question being sent is the
+    // prompt, so its own chats go last in the history; a native Codex turn
+    // puts them into its turn input instead (codexPastChatText).
+    const pastChatReadAvailable = shouldUseCodexNativeLightContext({
+      isCodexNativeTurn,
+    });
+    const llmHistory = await addAttachedPastChatsToSimpleChatHistory({
       conversationKey,
-      !llmHistory.some(
-        (message) => message.role === "user" || message.role === "assistant",
+      conversationSystem: effectiveConversationSystem,
+      includeCodex: isCodexNativeTurn,
+      pastChatReadAvailable,
+      libraryID: item.libraryID,
+      messages: historyForLLM,
+      rawHistory: rawLLMHistory,
+      history: compressedLLMHistory,
+      currentMessage: pastChatHistoryCurrentMessage(
+        isCodexNativeTurn,
+        userMessage,
       ),
-    );
+      effectiveRequestConfig,
+    });
+    const codexPastChatText = isCodexNativeTurn
+      ? await renderCodexCurrentTurnPastChatText({
+          conversationKey,
+          libraryID: item.libraryID,
+          message: userMessage,
+          pastChatReadAvailable,
+          effectiveRequestConfig,
+        })
+      : null;
+    if (await stopInactiveRequest()) return;
     const recentPaperContexts = collectRecentPaperContexts(historyForLLM);
 
     if (effectiveConversationSystem === "upstream") {
@@ -9642,6 +10539,7 @@ export async function sendQuestion(
           paperContexts: paperContextsForMessage,
           fullTextPaperContexts: fullTextPaperContextsForMessage,
           selectedCollectionContexts: selectedCollectionContextsForMessage,
+          selectedTagContexts: selectedTagContextsForMessage,
           recentPaperContexts,
           history: llmHistory,
           effectiveRequestConfig,
@@ -9666,46 +10564,30 @@ export async function sendQuestion(
       userMessage.selectedTextPaperContexts,
       contextPlan.citationPaperContexts,
     );
+    // The turn's papers are final: read their PDF page text while the model
+    // answers, so its quote cards can be checked the moment it ends.
+    void prewarmQuoteSourcePageText({
+      conversationKey,
+      paperContexts: [
+        userMessage.selectedTextPaperContexts?.filter(
+          (paper): paper is PaperContextRef => Boolean(paper),
+        ),
+        contextPlan.paperContexts,
+        contextPlan.fullTextPaperContexts,
+        userMessage.citationPaperContexts,
+      ],
+    });
     await updateStoredLatestUserMessageByConversation(
       conversationKey,
-      {
-        conversationGeneration,
-        text: userMessage.text,
-        timestamp: userMessage.timestamp,
-        runMode: userMessage.runMode,
-        agentRunId: userMessage.agentRunId,
-        selectedText: userMessage.selectedText,
-        selectedTextContexts: userMessage.selectedTextContexts,
-        selectedTexts: userMessage.selectedTexts,
-        selectedTextSources: userMessage.selectedTextSources,
-        selectedTextPaperContexts: userMessage.selectedTextPaperContexts,
-        screenshotImages: userMessage.screenshotImages,
-        paperContexts: userMessage.paperContexts,
-        pdfPaperContexts: userMessage.pdfPaperContexts,
-        fullTextPaperContexts: userMessage.fullTextPaperContexts,
-        citationPaperContexts: userMessage.citationPaperContexts,
-        selectedCollectionContexts: userMessage.selectedCollectionContexts,
-        selectedTagContexts: userMessage.selectedTagContexts,
-        attachments: userMessage.attachments,
-        modelAttachments: userMessage.modelAttachments,
-        modelName: userMessage.modelName,
-        modelEntryId: userMessage.modelEntryId,
-        modelProviderLabel: userMessage.modelProviderLabel,
-      },
+      toStoredUserRowPatch(userMessage, { conversationGeneration }),
       effectiveStorageSystem,
     );
 
     if (await stopInactiveRequest()) return;
 
-    const queueRefresh = streamingResponse.queueRefresh;
-    codexActivityTrace = isCodexNativeTurn
-      ? createCodexNativeActivityTraceController(assistantMessage, queueRefresh)
-      : null;
-    noteExplicitCodexNativeSkillInvocations(
-      codexActivityTrace,
-      opts.forcedSkillIds,
-    );
-    streamingResponse.start();
+    const queueRefresh = assistantTurn.queueRefresh;
+    assistantTurn.attachCodexTrace(opts.forcedSkillIds);
+    assistantTurn.start();
 
     if (await stopInactiveRequest()) return;
 
@@ -9735,6 +10617,7 @@ export async function sendQuestion(
     const requestParams = {
       prompt: question,
       context: combinedContext,
+      contextPlacement: contextPlan.contextPlacement,
       history: llmHistory,
       signal: getAbortController(conversationKey)?.signal,
       images: allSendImages.length ? allSendImages : undefined,
@@ -9745,6 +10628,7 @@ export async function sendQuestion(
       authMode: effectiveRequestConfig.authMode,
       providerProtocol: effectiveRequestConfig.providerProtocol,
       reasoning: effectiveRequestConfig.reasoning,
+      serviceTier: effectiveRequestConfig.codexServiceTier,
       temperature: effectiveRequestConfig.advanced?.temperature,
       outputTokenLimit: effectiveRequestConfig.advanced?.outputTokenLimit,
       inputTokenCap: effectiveRequestConfig.advanced?.inputTokenCap,
@@ -9753,7 +10637,7 @@ export async function sendQuestion(
       contextCache: contextPlan.contextCache,
       requestScope: createProviderRequestScope(conversationKey),
       cprPaperItemId: resolveConversationBaseItem(item)?.id,
-      cprPaperSessionId,
+      cprPaperSessionId: resolveCprPaperSessionId(conversationKey, !llmHistory.some(m => m.role === "user" || m.role === "assistant")),
       cprPaperContexts: normalizedPdfPaperContexts,
     };
     const { finalPrepared, systemMessages, workflowTestIntercepted } =
@@ -9761,6 +10645,7 @@ export async function sendQuestion(
         requestParams,
         contextPlan,
         combinedContext,
+        conversationKey,
       });
     if (await stopInactiveRequest()) return;
     if (workflowTestIntercepted) {
@@ -9781,7 +10666,7 @@ export async function sendQuestion(
 
     const handleReasoning = createStreamReasoningHandler({
       assistantMessage,
-      flushResponseStream: streamingResponse.flush,
+      flushResponseStream: assistantTurn.flush,
       queueRefresh,
     });
     const handleUsage = createStreamUsageHandler({
@@ -9789,7 +10674,6 @@ export async function sendQuestion(
       tokenUsageEl: ui.tokenUsageEl,
       conversationKey,
       conversationGeneration,
-      contextCache: contextPlan.contextCache,
       fallbackContextWindow: finalPrepared.inputCap.limitTokens,
       fallbackInputLimitSource: finalPrepared.inputCap.limitSource,
       usageRecorder,
@@ -9804,33 +10688,37 @@ export async function sendQuestion(
           }),
         )
       : null;
+    // Read at each use, so the request and the skill context see the flow's
+    // locals when they are built, as the inline literals did.
+    const codexSendRequestSite = (): CodexSendRequestSite => ({
+      conversationKey,
+      conversationGeneration,
+      userMessage,
+      item,
+      shownQuestion,
+      selectedTextContextsForMessage,
+      resolvedSelectedTextAnchors,
+      selectedTextsForMessage,
+      selectedTextSourcesForMessage,
+      selectedTextPaperContextsForMessage,
+      selectedTextNoteContextsForMessage,
+      contextPlan,
+      normalizedPdfPaperContexts,
+      selectedCollectionContextsForMessage,
+      selectedTagContextsForMessage,
+      modelAttachments,
+      attachments,
+      localDocuments,
+      allSendImages,
+      opts,
+      effectiveRequestConfig,
+      llmHistory,
+    });
     const codexExecutionRequest = isCodexNativeTurn
       ? await initAgentSubsystem().then(async (runtime) => {
-          const planRequest = await buildAgentRuntimeRequest({
-            conversationKey,
-            conversationGeneration,
-            sourceMessageTimestamp: userMessage.timestamp,
-            item,
-            userText: shownQuestion,
-            selectedTextContexts: selectedTextContextsForMessage,
-            resolvedSelectedTextAnchors,
-            selectedTexts: selectedTextsForMessage,
-            selectedTextSources: selectedTextSourcesForMessage,
-            selectedTextPaperContexts: selectedTextPaperContextsForMessage,
-            selectedTextNoteContexts: selectedTextNoteContextsForMessage,
-            paperContexts: contextPlan.paperContexts,
-            pdfPaperContexts: normalizedPdfPaperContexts,
-            fullTextPaperContexts: contextPlan.fullTextPaperContexts,
-            citationPaperContexts: userMessage.citationPaperContexts,
-            selectedCollectionContexts: selectedCollectionContextsForMessage,
-            selectedTagContexts: selectedTagContextsForMessage,
-            attachments: modelAttachments || attachments,
-            localDocuments,
-            screenshots: allSendImages,
-            forcedSkillIds: opts.forcedSkillIds,
-            effectiveRequestConfig,
-            history: llmHistory,
-          });
+          const planRequest = await buildAgentRuntimeRequest(
+            codexSendRequestParams(codexSendRequestSite()),
+          );
           return runtime.prepareExecutionRequest(planRequest, {
             signal: getAbortController(conversationKey)?.signal,
             permissionOwner: "external_runtime",
@@ -9851,150 +10739,79 @@ export async function sendQuestion(
     }
     // The request is going out: from here the provider bills whatever it
     // produces, including on abort, so the turn owes a usage row.
-    usageRecorder.markDispatched();
+    assistantTurn.dispatched();
     const modelOutcome: ModelTurnOutcome = isCodexNativeTurn
-      ? await (async () => {
-          const result = await runCodexAppServerNativeTurn({
+      ? await runCodexNativePanelTurn(
+          {
             executionRequest: codexExecutionRequest!,
             scope: codexScope!,
             conversationGeneration,
             model: effectiveRequestConfig.model,
             messages: finalPrepared.messages,
+            attachedPastChatText: codexPastChatText || undefined,
             reasoning: effectiveRequestConfig.reasoning,
+            serviceTier: effectiveRequestConfig.codexServiceTier,
             signal: getAbortController(conversationKey)?.signal,
             codexPath: getEffectiveCodexAppServerBinaryPath(
               effectiveRequestConfig.apiBase,
             ),
-            skillContext: buildCodexNativeSkillContext({
-              forcedSkillIds: opts.forcedSkillIds,
-              selectedTextContexts: selectedTextContextsForMessage,
-              resolvedSelectedTextAnchors,
-              selectedTexts: selectedTextsForMessage,
-              selectedTextSources: selectedTextSourcesForMessage,
-              selectedTextPaperContexts: selectedTextPaperContextsForMessage,
-              selectedTextNoteContexts: selectedTextNoteContextsForMessage,
-              paperContexts: contextPlan.paperContexts,
-              pdfPaperContexts: normalizedPdfPaperContexts,
-              localDocuments,
-              fullTextPaperContexts: contextPlan.fullTextPaperContexts,
-              pinnedPaperContexts: userMessage.pinnedPaperContexts,
-              selectedCollectionContexts: selectedCollectionContextsForMessage,
-              selectedTagContexts: selectedTagContextsForMessage,
-              screenshots: allSendImages,
-              attachments,
-            }),
-            ...buildCodexNativeTurnCallbacks({
-              body,
-              item,
-              assistantMessage,
-              codexActivityTrace,
-              flushResponseStream: streamingResponse.flush,
-              setStatusSafely,
-              handleDelta: streamingResponse.push,
-              handleReasoning,
-              handleUsage,
-              conversationKey,
-              conversationGeneration,
-              skillRoutingReceipt: codexExecutionRequest?.skillRoutingReceipt,
-            }),
-          });
-          assistantMessage.agentRunId = result.agentRunId;
-          if (result.documentId) {
-            assistantMessage.documentId = result.documentId;
-          }
-          return {
-            text: result.text,
-            completion: { status: "complete" as const },
-          };
-        })()
+            skillContext: codexSendSkillContext(codexSendRequestSite()),
+          },
+          {
+            body,
+            item,
+            assistantMessage,
+            codexActivityTrace: assistantTurn.codexTrace,
+            flushResponseStream: assistantTurn.flush,
+            setStatusSafely,
+            handleDelta: assistantTurn.push,
+            handleReasoning,
+            handleUsage,
+            conversationKey,
+            conversationGeneration,
+            skillRoutingReceipt: codexExecutionRequest?.skillRoutingReceipt,
+          },
+        )
       : await callDirectChatTurnWithRecovery({
           allowAutomaticRecovery: !opts.annotationReplyBatchId,
           request: {
             ...requestParams,
             systemMessages,
           },
-          onDelta: streamingResponse.push,
+          onDelta: assistantTurn.push,
           onReasoning: handleReasoning,
           onUsage: handleUsage,
         });
-    if (
-      getCancelledRequestId(conversationKey) >= thisRequestId ||
-      Boolean(getAbortController(conversationKey)?.signal.aborted)
-    ) {
-      usageFlushReason = "abort";
+    if (assistantTurn.wasCancelled()) {
+      assistantTurn.noteUsageOutcome("abort");
       await markCancelled();
       return;
     }
 
-    if (
-      resolveConfiguredModelCapabilities({
-        entryId: effectiveRequestConfig.modelEntryId,
-        model: effectiveRequestConfig.model,
-        apiBase: effectiveRequestConfig.apiBase,
-      }).paperRegistry
-    ) {
-      assistantMessage.attachments = [
-        ...(assistantMessage.attachments || []).filter(
-          (entry) => entry.mimeType !== CPR_RICH_CHART_MIME,
-        ),
-        ...toCprChartAttachments(modelOutcome.richWidgets || []),
-      ];
-    }
-
-    streamingResponse.flush("final");
-    const hasGeneratedOutput = normalizeGeneratedChatImages(
-      assistantMessage.generatedImages,
-    ).length;
-    const outputLimited =
-      modelOutcome.completion.status === "incomplete" &&
-      modelOutcome.completion.reason === "output_limit";
+    const emptyOutputText = assistantTurn.beginCompletion(modelOutcome);
+    // The send's own text policy: a reused agent placeholder can already hold
+    // text, so it is the fallback before the empty-output notice.
     assistantMessage.text =
-      resolveDirectChatResponseText(
-        modelOutcome,
-        assistantMessage.text,
-        Boolean(assistantMessage.documentId || assistantMessage.planDocumentId),
-      ) ||
-      (hasGeneratedOutput
-        ? ""
-        : outputLimited
-          ? EMPTY_OUTPUT_LIMIT_MESSAGE
-          : resolveEmptyModelOutcomeMessage(modelOutcome.completion));
-    assistantMessage.completionStatus = modelOutcome.completion.status;
-    assistantMessage.completionReason =
-      "reason" in modelOutcome.completion
-        ? modelOutcome.completion.reason
-        : undefined;
-    await finalizeAssistantMessageQuoteCitations(assistantMessage, {
+      sanitizeText(modelOutcome.text) ||
+      assistantMessage.text ||
+      emptyOutputText;
+    await assistantTurn.recordCompletion(modelOutcome, {
       pairedUserMessage: userMessage,
       paperContexts: contextPlan.paperContexts,
       fullTextPaperContexts: contextPlan.fullTextPaperContexts,
       citationPaperContexts: contextPlan.citationPaperContexts,
       conversationKey,
     });
-    codexActivityTrace?.finish(assistantMessage.text);
-    if (codexActivityTrace) {
-      completeTaskRun(conversationKey, {
-        runId: assistantMessage.agentRunId,
-        quoteCitations: assistantMessage.quoteCitations,
-      });
-    }
     assistantMessage.runMode = isCodexNativeTurn
       ? "agent"
       : effectiveRuntimeMode;
     assistantMessage.agentRunId = agentRunId || assistantMessage.agentRunId;
-    assistantMessage.compactMarker = isCompactCommandText(question);
-    if (assistantMessage.compactMarker && !assistantMessage.text.trim()) {
-      assistantMessage.text = "Conversation compacted";
-    }
-    assistantMessage.interrupted = undefined;
-    assistantMessage.streaming = false;
-    refreshCompletedAssistantTurnSafely(assistantMessage);
-    await persistAssistantOnce();
+    assistantTurn.presentCompletion({
+      compactMarker: isCompactCommandText(question),
+    });
+    const saved = await persistCompletedAssistantOnce();
     if (resolveConversationSystemForItem(item) === "claude_code") {
-      const activeNoteSession = resolveActiveNoteSession(item);
-      const conversationKind =
-        activeNoteSession?.conversationKind ||
-        resolveDisplayConversationKind(item);
+      const conversationKind = resolveDisplayConversationKind(item);
       const baseItem = resolveConversationBaseItem(item);
       await captureClaudeSessionInfo(
         conversationKey,
@@ -10027,7 +10844,7 @@ export async function sendQuestion(
       });
     }
 
-    setStatusSafely("Ready", "ready");
+    if (saved) setStatusSafely("Ready", "ready");
     if (opts.onAnnotationReplyComplete) {
       try {
         await opts.onAnnotationReplyComplete(
@@ -10041,54 +10858,36 @@ export async function sendQuestion(
       refreshChatSafely();
     }
   } catch (err) {
-    const isCancelled =
-      getCancelledRequestId(conversationKey) >= thisRequestId ||
-      Boolean(getAbortController(conversationKey)?.signal.aborted) ||
-      (err as { name?: string }).name === "AbortError";
-    usageFlushReason = isCancelled ? "abort" : "error";
+    const isCancelled = assistantTurn.wasCancelled(err);
+    assistantTurn.noteUsageOutcome(isCancelled ? "abort" : "error");
     if (isCancelled) {
       await markCancelled();
       return;
     }
 
-    const technicalErrMsg = (err as Error).message || "Error";
-    const errMsg = isCodexNativeTurn
-      ? formatCodexZoteroMcpError(err, "Native conversation failed")
-      : technicalErrMsg;
-    const retryHint = resolveMultimodalRetryHint(errMsg, imageCount);
     // Preserve whatever streamed before the connection dropped instead of
     // discarding it. The streamed text includes the last, not-yet-flushed
     // chunk.
-    const partialText = sanitizeText(
-      streamingResponse.getStreamedText() || assistantMessage.text || "",
-    );
-    streamingResponse.dispose();
-    const outcome = resolveStreamInterruptionOutcome({
-      partialText,
-      errorMessage: errMsg,
-      retryHint,
+    const outcome = assistantTurn.readInterruption(err, {
+      codexLabel: "Native conversation failed",
+      imageCount,
     });
-    assistantMessage.text = outcome.text;
-    assistantMessage.interrupted = outcome.interrupted;
-    if (!outcome.interrupted) {
-      // Local terminal failure, not evidence of a Web page error or non-dispatch.
-      assistantMessage.completionStatus = "blocked";
-      assistantMessage.completionReason = "other";
-    }
-    assistantMessage.streaming = false;
-    codexActivityTrace?.flushBufferedProgress("error");
+    const errMsg = outcome.errorMessage;
+    const retryHint = outcome.retryHint;
+    applyChatFailure(assistantMessage, outcome);
+    assistantTurn.codexTrace?.flushBufferedProgress("error");
     refreshChatSafely();
     await persistAssistantOnce();
 
-    setStatusSafely(`Error: ${`${errMsg}${retryHint}`.slice(0, 40)}`, "error");
+    setStatusSafely(
+      failedAnswerStatus(`${errMsg}${retryHint}`, !outcome.interrupted),
+      "error",
+    );
   } finally {
-    // Same end of life as the retry flow: stop the trace controller before
-    // the request UI goes idle, so nothing it buffered can arrive later.
-    codexActivityTrace?.dispose();
-    // Every path through this flow -- completion, error, abort -- ends here,
-    // so this is where the one usage row for the turn is written. It never
-    // throws and is deliberately not awaited: usage must not delay the turn.
-    void usageRecorder.flush(usageFlushReason);
+    // Same end of life as the retry flow: stop the trace and write the one
+    // usage row (unawaited) before the request UI goes idle, so nothing the
+    // trace buffered can arrive later.
+    assistantTurn.end();
     if (
       clearPendingRequestIdAndSync(conversationKey, body, item, thisRequestId)
     ) {
@@ -10100,6 +10899,45 @@ export async function sendQuestion(
       });
     }
   }
+}
+
+/**
+ * A turn started elsewhere ended this panel's edit. The edited text becomes
+ * the conversation's draft, like anything typed in its composer (every panel
+ * showing the conversation shares that draft), and the panel repaints without
+ * the edit widget. This waits a turn: the panel that started the turn clears
+ * the draft (its sent text) right after its request starts, and the request
+ * start already synced every panel's composer to that draft.
+ */
+function keepSupersededInlineEditText(
+  body: Element,
+  item: Zotero.Item,
+  inputBoxEl: HTMLTextAreaElement | null,
+  conversationKey: number | undefined,
+): void {
+  const win = body.ownerDocument?.defaultView;
+  if (!win) return;
+  const text = inputBoxEl?.value || "";
+  win.setTimeout(() => {
+    if (!body.isConnected || getInlineEditTarget(body)) return;
+    if (
+      text.trim() &&
+      conversationKey &&
+      conversationKey > 0 &&
+      getConversationKey(item) === conversationKey
+    ) {
+      const nextDraft = mergeSupersededEditIntoDraft(
+        draftInputCache.get(conversationKey) || "",
+        text,
+      );
+      draftInputCache.set(conversationKey, nextDraft);
+      if (inputBoxEl && inputBoxEl.value !== nextDraft) {
+        inputBoxEl.value = nextDraft;
+        resizeTextareaToContent(inputBoxEl);
+      }
+    }
+    refreshConversationPanels(body, item);
+  }, 0);
 }
 
 /** Build the inline edit textarea + action bar that replaces a user bubble. */
@@ -10114,17 +10952,20 @@ function buildInlineEditWidget(
   const widgetRoot = doc.createElement("div") as HTMLDivElement;
   widgetRoot.className = "llm-inline-edit-wrapper";
 
-  // On first entry, grab the real input section and the inputBox from the panel.
+  // On first entry, grab this panel's real input section and inputBox.
   // Subsequent refreshes (e.g. streaming) reuse the saved reference so the
   // already-detached element can be re-attached into the new widget root.
-  const isFirstEntry = !inlineEditInputSectionEl;
-  let inputSectionEl = inlineEditInputSectionEl;
+  // The edit and its borrowed section belong to this panel body only.
+  const borrowedSection = getInlineEditBorrowedInputSection(body);
+  const isFirstEntry = !borrowedSection.el;
+  let inputSectionEl = borrowedSection.el;
   if (isFirstEntry) {
     inputSectionEl = body.querySelector(
       ".llm-input-section",
     ) as HTMLElement | null;
     if (inputSectionEl) {
-      setInlineEditInputSection(
+      setInlineEditBorrowedInputSection(
+        body,
         inputSectionEl,
         inputSectionEl.parentElement,
         inputSectionEl.nextSibling,
@@ -10139,48 +10980,71 @@ function buildInlineEditWidget(
 
   // On first entry: save draft and pre-fill with the user message
   if (isFirstEntry) {
-    setInlineEditSavedDraft(inputBoxEl?.value ?? "");
-    if (inputBoxEl && inlineEditTarget) {
-      inputBoxEl.value = inlineEditTarget.currentText;
+    setInlineEditSavedDraft(body, inputBoxEl?.value ?? "");
+    const editTarget = getInlineEditTarget(body);
+    if (inputBoxEl && editTarget) {
+      inputBoxEl.value = editTarget.currentText;
     }
   }
 
-  // Keep inlineEditTarget.currentText in sync with what the user types
+  // Keep the edit target's currentText in sync with what the user types
   // (so text is preserved if chatBox rebuilds while still in edit mode).
   // Use a one-time marker to avoid stacking duplicate listeners.
   if (inputBoxEl && !inputBoxEl.dataset.inlineEditListening) {
     inputBoxEl.dataset.inlineEditListening = "1";
     inputBoxEl.addEventListener("input", () => {
-      if (inlineEditTarget) inlineEditTarget.currentText = inputBoxEl.value;
+      const editTarget = getInlineEditTarget(body);
+      if (editTarget) editTarget.currentText = inputBoxEl.value;
     });
   }
 
   // Register cleanup (idempotent — only set once per edit session).
-  if (!inlineEditCleanup) {
-    setInlineEditCleanup(() => {
+  if (!getInlineEditCleanup(body)) {
+    setInlineEditCleanup(body, () => {
+      const editConversationKey = getInlineEditTarget(body)?.conversationKey;
+      const superseded = isInlineEditSuperseded(body);
       // Restore input section to its original position in the panel.
-      const el = inlineEditInputSectionEl;
-      const parent = inlineEditInputSectionParent;
-      const next = inlineEditInputSectionNextSib;
+      const { el, parent, nextSib } = getInlineEditBorrowedInputSection(body);
       if (el && parent) {
-        parent.insertBefore(el, next);
+        parent.insertBefore(el, nextSib);
       }
-      // Restore the draft text.
+      // Restore the draft text (the edited text when a turn started
+      // elsewhere ended the edit).
       if (inputBoxEl) {
-        inputBoxEl.value = inlineEditSavedDraft;
+        inputBoxEl.value = getInlineEditSavedDraft(body);
         resizeTextareaToContent(inputBoxEl);
         delete inputBoxEl.dataset.inlineEditListening;
         delete inputBoxEl.dataset.inlineEditFocused;
       }
-      setInlineEditInputSection(null, null, null);
-      setInlineEditSavedDraft("");
+      setInlineEditBorrowedInputSection(body, null, null, null);
+      setInlineEditSavedDraft(body, "");
+      // The chips' questions belong to the turn that was edited; they must not
+      // ride along with the next message.
+      let composerChanged = stripSelectedTextQuestionsForItem(
+        editConversationKey ?? getConversationKey(item),
+      );
+      // Past chats are one-shot like the questions: the edit restored them
+      // into the composer, and they must not attach to the next message.
+      if (composeContextStore.attachedConversations.has(item.id)) {
+        composeContextStore.attachedConversations.delete(item.id);
+        composerChanged = true;
+      }
+      if (composerChanged) {
+        activeContextPanelStateSync.get(body)?.();
+      }
+      if (superseded) {
+        keepSupersededInlineEditText(
+          body,
+          item,
+          inputBoxEl,
+          editConversationKey,
+        );
+      }
     });
   }
 
   const doCancel = () => {
-    inlineEditCleanup?.();
-    setInlineEditCleanup(null);
-    setInlineEditTarget(null);
+    endInlineEdit(body);
     const win = body.ownerDocument?.defaultView;
     if (win) win.setTimeout(() => refreshConversationPanels(body, item), 0);
   };
@@ -10236,6 +11100,8 @@ export function renderCompactMarkerInto(
   text: string,
   doc: Document,
   pending: boolean,
+  /** A quieter line under the divider (an /autocompact answer's hint). */
+  hint = "",
 ): void {
   bubble.textContent = "";
   bubble.classList.add("llm-compact-marker");
@@ -10254,6 +11120,12 @@ export function renderCompactMarkerInto(
   rightRule.className = "llm-compact-marker-rule";
 
   bubble.append(leftRule, icon, label, rightRule);
+  if (hint) {
+    const hintEl = doc.createElement("span") as HTMLSpanElement;
+    hintEl.className = "llm-compact-marker-hint";
+    hintEl.textContent = hint;
+    bubble.append(hintEl);
+  }
 }
 
 export function renderForkSourceMarkerInto(
@@ -10297,29 +11169,139 @@ export function renderForkSourceMarkerInto(
   bubble.append(leftRule, button, rightRule);
 }
 
-type MountedAssistantView = {
-  wrapper: HTMLElement;
-  bubble: HTMLElement;
-  trace: HTMLElement | null;
-  reasoningSummary?: string;
-  reasoningDetails?: string;
-  runMode?: Message["runMode"];
-  modelName?: string;
-  modelProviderLabel?: string;
-  actionSummaryHost: HTMLElement;
-  user: Message | null;
-  runId?: string;
-  text: string;
-  quoteCitations?: Message["quoteCitations"];
-  quoteOverride?: Message["quoteDisplayOverride"];
-  answer?: HTMLElement;
-  streaming?: boolean;
-  documentId?: string;
-};
-const mountedAssistantViews = new WeakMap<
-  HTMLElement,
-  Map<Message, MountedAssistantView>
->();
+function createReasoningPanel(
+  doc: Document,
+  msg: Message,
+  mutateWithScrollGuard: (fn: () => void) => void,
+): MountedReasoningPanel {
+  const details = doc.createElement("details") as HTMLDetailsElement;
+  details.className = "llm-agent-reasoning";
+  details.open = Boolean(msg.reasoningOpen);
+
+  const summary = doc.createElement("summary") as HTMLElement;
+  summary.className = "llm-agent-reasoning-summary";
+  summary.textContent = "Thinking";
+  const toggleReasoning = (e: Event) => {
+    e.preventDefault();
+    e.stopPropagation();
+    mutateWithScrollGuard(() => {
+      const next = !msg.reasoningOpen;
+      msg.reasoningOpen = next;
+      details.open = next;
+      setLastReasoningExpanded(next);
+    });
+  };
+  summary.addEventListener("mousedown", toggleReasoning);
+  summary.addEventListener("click", (e: Event) => {
+    e.preventDefault();
+    e.stopPropagation();
+  });
+  summary.addEventListener("keydown", (e: KeyboardEvent) => {
+    if (e.key === "Enter" || e.key === " ") {
+      toggleReasoning(e);
+    }
+  });
+  details.appendChild(summary);
+
+  const bodyWrap = doc.createElement("div") as HTMLDivElement;
+  bodyWrap.className = "llm-agent-reasoning-body";
+  details.appendChild(bodyWrap);
+  return { panel: details, bodyWrap, text: {} };
+}
+
+/**
+ * Streaming chunks reparse only the unfinished Markdown tail, matching the
+ * answer text, instead of rebuilding the whole message per thinking chunk.
+ */
+function renderReasoningPart(
+  reasoning: MountedReasoningPanel,
+  part: ReasoningPart,
+  msg: Message,
+  doc: Document,
+  onStreamingResize?: () => void,
+): void {
+  let text = reasoning.text[part];
+  if (!text) {
+    const block = doc.createElement("div") as HTMLDivElement;
+    block.className = "llm-agent-reasoning-block";
+    const label = doc.createElement("div") as HTMLDivElement;
+    label.className = "llm-agent-reasoning-label";
+    label.textContent = part === "summary" ? "Summary" : "Details";
+    text = doc.createElement("div") as HTMLDivElement;
+    text.className = "llm-agent-reasoning-text";
+    block.append(label, text);
+    // The summary block always precedes the details block.
+    const detailsBlock =
+      part === "summary" ? reasoning.text.details?.parentElement : null;
+    reasoning.bodyWrap.insertBefore(block, detailsBlock || null);
+    reasoning.text[part] = text;
+  }
+  const markdown = buildAssistantDisplayMarkdownForRender({
+    text:
+      (part === "summary" ? msg.reasoningSummary : msg.reasoningDetails) || "",
+    quoteCitations: msg.quoteCitations,
+  });
+  if (onStreamingResize) {
+    renderStreamingMarkdownInto(text, markdown, doc, onStreamingResize);
+    return;
+  }
+  try {
+    renderRenderedMarkdownInto(text, markdown, doc);
+  } catch (err) {
+    appLogger.warn("LLM reasoning render error:", err);
+    text.textContent = markdown;
+  }
+}
+
+function updateMountedReasoningPanel(
+  view: MountedAssistantView,
+  message: Message,
+  item: Zotero.Item,
+  box: HTMLDivElement,
+): void {
+  const doc = box.ownerDocument;
+  const conversationKey = getConversationKey(item);
+  const parts: [ReasoningPart, string | undefined, string | undefined][] = [
+    ["summary", message.reasoningSummary, view.reasoningSummary],
+    ["details", message.reasoningDetails, view.reasoningDetails],
+  ];
+  for (const [part, next, previous] of parts) {
+    if (next === previous || !next?.trim()) continue;
+    if (!view.reasoning) {
+      view.reasoning = createReasoningPanel(doc, message, (fn) =>
+        withScrollGuard(box, conversationKey, fn),
+      );
+      const header = Array.from(view.bubble.children).find((child) =>
+        child.classList.contains("llm-model-header"),
+      );
+      view.bubble.insertBefore(
+        view.reasoning.panel,
+        header ? header.nextSibling : view.bubble.firstChild,
+      );
+    }
+    renderReasoningPart(view.reasoning, part, message, doc, () =>
+      scheduleChatScrollReconciliation(conversationKey, box),
+    );
+  }
+  view.reasoningSummary = message.reasoningSummary;
+  view.reasoningDetails = message.reasoningDetails;
+}
+
+/**
+ * What the answer's web markers depend on. An old chat's answers are drawn
+ * before their run traces load, so the markers arrive later with the same
+ * answer text: this tells an in-place refresh to redraw the answer then.
+ */
+function webSourceAnchorsKey(anchors: readonly WebSourceAnchor[]): string {
+  return anchors
+    .map(
+      (anchor) =>
+        `${anchor.offset}:${anchor.placement || ""}:${anchor.sources
+          .map((source) => source.url)
+          .join(",")}`,
+    )
+    .join("|");
+}
 
 /** Text/activity refreshes never rebuild the conversation or restore its scroll snapshot. */
 function updateMountedAssistantViews(
@@ -10340,22 +11322,32 @@ function updateMountedAssistantViews(
       (message.documentId || message.planDocumentId) !== view.documentId ||
       message.agentRunId !== view.runId ||
       message.generatedImages?.length ||
-      // Ordinary Chat reuses answer DOM only. Changes to its surrounding
-      // thinking/model presentation retain the established full renderer.
+      // Ordinary Chat updates its answer and growing thinking text in place.
+      // Model changes, or thinking text being cleared, use the full renderer.
       (!view.trace &&
-        (message.reasoningSummary !== view.reasoningSummary ||
-          message.reasoningDetails !== view.reasoningDetails ||
+        ((view.reasoningSummary?.trim() && !message.reasoningSummary?.trim()) ||
+          (view.reasoningDetails?.trim() &&
+            !message.reasoningDetails?.trim()) ||
           message.runMode !== view.runMode ||
           message.modelName !== view.modelName ||
           message.modelProviderLabel !== view.modelProviderLabel))
     )
       return false;
   }
+  const answerFigures = getConversationAnswerFigures(
+    chatHistory.get(getConversationKey(item)) || [],
+  );
   for (const message of messages) {
     const view = views.get(message)!;
-    const events = message.agentRunId
-      ? getCachedAgentRunEvents(message.agentRunId)
+    // As the full render: the live events stand in until the run is cached.
+    const cachedEvents = getCachedAgentRunEvents(message.agentRunId);
+    const events = cachedEvents.length
+      ? cachedEvents
       : message.pendingAgentTraceEvents || [];
+    const webSourceAnchors = getMessageWebSourceAnchors(message, events);
+    const anchorsKey = webSourceAnchorsKey(webSourceAnchors);
+    const messageFigures = answerFiguresForMessage(message, answerFigures);
+    const figuresKey = answerFiguresKeyForText(message.text, messageFigures);
     let interleaved = false;
     if (view.trace) {
       const trace = renderAgentTrace({
@@ -10365,7 +11357,9 @@ function updateMountedAssistantViews(
         userMessage: view.user,
         events,
         previous: view.trace,
+        readOnly: isChatPanelReadOnly(body),
         actionSummaryHost: view.actionSummaryHost,
+        answerFigures: messageFigures,
         onInterleavedText: () => {
           interleaved = true;
         },
@@ -10374,16 +11368,20 @@ function updateMountedAssistantViews(
         view.trace.replaceWith(trace);
         view.trace = trace;
       }
+    } else {
+      updateMountedReasoningPanel(view, message, item, box);
     }
     if (
       message.text !== view.text ||
       message.quoteCitations !== view.quoteCitations ||
-      message.quoteDisplayOverride !== view.quoteOverride
+      message.quoteDisplayOverride !== view.quoteOverride ||
+      anchorsKey !== view.webSourceAnchorsKey ||
+      figuresKey !== view.answerFiguresKey
     ) {
       const expandedQuoteCards = collectExpandedQuoteCardKeys(view.answer);
       if (!view.answer) {
         view.answer = box.ownerDocument.createElement("div");
-        view.answer.className = "llm-assistant-answer";
+        view.answer.className = `llm-assistant-answer ${CONTENT_FLAT_SCOPE_CLASS}`;
         view.bubble.insertBefore(
           view.answer,
           view.actionSummaryHost.parentElement === view.bubble
@@ -10391,13 +11389,17 @@ function updateMountedAssistantViews(
             : null,
         );
       }
+      // Task progress's "Show in answer" finds the run's answer by it.
+      const answerRunId = message.agentRunId?.trim();
+      if (answerRunId) view.answer.dataset.agentRunId = answerRunId;
       renderAssistantRichText({
         body,
         panelItem: item,
         bubble: view.answer as HTMLDivElement,
         assistantMessage: message,
         pairedUserMessage: view.user,
-        webSourceAnchors: getWebSourceAnchorsFromTrace(events),
+        webSourceAnchors,
+        answerFigures: messageFigures,
         incremental: true,
         onContentRendered: () =>
           scheduleChatScrollReconciliation(getConversationKey(item), box),
@@ -10406,6 +11408,8 @@ function updateMountedAssistantViews(
       view.text = message.text;
       view.quoteCitations = message.quoteCitations;
       view.quoteOverride = message.quoteDisplayOverride;
+      view.webSourceAnchorsKey = anchorsKey;
+      view.answerFiguresKey = figuresKey;
       updateStreamingTurnNavigator(body, message);
       if (message.text) {
         view.bubble.classList.toggle("streaming", Boolean(message.streaming));
@@ -10420,17 +11424,134 @@ function updateMountedAssistantViews(
 
 export type RefreshChatOptions = {
   rerenderAssistantMessages?: ReadonlySet<Message>;
+  /**
+   * Only the conversation's messages changed since the panel last drew it:
+   * a turn was added, replaced, removed or updated, and nothing else the
+   * drawing reads. The render keeps the drawn messages it would draw the
+   * same way and draws the rest (see keepUnchangedDrawnMessages).
+   */
+  messagesOnly?: boolean;
 };
+
+/**
+ * Keeps the leading drawn messages whose drawing would not change, removes
+ * everything after them, and returns where the kept run starts and its
+ * wrappers (none: the caller draws the whole chat). The drawn messages of a
+ * long chat start where the reader has scrolled to; older ones are not drawn
+ * yet. A message's drawing can read the messages before it, so only an
+ * unbroken run from the first drawn message is kept.
+ */
+function keepUnchangedDrawnMessages(
+  chatBox: HTMLDivElement,
+  history: readonly Message[],
+  contextOf: (index: number, message: Message) => string,
+): { first: number; wrappers: HTMLElement[] } {
+  const wrappers = (Array.from(chatBox.children) as HTMLElement[]).filter(
+    (child) => child.dataset.messageIndex !== undefined,
+  );
+  const first = Number(wrappers[0]?.dataset.messageIndex);
+  if (!Number.isInteger(first) || first < 0) return { first: 0, wrappers: [] };
+  let kept = 0;
+  while (kept < wrappers.length && first + kept < history.length) {
+    const wrapper = wrappers[kept];
+    const index = first + kept;
+    const record = drawnMessageRecords.get(wrapper);
+    if (
+      !record ||
+      wrapper.dataset.messageIndex !== `${index}` ||
+      record.message !== history[index] ||
+      record.context !== contextOf(index, history[index]) ||
+      !matchesDrawnInput(record.content, history[index])
+    ) {
+      break;
+    }
+    kept += 1;
+  }
+  if (!kept) return { first: 0, wrappers: [] };
+  // A kept message's fork marker stays with it.
+  let node: ChildNode | null = wrappers[kept - 1].nextSibling;
+  while (
+    (node as HTMLElement | null)?.classList?.contains(
+      "llm-fork-source-marker-wrapper",
+    )
+  ) {
+    node = node!.nextSibling;
+  }
+  const keptMessages = new Set<Message>(history.slice(first, first + kept));
+  disposeChatMessageViews(chatBox, keptMessages);
+  while (node) {
+    const next: ChildNode | null = node.nextSibling;
+    node.remove();
+    node = next;
+  }
+  return { first, wrappers: wrappers.slice(0, kept) };
+}
 
 export function refreshChat(
   body: Element,
   item?: Zotero.Item | null,
   options: RefreshChatOptions = {},
 ) {
+  renderChatForPanel(body, item, options);
+  if (isLiveDocument(body.ownerDocument)) {
+    mountDeletedElsewhereNote(body, syncedChatShown(body, item));
+  }
+  const afterRender = getChatPanelExtensions(body)?.afterRender;
+  if (!afterRender || !isLiveDocument(body.ownerDocument)) return;
+  const chatBox = body.querySelector("#llm-chat-box") as HTMLDivElement | null;
+  if (!chatBox) return;
+  try {
+    afterRender(chatBox);
+  } catch (err) {
+    appLogger.warn("LLM: chat panel afterRender failed", err);
+  }
+}
+
+/**
+ * The stored chat a panel shows, for the "deleted on another computer"
+ * note: none for a read-only or side chat, a WebChat, or no chat.
+ */
+function syncedChatShown(
+  body: Element,
+  item: Zotero.Item | null | undefined,
+): { system: ConversationSystem; conversationKey: number } | null {
+  if (!item) return null;
+  const extensions = getChatPanelExtensions(body);
+  if (extensions?.readOnly || extensions?.sideChat) return null;
+  const conversationKey = getConversationKey(item);
+  if (isEphemeralConversationKey(conversationKey)) return null;
+  if (webChatIsolatedConversationKeys.has(conversationKey)) return null;
+  const system = resolveConversationStorageSystemForItem({ item });
+  return system ? { system, conversationKey } : null;
+}
+
+function renderChatForPanel(
+  body: Element,
+  item?: Zotero.Item | null,
+  options: RefreshChatOptions = {},
+) {
+  // A closed window's body draws nothing (writing into it crashes Zotero).
+  if (!isLiveDocument(body.ownerDocument)) return;
   if (item && !isPanelConversationCurrent(body, item)) return;
   const chatBox = body.querySelector("#llm-chat-box") as HTMLDivElement | null;
   if (!chatBox) return;
   if (item) initializeChatScrollViewport(getConversationKey(item), chatBox);
+  const pendingRender = getPendingChatRender(chatBox);
+  if (
+    item &&
+    options.rerenderAssistantMessages?.size &&
+    pendingRender?.conversationKey === getConversationKey(item)
+  ) {
+    // A message still waiting to be drawn is drawn from its current state
+    // when its turn comes; only the drawn ones need the targeted update.
+    const drawnRerenders = new Set(
+      Array.from(options.rerenderAssistantMessages).filter(
+        (message) => !pendingRender.isPending(message),
+      ),
+    );
+    if (!drawnRerenders.size) return;
+    options = { ...options, rerenderAssistantMessages: drawnRerenders };
+  }
   if (item && options.rerenderAssistantMessages) {
     const rerenderConversationKey = getConversationKey(item);
     let updatedInPlace = false;
@@ -10447,15 +11568,28 @@ export function refreshChat(
     if (updatedInPlace) return;
   }
   const doc = body.ownerDocument!;
-  setPromptMenuTarget(null);
+  const panelExtensions = getChatPanelExtensions(body);
+  // A read-only body shows a conversation without any control that writes
+  // to it or starts an edit; display toggles, copy, note, and expand stay.
+  const readOnly = panelExtensions?.readOnly === true;
+  // A side chat's turns are in memory only: no inline edit, retry, or fork.
+  const sideChat = panelExtensions?.sideChat === true;
+  const turnRewriteDisabled = readOnly || sideChat;
+  const extraAssistantActions = panelExtensions?.extraAssistantActions || [];
+  setPromptMenuTarget(body, null);
   const paperContextDisplayCache: PaperContextDisplayCache = new Map();
   const resolvePaperContextForCardDisplay = (
     paperContext: PaperContextRef,
   ): PaperContextRef =>
     resolvePaperContextDisplayRef(paperContext, paperContextDisplayCache);
 
+  wireStartPageTipActions(chatBox, body);
   if (!item) {
-    chatBox.innerHTML = getNoPaperStartPageHtml();
+    disposeChatMessageViews(chatBox);
+    setChatBoxConversation(chatBox, null);
+    chatBox.innerHTML = getPaperChatStartPageHtml();
+    mountSyncJoinNotice(chatBox);
+    mountYearlyRecapCard(chatBox);
     const panelRoot = body.querySelector("#llm-main") as HTMLElement | null;
     if (panelRoot) panelRoot.dataset.startPageActive = "true";
     writeChatScrollTop(chatBox, 0);
@@ -10488,6 +11622,8 @@ export function refreshChat(
   // Turns queued for deletion stay in memory and DB until the undo window
   // closes; they are only hidden from the render.
   const history = filterMessagesInPendingTurns(conversationKey, rawHistory);
+  preloadWebSourceAnchors(body, item, history);
+  const answerFigures = getConversationAnswerFigures(rawHistory);
   const requestedRerenders = options.rerenderAssistantMessages;
   const renderedWrappers = requestedRerenders?.size
     ? (Array.from(chatBox.children) as HTMLElement[])
@@ -10504,12 +11640,17 @@ export function refreshChat(
     const recomputedSnapshot = estimateHistoryContextUsageSnapshot(
       item,
       history,
+      resolveSelectionSurfaceForBody(body),
+      conversationKey,
     );
     const configuredLimitIsUserAuthoritative =
       recomputedSnapshot?.inputLimitSource === "advanced" ||
       recomputedSnapshot?.inputLimitSource === "user";
-    const providerWindowRemainsEligible =
-      snapshot?.source === "provider" && !configuredLimitIsUserAuthoritative;
+    const providerWindowRemainsEligible = shouldPreserveContextUsageWindow(
+      snapshot,
+      resolveConversationSystemForItem(item) === "codex",
+      configuredLimitIsUserAuthoritative,
+    );
     const reconciledSnapshot =
       snapshot && recomputedSnapshot && !providerWindowRemainsEligible
         ? setContextUsageSnapshot(conversationKey, {
@@ -10537,65 +11678,55 @@ export function refreshChat(
     }
   }
 
+  // This panel's own open message edit. A turn started in the conversation
+  // from elsewhere (another panel's send, a writer with no panel) ends it as
+  // the turn starts (see tryBeginRequest), keeping the edited text in this
+  // panel's composer; a newer prompt that shows up here without that (a turn
+  // added with no request) ends it the same way. Once its prompt can no
+  // longer be shown here (deleted, or the panel shows another conversation)
+  // the edit ends too. Either way it ends before the chat box is rebuilt, so
+  // the composer it borrowed goes back to its place instead of being dropped.
+  const supersededEditTarget = getInlineEditTarget(body);
+  if (
+    supersededEditTarget?.conversationKey === conversationKey &&
+    !useTargetedRerender &&
+    hasNewerUserTurnThanInlineEdit(supersededEditTarget, history)
+  ) {
+    endInlineEditSuperseded(body);
+  }
+  const panelEditTarget = getInlineEditTarget(body);
+  const panelEditIndex =
+    panelEditTarget?.conversationKey === conversationKey
+      ? history.findIndex(
+          (message, index) =>
+            message.role === "user" &&
+            message.timestamp === panelEditTarget.userTimestamp &&
+            canEditUserPromptTurn({
+              isUser: true,
+              hasItem: Boolean(item),
+              conversationIsIdle: true,
+              assistantPair: history[index + 1],
+              providerProtocol: resolveEffectiveRequestConfig({
+                item,
+                surface: resolveSelectionSurfaceForBody(body),
+              }).providerProtocol,
+            }),
+        )
+      : -1;
+  if (panelEditTarget && panelEditIndex < 0 && !useTargetedRerender) {
+    endInlineEdit(body);
+  }
+
+  if (!useTargetedRerender) {
+    setChatBoxConversation(chatBox, conversationKey);
+  }
   if (history.length === 0) {
-    const historyLoadFailed =
-      conversationHistoryLoadErrors.has(conversationKey);
-    const historyScopeBlocked =
-      blockedConversationLoadKeys.has(conversationKey);
-    const historyLoading = loadingConversationTasks.has(conversationKey);
-    if (historyLoadFailed || historyScopeBlocked || historyLoading) {
-      // A failed read is not an empty conversation. Keep recovery local to
-      // history loading and retain the existing source/conversation identity.
-      chatBox.replaceChildren();
-      const notice = doc.createElement("div");
-      notice.className = "llm-start-page";
-      notice.setAttribute("role", historyLoading ? "status" : "alert");
-      const message = doc.createElement("p");
-      message.className = "llm-start-page-subtitle";
-      message.textContent = historyLoading
-        ? t("Loading conversation…")
-        : historyScopeBlocked
-          ? t(
-              "This conversation is unavailable for the selected paper. Choose another conversation from History.",
-            )
-          : t(
-              "Could not load this conversation. Retry to recover your history.",
-            );
-      notice.appendChild(message);
-      if (historyLoadFailed && !historyLoading && !historyScopeBlocked) {
-        const retry = doc.createElementNS(
-          HTML_NS,
-          "button",
-        ) as HTMLButtonElement;
-        retry.type = "button";
-        retry.className = "llm-action-btn llm-action-btn-secondary";
-        retry.textContent = t("Retry loading conversation");
-        retry.addEventListener("click", async () => {
-          if (!isPanelConversationCurrent(body, item)) return;
-          retry.disabled = true;
-          loadedConversationKeys.delete(conversationKey);
-          chatHistory.delete(conversationKey);
-          conversationHistoryLoadErrors.delete(conversationKey);
-          notice.setAttribute("role", "status");
-          message.textContent = t("Loading conversation…");
-          try {
-            await ensureConversationLoaded(item);
-          } catch (error) {
-            conversationHistoryLoadErrors.add(conversationKey);
-            appLogger.warn("LLM: Failed to retry chat history loading", error);
-          } finally {
-            refreshChat(body, item);
-          }
-        });
-        notice.appendChild(retry);
-      }
-      chatBox.appendChild(notice);
-      if (panelRoot) panelRoot.dataset.startPageActive = "true";
-      syncConversationTurnNavigator(body, [], { conversationKey });
-      return;
-    }
+    disposeChatMessageViews(chatBox);
     // [webchat] Show webchat-specific welcome instead of generic instructions
-    const effectiveRequestConfig = resolveEffectiveRequestConfig({ item });
+    const effectiveRequestConfig = resolveEffectiveRequestConfig({
+      item,
+      surface: resolveSelectionSurfaceForBody(body),
+    });
     if (effectiveRequestConfig.providerProtocol === "web_sync") {
       const targetEntry = getWebChatTargetByModelName(
         effectiveRequestConfig.model || "",
@@ -10606,11 +11737,7 @@ export function refreshChat(
       );
       if (panelRoot) panelRoot.dataset.startPageActive = "true";
     } else {
-      const isNoteEditing = !!resolveActiveNoteSession(item);
-      if (isNoteEditing) {
-        chatBox.innerHTML = getNoteEditingStartPageHtml();
-        if (panelRoot) panelRoot.dataset.startPageActive = "true";
-      } else if (isGlobalConversation) {
+      if (isGlobalConversation) {
         // Library chat has one start page on every surface; the paper page
         // tells the user their paper is pre-loaded, which is false here.
         chatBox.innerHTML = getStandaloneLibraryChatStartPageHtml();
@@ -10619,7 +11746,9 @@ export function refreshChat(
         chatBox.innerHTML = getPaperChatStartPageHtml();
         if (panelRoot) panelRoot.dataset.startPageActive = "true";
       }
+      mountSyncJoinNotice(chatBox);
     }
+    mountYearlyRecapCard(chatBox);
     syncConversationTurnNavigator(body, [], { conversationKey });
     return;
   }
@@ -10636,15 +11765,6 @@ export function refreshChat(
       }, 450);
     }
   }
-  if (!useTargetedRerender) {
-    for (const view of mountedAssistantViews.get(chatBox)?.values() || []) {
-      if (view.trace) disposeAgentTrace(view.trace);
-      if (view.answer) disposeStreamingMarkdown(view.answer);
-    }
-    mountedAssistantViews.delete(chatBox);
-    chatBox.innerHTML = "";
-  }
-
   const latestRetryPair = findLatestRetryPair(history);
   const latestAssistantIndex = latestRetryPair
     ? latestRetryPair.userIndex + 1
@@ -10652,9 +11772,13 @@ export function refreshChat(
   // [webchat] Resolve provider protocol once for editability checks
   const renderProviderProtocol = resolveEffectiveRequestConfig({
     item,
+    surface: resolveSelectionSurfaceForBody(body),
   }).providerProtocol;
-  const conversationIsIdle = !history.some((m) => m.streaming);
+  // Older messages of a long conversation can be drawn on later frames; they
+  // read the conversation's busy state when they are drawn.
+  let conversationIsIdle = !history.some((m) => m.streaming);
   const canEditPromptAt = (index: number) =>
+    !turnRewriteDisabled &&
     canEditUserPromptTurn({
       isUser: history[index]?.role === "user",
       hasItem: Boolean(item),
@@ -10662,37 +11786,101 @@ export function refreshChat(
       assistantPair: history[index + 1],
       providerProtocol: renderProviderProtocol,
     });
-  if (useTargetedRerender) {
-    // Completion unlocks every paired prompt, including wrappers retained from
-    // the busy render. Their click handlers read this current eligibility.
-    for (const wrapper of renderedWrappers) {
+  // A prompt's edit button shows only while the conversation is idle; the
+  // prompts a render keeps get the button's current state here.
+  const syncKeptPromptEditButtons = (wrappers: readonly HTMLElement[]) => {
+    for (const wrapper of wrappers) {
       if (wrapper.dataset.messageRole !== "user") continue;
-      wrapper
-        .querySelector(".llm-bubble.user")
-        ?.classList.toggle(
-          "llm-bubble-editable",
-          canEditPromptAt(Number(wrapper.dataset.messageIndex)),
-        );
+      const editable = canEditPromptAt(Number(wrapper.dataset.messageIndex));
+      const editButton = wrapper.querySelector(
+        ".llm-message-action-edit",
+      ) as HTMLElement | null;
+      if (editButton) editButton.hidden = !editable;
+    }
+  };
+  // Completion unlocks every paired prompt, including wrappers retained from
+  // the busy render.
+  if (useTargetedRerender) syncKeptPromptEditButtons(renderedWrappers);
+  /**
+   * Everything a message's drawing reads besides the message itself and the
+   * messages before it (keepUnchangedDrawnMessages keeps only an unbroken
+   * leading run): the turn after it and this render's panel state. The
+   * conversation's busy state is left out for prompts, whose edit button
+   * syncKeptPromptEditButtons updates in place.
+   */
+  const messageRenderContext = (index: number, msg: Message): string => {
+    const next = history[index + 1];
+    let nextUserTimestamp: number | null = null;
+    if (msg.role === "assistant") {
+      for (let cursor = index + 1; cursor < history.length; cursor += 1) {
+        if (history[cursor].role !== "user") continue;
+        nextUserTimestamp = Number(history[cursor].timestamp) || 0;
+        break;
+      }
+    }
+    const previous = history[index - 1];
+    const runId = msg.agentRunId?.trim();
+    return JSON.stringify([
+      conversationKey,
+      item?.id ?? 0,
+      index,
+      previous ? [previous.role, previous.timestamp] : null,
+      next ? [next.role, next.timestamp, Boolean(next.streaming)] : null,
+      nextUserTimestamp,
+      index === latestAssistantIndex,
+      // Only the latest answer's Continue button reads the busy state.
+      index === latestAssistantIndex ? conversationIsIdle : null,
+      forkLink?.targetAnchorAssistantTimestamp ?? null,
+      renderProviderProtocol,
+      readOnly,
+      sideChat,
+      extraAssistantActions.length,
+      runId
+        ? [agentRunTraceCache.has(runId), getCachedAgentRunEvents(runId).length]
+        : null,
+      answerFiguresKeyForText(
+        msg.text,
+        answerFiguresForMessage(msg, answerFigures),
+      ),
+    ]);
+  };
+  // A full render empties the box. When only the messages changed, the
+  // leading messages it would draw the same way stay and the rest is drawn.
+  let kept: { first: number; wrappers: HTMLElement[] } = {
+    first: 0,
+    wrappers: [],
+  };
+  if (!useTargetedRerender) {
+    kept =
+      options.messagesOnly &&
+      !wasStartPage &&
+      panelEditIndex < 0 &&
+      !panelExtensions?.afterRender &&
+      !readOnly &&
+      !sideChat
+        ? keepUnchangedDrawnMessages(chatBox, history, messageRenderContext)
+        : kept;
+    if (kept.wrappers.length) {
+      syncKeptPromptEditButtons(kept.wrappers);
+    } else {
+      disposeChatMessageViews(chatBox);
+      chatBox.innerHTML = "";
     }
   }
-  for (const [index, msg] of history.entries()) {
-    if (useTargetedRerender && !targetedMessageWrappers.has(msg)) {
-      continue;
-    }
-    // The answer can be moved into the new wrapper and re-rendered below.
-    // Capture reader state while the original cards still exist.
-    const expandedQuoteCards = useTargetedRerender
-      ? collectExpandedQuoteCardKeys(targetedMessageWrappers.get(msg))
-      : new Set<string>();
+  // Prompts lined up with their context rows, as this render draws them;
+  // only these need their widths measured (syncUserContextAlignmentWidths).
+  const alignedPromptsDrawn: HTMLElement[] = [];
+  const renderMessageInto = (
+    index: number,
+    msg: Message,
+    target: Node,
+  ): void => {
     const isUser = msg.role === "user";
     const assistantPairMsg = history[index + 1];
     const hasAssistantPair = isUser && assistantPairMsg?.role === "assistant";
     const canEditUserPrompt = canEditPromptAt(index);
-    const isInlineEditBubble = Boolean(
-      canEditUserPrompt &&
-      inlineEditTarget?.conversationKey === conversationKey &&
-      inlineEditTarget.userTimestamp === msg.timestamp,
-    );
+    const isInlineEditBubble =
+      !turnRewriteDisabled && panelEditIndex >= 0 && index === panelEditIndex;
     let hasUserContext = false;
     const wrapper = doc.createElement("div") as HTMLDivElement;
     wrapper.className = `llm-message-wrapper ${isUser ? "user" : "assistant"}`;
@@ -10713,8 +11901,10 @@ export function refreshChat(
         msg.waitingAnimationStartedAt || msg.timestamp,
       );
     }
-    let modelDetails: HTMLDetailsElement | null = null;
     let inlineEditEl: HTMLElement | null = null;
+    // Opens the turn's inline edit; set for every prompt that has an answer.
+    let startPromptInlineEdit: ((e: Event) => void) | null = null;
+    let promptEditable = false;
     let responseWebSourceAnchors: readonly WebSourceAnchor[] = [];
 
     if (isUser) {
@@ -10732,6 +11922,7 @@ export function refreshChat(
       let papersExpanded: HTMLDivElement | null = null;
       let collectionsExpanded: HTMLDivElement | null = null;
       let tagsExpanded: HTMLDivElement | null = null;
+      let attachedConversationsExpanded: HTMLDivElement | null = null;
       let filesExpanded: HTMLDivElement | null = null;
       const selectedTexts = getMessageSelectedTexts(msg);
       const selectedTextSources = normalizeSelectedTextSources(
@@ -10745,15 +11936,29 @@ export function refreshChat(
         );
       const hasScreenshotContext = screenshotImages.length > 0;
       const hasSelectedTextContext = selectedTexts.length > 0;
+      const selectedTextQueries = selectedTexts.map((selectedText, index) =>
+        getMessageSelectedTextQuery(msg, index, selectedText),
+      );
+      // An empty-composer turn's text is only the chip questions; when the
+      // chip bars show every one of them, the body would repeat them.
+      const hideDerivedBodyText =
+        isMessageTextDerivedFromChipQuestions(msg) &&
+        normalizeComparableQuestionText(
+          selectedTextQueries.filter(Boolean).join("\n\n"),
+        ) === normalizeComparableQuestionText(msg.text || "");
       const selectedCollectionContexts = normalizeCollectionContexts(
         msg.selectedCollectionContexts,
       );
       const selectedTagContexts = normalizeTagContexts(msg.selectedTagContexts);
+      const attachedConversationRefs = normalizeAttachedConversations(
+        msg.attachedConversations,
+      );
       hasUserContext =
         hasScreenshotContext ||
         hasSelectedTextContext ||
         selectedCollectionContexts.length > 0 ||
-        selectedTagContexts.length > 0;
+        selectedTagContexts.length > 0 ||
+        attachedConversationRefs.length > 0;
       if (hasScreenshotContext) {
         const screenshotBar = doc.createElementNS(
           HTML_NS,
@@ -10791,7 +11996,9 @@ export function refreshChat(
         previewWrap.appendChild(previewImg);
 
         const thumbButtons: HTMLButtonElement[] = [];
-        screenshotImages.forEach((imageUrl, index) => {
+        const thumbImages: HTMLImageElement[] = [];
+        let thumbSourcesSet = false;
+        screenshotImages.forEach((_imageUrl, index) => {
           const thumbBtn = doc.createElementNS(
             HTML_NS,
             "button",
@@ -10802,8 +12009,10 @@ export function refreshChat(
 
           const thumbImg = doc.createElement("img") as HTMLImageElement;
           thumbImg.className = "llm-user-screenshot-thumb-img";
-          thumbImg.src = imageUrl;
+          // The source is set on first expand (see applyScreenshotState):
+          // decoding base64 images for a collapsed strip slowed every render.
           thumbImg.alt = `Screenshot ${index + 1}`;
+          thumbImages.push(thumbImg);
           thumbBtn.appendChild(thumbImg);
 
           const activateScreenshotThumb = (e: Event) => {
@@ -10851,7 +12060,15 @@ export function refreshChat(
           );
           screenshotExpandedEl.hidden = !expanded;
           screenshotExpandedEl.style.display = expanded ? "flex" : "none";
-          previewImg.src = screenshotImages[activeIndex];
+          if (expanded) {
+            if (!thumbSourcesSet) {
+              thumbSourcesSet = true;
+              thumbImages.forEach((thumbImg, index) => {
+                thumbImg.src = screenshotImages[index];
+              });
+            }
+            previewImg.src = screenshotImages[activeIndex];
+          }
           thumbButtons.forEach((btn, index) => {
             btn.classList.toggle("active", index === activeIndex);
           });
@@ -11061,6 +12278,95 @@ export function refreshChat(
         });
 
         contextBadgesRow.appendChild(tagsBar);
+        hasContextBadge = true;
+      }
+
+      if (attachedConversationRefs.length) {
+        const conversationsBar = doc.createElementNS(
+          HTML_NS,
+          "button",
+        ) as HTMLButtonElement;
+        conversationsBar.type = "button";
+        conversationsBar.className =
+          "llm-user-papers-bar llm-user-conversations-bar";
+
+        const conversationsIcon = createContextIcon(
+          doc,
+          "model",
+          "llm-user-papers-icon",
+        );
+        const conversationsLabel = doc.createElement("span") as HTMLSpanElement;
+        conversationsLabel.className = "llm-user-papers-label";
+        conversationsLabel.textContent =
+          attachedConversationRefs.length === 1 ? "Past chat" : "Past chats";
+        const conversationTexts = attachedConversationRefs.map(
+          formatAttachedConversationLabel,
+        );
+        conversationsLabel.title = conversationTexts.join("\n");
+        conversationsBar.append(conversationsIcon, conversationsLabel);
+
+        const conversationsExpandedEl = doc.createElement(
+          "div",
+        ) as HTMLDivElement;
+        conversationsExpandedEl.className =
+          "llm-user-papers-expanded llm-user-conversations-expanded";
+        attachedConversationsExpanded = conversationsExpandedEl;
+        const conversationsList = doc.createElement("div") as HTMLDivElement;
+        conversationsList.className =
+          "llm-user-papers-list llm-user-conversations-list";
+        conversationTexts.forEach((text) => {
+          const conversationItem = doc.createElement("div") as HTMLDivElement;
+          conversationItem.className =
+            "llm-user-papers-item llm-user-conversations-item";
+          const conversationTitle = doc.createElement(
+            "span",
+          ) as HTMLSpanElement;
+          conversationTitle.className = "llm-user-papers-item-title";
+          conversationTitle.textContent = text;
+          conversationTitle.title = text;
+          conversationItem.append(conversationTitle);
+          conversationsList.appendChild(conversationItem);
+        });
+        conversationsExpandedEl.appendChild(conversationsList);
+
+        const applyConversationsState = () => {
+          const expanded = Boolean(msg.attachedConversationsExpanded);
+          conversationsBar.classList.toggle("expanded", expanded);
+          conversationsBar.setAttribute(
+            "aria-expanded",
+            expanded ? "true" : "false",
+          );
+          conversationsExpandedEl.hidden = !expanded;
+          conversationsExpandedEl.style.display = expanded ? "block" : "none";
+          conversationsBar.title = expanded
+            ? "Collapse past chats"
+            : "Expand past chats";
+        };
+        const toggleConversationsExpanded = () => {
+          msg.attachedConversationsExpanded =
+            !msg.attachedConversationsExpanded;
+          applyConversationsState();
+        };
+        applyConversationsState();
+        conversationsBar.addEventListener("mousedown", (e: Event) => {
+          const mouse = e as MouseEvent;
+          if (mouse.button !== 0) return;
+          e.preventDefault();
+          e.stopPropagation();
+          toggleConversationsExpanded();
+        });
+        conversationsBar.addEventListener("click", (e: Event) => {
+          e.preventDefault();
+          e.stopPropagation();
+        });
+        conversationsBar.addEventListener("keydown", (e: KeyboardEvent) => {
+          if (e.key !== "Enter" && e.key !== " ") return;
+          e.preventDefault();
+          e.stopPropagation();
+          toggleConversationsExpanded();
+        });
+
+        contextBadgesRow.appendChild(conversationsBar);
         hasContextBadge = true;
       }
 
@@ -11309,6 +12615,9 @@ export function refreshChat(
       if (tagsExpanded) {
         wrapper.appendChild(tagsExpanded);
       }
+      if (attachedConversationsExpanded) {
+        wrapper.appendChild(attachedConversationsExpanded);
+      }
       if (papersExpanded) {
         wrapper.appendChild(papersExpanded);
       }
@@ -11317,13 +12626,23 @@ export function refreshChat(
       }
 
       if (hasSelectedTextContext) {
-        let selectedTextExpandedIndex = getMessageSelectedTextExpandedIndex(
+        const selectedTextHasQuestion = selectedTextQueries.map((query) =>
+          Boolean(query),
+        );
+        // A chip with a question shows its card at all times, and
+        // "expanded" unclamps its selection; every card starts clamped.
+        let selectedTextExpandedIndices = getMessageSelectedTextExpandedIndices(
           msg,
-          selectedTexts.length,
+          selectedTextHasQuestion,
+          { openQuestionChips: false },
         );
         const syncSelectedTextExpandedState = () => {
-          msg.selectedTextExpandedIndex = selectedTextExpandedIndex;
-          msg.selectedTextExpanded = selectedTextExpandedIndex === 0;
+          // The legacy single index tracks the open chip without a question.
+          const plainIndex = selectedTextExpandedIndices.find(
+            (index) => !selectedTextHasQuestion[index],
+          );
+          msg.selectedTextExpandedIndex = plainIndex ?? -1;
+          msg.selectedTextExpanded = plainIndex === 0;
         };
         syncSelectedTextExpandedState();
         const applySelectedTextStates: Array<() => void> = [];
@@ -11343,6 +12662,88 @@ export function refreshChat(
             selectedTextPaperContext
               ? formatPaperCitationLabel(selectedTextPaperContext)
               : "";
+          const expandedText = selectedTextPaperLabel
+            ? `${selectedTextPaperLabel}\n\n${selectedText}`
+            : selectedText;
+          const selectedTextQuery = selectedTextQueries[contextIndex];
+          const toggleSelectedTextExpanded = () => {
+            mutateChatWithScrollGuard(() => {
+              selectedTextExpandedIndices = toggleSelectedTextExpandedIndex(
+                selectedTextExpandedIndices,
+                contextIndex,
+                selectedTextHasQuestion,
+              );
+              msg.selectedTextExpandedIndices = selectedTextExpandedIndices;
+              syncSelectedTextExpandedState();
+              renderSelectedTextStates();
+            });
+          };
+
+          if (selectedTextQuery) {
+            // One card, no bar: the source icon and "Selected text" label,
+            // the clamped selection, a divider, and the question.
+            const questionCard = doc.createElement("div") as HTMLDivElement;
+            questionCard.className =
+              "llm-user-selected-text-expanded has-question";
+            questionCard.dataset.contextSource = selectedSource;
+            questionCard.dataset.contextIndex = String(contextIndex);
+            const cardIcon = createSelectedTextSourceIcon(
+              doc,
+              selectedSource,
+              "llm-user-selected-text-icon",
+            );
+            const selectionBlock = appendSelectedTextSections(
+              doc,
+              questionCard,
+              expandedText,
+              selectedTextQuery,
+              { leading: cardIcon },
+            );
+            const labelRow = questionCard.querySelector(
+              ".llm-selected-context-label-row",
+            ) as HTMLElement | null;
+            selectionBlock.tabIndex = 0;
+            selectionBlock.setAttribute("role", "button");
+            const applyCardState = () => {
+              const unclamped =
+                selectedTextExpandedIndices.includes(contextIndex);
+              selectionBlock.classList.toggle("is-unclamped", unclamped);
+              // Closed, the quote shows its first lines, not where it was
+              // scrolled to.
+              if (!unclamped) selectionBlock.scrollTop = 0;
+              selectionBlock.setAttribute(
+                "aria-expanded",
+                unclamped ? "true" : "false",
+              );
+              const hint = unclamped
+                ? t("Show less of the selected text")
+                : t("Show all of the selected text");
+              selectionBlock.title = hint;
+              if (labelRow) labelRow.title = hint;
+            };
+            applySelectedTextStates.push(applyCardState);
+            const onToggleClick = (e: Event) => {
+              const mouse = e as MouseEvent;
+              if (mouse.button !== 0) return;
+              // A drag that selected text is a copy, not a toggle.
+              const selection = doc.defaultView?.getSelection?.();
+              if (selection && !selection.isCollapsed) return;
+              e.preventDefault();
+              e.stopPropagation();
+              toggleSelectedTextExpanded();
+            };
+            selectionBlock.addEventListener("click", onToggleClick);
+            labelRow?.addEventListener("click", onToggleClick);
+            selectionBlock.addEventListener("keydown", (e: KeyboardEvent) => {
+              if (e.key !== "Enter" && e.key !== " ") return;
+              e.preventDefault();
+              e.stopPropagation();
+              toggleSelectedTextExpanded();
+            });
+            wrapper.appendChild(questionCard);
+            return;
+          }
+
           const selectedBar = doc.createElementNS(
             HTML_NS,
             "button",
@@ -11350,6 +12751,7 @@ export function refreshChat(
           selectedBar.type = "button";
           selectedBar.className = "llm-user-selected-text";
           selectedBar.dataset.contextSource = selectedSource;
+          selectedBar.dataset.contextIndex = String(contextIndex);
 
           const selectedIcon = createSelectedTextSourceIcon(
             doc,
@@ -11365,13 +12767,12 @@ export function refreshChat(
 
           const selectedExpanded = doc.createElement("div") as HTMLDivElement;
           selectedExpanded.className = "llm-user-selected-text-expanded";
-          selectedExpanded.textContent = selectedTextPaperLabel
-            ? `${selectedTextPaperLabel}\n\n${selectedText}`
-            : selectedText;
+          selectedExpanded.dataset.contextIndex = String(contextIndex);
+          selectedExpanded.textContent = expandedText;
 
           selectedBar.append(selectedIcon, selectedContent);
           const applySelectedTextState = () => {
-            const expanded = selectedTextExpandedIndex === contextIndex;
+            const expanded = selectedTextExpandedIndices.includes(contextIndex);
             selectedBar.classList.toggle("expanded", expanded);
             selectedBar.setAttribute(
               "aria-expanded",
@@ -11382,14 +12783,6 @@ export function refreshChat(
             selectedBar.title = expanded
               ? "Collapse selected text"
               : "Expand selected text";
-          };
-          const toggleSelectedTextExpanded = () => {
-            mutateChatWithScrollGuard(() => {
-              selectedTextExpandedIndex =
-                selectedTextExpandedIndex === contextIndex ? -1 : contextIndex;
-              syncSelectedTextExpandedState();
-              renderSelectedTextStates();
-            });
           };
           applySelectedTextStates.push(applySelectedTextState);
           selectedBar.addEventListener("mousedown", (e: Event) => {
@@ -11418,6 +12811,36 @@ export function refreshChat(
       const canDeletePromptTurn = Boolean(
         hasPromptTurnPair && !assistantPairMsg?.streaming,
       );
+      const startInlineEditFromClick = (e: Event) => {
+        if (
+          !item ||
+          !isPanelConversationCurrent(body, item) ||
+          chatHistory.get(conversationKey)?.some((message) => message.streaming)
+        )
+          return;
+        e.preventDefault();
+        e.stopPropagation();
+        const win = body.ownerDocument?.defaultView;
+        if (!win) return;
+        try {
+          syncComposeContextForInlineEdit(body, item, msg);
+        } catch (syncErr) {
+          appLogger.warn(
+            "LLM: Failed to sync compose context for inline edit",
+            syncErr,
+          );
+        }
+        setInlineEditTarget(body, {
+          conversationKey,
+          userTimestamp: msg.timestamp,
+          assistantTimestamp: Math.floor(assistantPairMsg!.timestamp),
+          currentText: getInlineEditPrefillText(msg),
+          latestUserTimestamp: getLatestUserTurnTimestamp(
+            chatHistory.get(conversationKey) || [],
+          ),
+        });
+        win.setTimeout(() => refreshConversationPanels(body, item), 0);
+      };
       if (isInlineEditBubble) {
         inlineEditEl = buildInlineEditWidget(
           doc,
@@ -11427,50 +12850,32 @@ export function refreshChat(
           assistantPairMsg!,
           conversationKey,
         );
+      } else if (hideDerivedBodyText) {
+        // Each question already shows under its own selection above.
+        bubble.hidden = true;
+        bubble.style.display = "none";
       } else {
-        renderUserBubbleContent(
-          bubble,
-          annotationUserTurnText(sanitizeText(msg.text || "")),
-          doc,
-        );
-        bubble.classList.toggle("llm-bubble-editable", canEditUserPrompt);
-        if (hasAssistantPair) {
-          bubble.addEventListener("click", (e: Event) => {
-            if (
-              !bubble.classList.contains("llm-bubble-editable") ||
-              !item ||
-              !isPanelConversationCurrent(body, item) ||
-              chatHistory
-                .get(conversationKey)
-                ?.some((message) => message.streaming)
-            )
-              return;
-            if ((e.target as Element | null)?.closest("a, button")) return;
-            e.preventDefault();
-            e.stopPropagation();
-            const win = body.ownerDocument?.defaultView;
-            if (!win) return;
-            try {
-              syncComposeContextForInlineEdit(body, item, msg);
-            } catch (syncErr) {
-              appLogger.warn(
-                "LLM: Failed to sync compose context for inline edit",
-                syncErr,
-              );
-            }
-            setInlineEditTarget({
-              conversationKey,
-              userTimestamp: msg.timestamp,
-              assistantTimestamp: Math.floor(assistantPairMsg!.timestamp),
-              currentText: msg.text || "",
-            });
-            win.setTimeout(() => refreshConversationPanels(body, item), 0);
-          });
-        }
+        renderUserBubbleContent(bubble, annotationUserTurnText(sanitizeText(msg.text || "")), doc);
       }
-      if (hasPromptTurnPair) {
-        bubble.addEventListener("contextmenu", (e: Event) => {
+      // Editing starts only from the footer edit button, so the prompt text
+      // stays free to select and copy.
+      // A busy turn hides the button; completion shows it again.
+      if (!isInlineEditBubble && hasAssistantPair && !turnRewriteDisabled) {
+        startPromptInlineEdit = startInlineEditFromClick;
+        promptEditable = canEditUserPrompt;
+      }
+      if (hasPromptTurnPair && !readOnly) {
+        // A hidden body leaves the turn's chips as the prompt surface.
+        const promptMenuSurface = bubble.hidden ? wrapper : bubble;
+        promptMenuSurface.addEventListener("contextmenu", (e: Event) => {
           const me = e as MouseEvent;
+          // Keep the native menu on the quoted text and the question.
+          if (
+            (me.target as Element | null)?.closest?.(
+              ".llm-user-selected-text-expanded",
+            )
+          )
+            return;
           me.preventDefault();
           me.stopPropagation();
           if (typeof me.stopImmediatePropagation === "function") {
@@ -11518,8 +12923,8 @@ export function refreshChat(
             retryModelMenu.classList.remove("llm-model-menu-open");
             retryModelMenu.style.display = "none";
           }
-          setResponseMenuTarget(null);
-          setPromptMenuTarget({
+          setResponseMenuTarget(body, null);
+          setPromptMenuTarget(body, {
             item,
             conversationKey,
             userTimestamp: Math.floor(msg.timestamp),
@@ -11552,8 +12957,9 @@ export function refreshChat(
       const traceEvents = cachedTraceEvents.length
         ? cachedTraceEvents
         : msg.pendingAgentTraceEvents || [];
-      const webSourceAnchors = getWebSourceAnchorsFromTrace(traceEvents);
+      const webSourceAnchors = getMessageWebSourceAnchors(msg, traceEvents);
       responseWebSourceAnchors = webSourceAnchors;
+      const messageFigures = answerFiguresForMessage(msg, answerFigures);
       let agentUsesInterleavedText = false;
       const actionSummaryHost = doc.createElement("div");
       actionSummaryHost.className = "llm-assistant-actions";
@@ -11565,7 +12971,9 @@ export function refreshChat(
               message: msg,
               userMessage: previousUserMessage,
               events: traceEvents,
+              readOnly: isChatPanelReadOnly(body),
               actionSummaryHost,
+              answerFigures: messageFigures,
               onTraceMissing:
                 agentRunId && !hasCachedTrace
                   ? () => {
@@ -11580,30 +12988,31 @@ export function refreshChat(
       const agentTraceReplacesAssistantTurn =
         agentTraceEl?.dataset.llmAssistantTurnReplacement === "true";
       let answerHost: HTMLElement | undefined;
+      // renderAssistantRichText decorates citations inside the answer host;
+      // the whole-bubble pass below is only needed for other content.
+      let answerCitationsDecorated = false;
       if (hasAnswerText && !agentUsesInterleavedText) {
-        const safeText = buildAssistantDisplayMarkdownForRender(
-          msg,
-          webSourceAnchors,
-        );
-        // A targeted completion may rebuild footer/actions, but the live answer
-        // retains its streaming tree (and closed KaTeX nodes) through that move.
-        const retainedAnswer =
-          useTargetedRerender && !msg.compactMarker
-            ? targetedMessageWrappers
-                .get(msg)
-                ?.querySelector<HTMLElement>(".llm-assistant-answer")
-            : null;
-        answerHost = retainedAnswer || doc.createElement("div");
-        answerHost.className = "llm-assistant-answer";
+        // The rich renderer prepares its own display text. Only compact
+        // markers and the plain-text fallback need to prepare it here.
+        const fallbackText = () =>
+          buildAssistantDisplayMarkdownForRender(msg, webSourceAnchors);
+        answerHost = doc.createElement("div");
+        answerHost.className = `llm-assistant-answer ${CONTENT_FLAT_SCOPE_CLASS}`;
+        // Task progress's "Show in answer" finds the run's answer by it.
+        if (agentRunId) answerHost.dataset.agentRunId = agentRunId;
         bubble.appendChild(answerHost);
         if (msg.streaming) bubble.classList.add("streaming");
         if (msg.compactMarker) {
+          const [label, ...hint] = (
+            fallbackText() ||
+            (msg.streaming ? "Compacting context..." : "Context compacted")
+          ).split("\n");
           renderCompactMarkerInto(
             bubble,
-            safeText ||
-              (msg.streaming ? "Compacting context..." : "Context compacted"),
+            label,
             doc,
             Boolean(msg.streaming),
+            hint.join(" ").trim(),
           );
         } else
           try {
@@ -11614,16 +13023,19 @@ export function refreshChat(
               assistantMessage: msg,
               pairedUserMessage: previousUserMessage,
               webSourceAnchors,
-              incremental: true,
+              answerFigures: messageFigures,
               onContentRendered: () => {
                 scheduleChatScrollReconciliation(conversationKey, chatBox);
               },
             });
+            answerCitationsDecorated = true;
           } catch (err) {
             appLogger.warn("LLM render error:", err);
-            answerHost.textContent = safeText;
+            answerHost.textContent = fallbackText();
           }
-        decorateWebSourceIndicators(answerHost, doc, webSourceAnchors);
+        if (!answerCitationsDecorated) {
+          decorateWebSourceIndicators(answerHost, doc, webSourceAnchors);
+        }
       }
       if (fromCprChartAttachments(msg.attachments).length) {
         renderCprChartWidgets(bubble, msg.attachments, doc);
@@ -11656,17 +13068,7 @@ export function refreshChat(
         modelSummary.title = modelName.textContent || t("Model");
         modelHeader.appendChild(modelName);
 
-        if (!hasAnswerText && msg.streaming && isClaudeStreamingConversation) {
-          const roseLoader = doc.createElement("span") as HTMLSpanElement;
-          roseLoader.className = "llm-rose-loader llm-rose-loader-inline";
-          mountClaudeRoseThreeLoader(
-            roseLoader,
-            msg.waitingAnimationStartedAt || msg.timestamp || Date.now(),
-          );
-          bubbleHeaderNodes.push(roseLoader);
-        }
-
-        modelDetails = modelHeader;
+        bubbleHeaderNodes.push(modelHeader);
       }
 
       const hasReasoningSummary = Boolean(msg.reasoningSummary?.trim());
@@ -11675,85 +13077,20 @@ export function refreshChat(
         !agentTraceReplacesAssistantTurn &&
         (hasReasoningSummary || hasReasoningDetails) &&
         msg.runMode !== "agent";
+      let mountedReasoning: MountedReasoningPanel | undefined;
       if (showTopReasoningPanel) {
-        const details = doc.createElement("details") as HTMLDetailsElement;
-        details.className = "llm-agent-reasoning";
-        details.open = Boolean(msg.reasoningOpen);
-
-        const summary = doc.createElement("summary") as HTMLElement;
-        summary.className = "llm-agent-reasoning-summary";
-        summary.textContent = "Thinking";
-        const toggleReasoning = (e: Event) => {
-          e.preventDefault();
-          e.stopPropagation();
-          mutateChatWithScrollGuard(() => {
-            const next = !msg.reasoningOpen;
-            msg.reasoningOpen = next;
-            details.open = next;
-            setLastReasoningExpanded(next);
-          });
-        };
-        summary.addEventListener("mousedown", toggleReasoning);
-        summary.addEventListener("click", (e: Event) => {
-          e.preventDefault();
-          e.stopPropagation();
-        });
-        summary.addEventListener("keydown", (e: KeyboardEvent) => {
-          if (e.key === "Enter" || e.key === " ") {
-            toggleReasoning(e);
-          }
-        });
-        details.appendChild(summary);
-
-        const bodyWrap = doc.createElement("div") as HTMLDivElement;
-        bodyWrap.className = "llm-agent-reasoning-body";
-
+        mountedReasoning = createReasoningPanel(
+          doc,
+          msg,
+          mutateChatWithScrollGuard,
+        );
         if (hasReasoningSummary) {
-          const summaryBlock = doc.createElement("div") as HTMLDivElement;
-          summaryBlock.className = "llm-agent-reasoning-block";
-          const label = doc.createElement("div") as HTMLDivElement;
-          label.className = "llm-agent-reasoning-label";
-          label.textContent = "Summary";
-          const text = doc.createElement("div") as HTMLDivElement;
-          text.className = "llm-agent-reasoning-text";
-          const reasoningSummaryText = buildAssistantDisplayMarkdownForRender({
-            text: msg.reasoningSummary || "",
-            quoteCitations: msg.quoteCitations,
-          });
-          try {
-            renderRenderedMarkdownInto(text, reasoningSummaryText, doc);
-          } catch (err) {
-            appLogger.warn("LLM reasoning render error:", err);
-            text.textContent = reasoningSummaryText;
-          }
-          summaryBlock.append(label, text);
-          bodyWrap.appendChild(summaryBlock);
+          renderReasoningPart(mountedReasoning, "summary", msg, doc);
         }
-
         if (hasReasoningDetails) {
-          const detailsBlock = doc.createElement("div") as HTMLDivElement;
-          detailsBlock.className = "llm-agent-reasoning-block";
-          const label = doc.createElement("div") as HTMLDivElement;
-          label.className = "llm-agent-reasoning-label";
-          label.textContent = "Details";
-          const text = doc.createElement("div") as HTMLDivElement;
-          text.className = "llm-agent-reasoning-text";
-          const reasoningDetailsText = buildAssistantDisplayMarkdownForRender({
-            text: msg.reasoningDetails || "",
-            quoteCitations: msg.quoteCitations,
-          });
-          try {
-            renderRenderedMarkdownInto(text, reasoningDetailsText, doc);
-          } catch (err) {
-            appLogger.warn("LLM reasoning render error:", err);
-            text.textContent = reasoningDetailsText;
-          }
-          detailsBlock.append(label, text);
-          bodyWrap.appendChild(detailsBlock);
+          renderReasoningPart(mountedReasoning, "details", msg, doc);
         }
-
-        details.appendChild(bodyWrap);
-        bubbleHeaderNodes.push(details);
+        bubbleHeaderNodes.push(mountedReasoning.panel);
       }
 
       if (agentTraceEl) {
@@ -11774,6 +13111,13 @@ export function refreshChat(
           mountedAssistantViews.set(chatBox, views);
         }
         views.set(msg, {
+          dispose() {
+            if (this.trace) disposeAgentTrace(this.trace);
+            if (this.answer) disposeStreamingMarkdown(this.answer);
+            for (const text of Object.values(this.reasoning?.text || {})) {
+              if (text) disposeStreamingMarkdown(text);
+            }
+          },
           wrapper,
           bubble,
           trace: agentTraceEl,
@@ -11791,6 +13135,9 @@ export function refreshChat(
           documentId: msg.documentId || msg.planDocumentId,
           quoteCitations: msg.quoteCitations,
           quoteOverride: msg.quoteDisplayOverride,
+          webSourceAnchorsKey: webSourceAnchorsKey(webSourceAnchors),
+          answerFiguresKey: answerFiguresKeyForText(msg.text, messageFigures),
+          reasoning: mountedReasoning,
         });
       }
 
@@ -11801,6 +13148,8 @@ export function refreshChat(
       if (hasGeneratedImages) {
         if (!agentTraceReplacesAssistantTurn) {
           renderAssistantGeneratedImagesInto(bubble, generatedImages, doc, {
+            // Part of the answer: the flat style, like the answer text.
+            flatChrome: true,
             onImageLoaded: () => {
               scheduleChatScrollReconciliation(conversationKey, chatBox);
             },
@@ -11814,7 +13163,16 @@ export function refreshChat(
         }
       }
 
-      if (!agentTraceReplacesAssistantTurn) {
+      // A second, whole-bubble pass covers citations that live outside the
+      // answer host: trace text (including interleaved answer text), the
+      // reasoning panel, and generated images. When the answer host is the
+      // only content, it was already decorated while it rendered.
+      const bubbleHasOnlyDecoratedAnswer =
+        answerCitationsDecorated &&
+        !agentTraceEl &&
+        !mountedReasoning &&
+        !hasGeneratedImages;
+      if (!agentTraceReplacesAssistantTurn && !bubbleHasOnlyDecoratedAnswer) {
         decorateCompletedAssistantCitationLinks({
           body,
           panelItem: item,
@@ -11829,7 +13187,8 @@ export function refreshChat(
         !hasAnswerText &&
         !hasGeneratedImages &&
         !agentTraceReplacesAssistantTurn &&
-        !(msg.streaming && isClaudeStreamingConversation)
+        // A run's trace shows the wait itself.
+        !agentTraceEl
       ) {
         const typing = doc.createElement("div") as HTMLDivElement;
         typing.className = "llm-typing";
@@ -11842,6 +13201,15 @@ export function refreshChat(
       }
 
       if (!msg.compactMarker && !agentTraceReplacesAssistantTurn) {
+        attachAssistantResponseCopy({
+          bubble,
+          item,
+          message: msg,
+          pairedUserMessage: previousUserMessage,
+          conversationKey,
+        });
+      }
+      if (!msg.compactMarker && !agentTraceReplacesAssistantTurn && !readOnly) {
         attachAssistantResponseContextMenu({
           body,
           doc,
@@ -11851,6 +13219,54 @@ export function refreshChat(
           pairedUserMessage: previousUserMessage,
           conversationKey,
         });
+      }
+      // Files the finished turn saved to disk, as cards under the answer.
+      if (!msg.streaming && !msg.compactMarker && hasAnswerText) {
+        const savedFilesHost = doc.createElement("div");
+        savedFilesHost.className = "llm-saved-files";
+        savedFilesHost.hidden = true;
+        bubble.appendChild(savedFilesHost);
+        const nextUserMessage = history
+          .slice(index + 1)
+          .find((entry) => entry.role === "user");
+        void mountSavedFileCards(savedFilesHost, {
+          target: resolveAgentFilesTargetForPanelItem(item),
+          conversationKey,
+          assistantTimestamp: msg.timestamp,
+          text: msg.text,
+          window: buildTurnWindow({
+            userTimestamp: previousUserMessage?.timestamp || 0,
+            assistantTimestamp: msg.timestamp,
+            nextUserTimestamp: nextUserMessage?.timestamp,
+          }),
+          homeDir: resolveHomeDir(),
+          openViewer: (source, anchor) =>
+            openHtmlPreviewViewer(doc, source, anchor),
+          renderMarkdown: (target, markdown) =>
+            renderRenderedMarkdownInto(
+              target,
+              markdown,
+              target.ownerDocument || doc,
+            ),
+          onMounted: () =>
+            scheduleChatScrollReconciliation(conversationKey, chatBox),
+        }).catch((err) => appLogger.warn("LLM: saved file cards failed", err));
+        // Memory files the turn changed, with View changes and Undo.
+        const memoryNoteHost = doc.createElement("div");
+        memoryNoteHost.className = "llm-memory-note-host";
+        memoryNoteHost.hidden = true;
+        bubble.appendChild(memoryNoteHost);
+        void mountMemoryChangeNote(memoryNoteHost, {
+          conversationKey,
+          assistantTimestamp: msg.timestamp,
+          window: buildTurnWindow({
+            userTimestamp: previousUserMessage?.timestamp || 0,
+            assistantTimestamp: msg.timestamp,
+            nextUserTimestamp: nextUserMessage?.timestamp,
+          }),
+          onMounted: () =>
+            scheduleChatScrollReconciliation(conversationKey, chatBox),
+        }).catch((err) => appLogger.warn("LLM: memory note failed", err));
       }
       if (agentTraceEl) bubble.appendChild(actionSummaryHost);
     }
@@ -11866,8 +13282,10 @@ export function refreshChat(
     timeSummary.setAttribute("aria-label", formatTime(msg.timestamp));
     time.append(timeSummary, doc.createTextNode(formatTime(msg.timestamp)));
     meta.appendChild(time);
-    if (modelDetails) meta.appendChild(modelDetails);
-    if (isUser && shouldShowUserFooterCopyAction(msg)) {
+    if (
+      isUser &&
+      (shouldShowUserFooterCopyAction(msg) || startPromptInlineEdit)
+    ) {
       const actions = doc.createElement("div") as HTMLDivElement;
       actions.className = "llm-message-actions";
       appendUserMessageCopyAction({
@@ -11876,6 +13294,21 @@ export function refreshChat(
         actions,
         message: msg,
       });
+      if (startPromptInlineEdit) {
+        const startEdit = startPromptInlineEdit;
+        const editButton = appendMessageMetaActionButton({
+          doc,
+          actions,
+          className: "llm-message-action-edit",
+          title: "Edit query",
+        });
+        editButton.dataset.userAction = "edit";
+        editButton.hidden = !promptEditable;
+        editButton.addEventListener("click", (e: Event) => {
+          if (editButton.hidden) return;
+          startEdit(e);
+        });
+      }
       if (actions.childElementCount > 0) {
         meta.appendChild(actions);
       }
@@ -11909,7 +13342,11 @@ export function refreshChat(
       const actions = doc.createElement("div") as HTMLDivElement;
       actions.className = "llm-message-actions";
 
+      const overflow = doc.createElement("span") as HTMLSpanElement;
+      overflow.className = "llm-message-actions-overflow";
+
       if (
+        !turnRewriteDisabled &&
         index === latestAssistantIndex &&
         (msg.text.trim() || msg.interrupted || assistantFailureTitle(msg)) &&
         msg.runMode !== "agent" &&
@@ -11948,7 +13385,7 @@ export function refreshChat(
         appendMessageMetaActionButton({
           body,
           doc,
-          actions,
+          actions: sideChat ? overflow : actions,
           className: "llm-message-action-note",
           title: "Save as note",
           responseAction: "note",
@@ -11960,6 +13397,7 @@ export function refreshChat(
       }
 
       const canShowForkAction =
+        !readOnly &&
         actionUserTimestamp > 0 &&
         canShowForkActionForAssistantTurn(
           body,
@@ -11972,7 +13410,7 @@ export function refreshChat(
         appendMessageMetaActionButton({
           body,
           doc,
-          actions,
+          actions: overflow,
           className: "llm-message-action-fork",
           title: "Fork this turn",
           responseAction: "fork",
@@ -11982,11 +13420,11 @@ export function refreshChat(
           assistantTimestamp: actionAssistantTimestamp,
         });
       }
-      if (actionUserTimestamp > 0) {
+      if (!readOnly && actionUserTimestamp > 0) {
         appendMessageMetaActionButton({
           body,
           doc,
-          actions,
+          actions: overflow,
           className: "llm-message-action-delete",
           title: "Delete this turn",
           responseAction: "delete",
@@ -11996,21 +13434,42 @@ export function refreshChat(
           assistantTimestamp: actionAssistantTimestamp,
         });
       }
+      const extraActionInfo: ChatPanelAssistantActionInfo | null =
+        actionContent?.contentText
+          ? {
+              contentText: actionContent.contentText,
+              conversationKey: actionConversationKey,
+              timestamp: actionAssistantTimestamp,
+            }
+          : null;
+      // The side chat's handoff takes the note button's place on the footer.
+      if (extraAssistantActions.length && extraActionInfo) {
+        appendExtraAssistantActionButtons({
+          doc,
+          actions: sideChat ? actions : overflow,
+          extraActions: extraAssistantActions,
+          info: extraActionInfo,
+        });
+      }
+
       if (actionResponseTarget) {
         appendAssistantResponseExpandAction({
           body,
           doc,
-          actions,
+          actions: overflow,
           target: actionResponseTarget,
         });
       }
+
+      if (sideChat) appendMessageActionsOverflow(doc, actions, overflow);
+      else actions.append(...Array.from(overflow.children));
 
       if (actions.childElementCount > 0) {
         meta.appendChild(actions);
       }
     }
 
-    if (!isUser && !msg.compactMarker) {
+    if (!isUser && !msg.compactMarker && !sideChat) {
       // Keep the two frequent actions visible; move existing action nodes, not handlers.
       const more = doc.createElement("details");
       more.className = "llm-answer-more";
@@ -12041,7 +13500,6 @@ export function refreshChat(
         menu.append(button);
       }
       menu.append(time);
-      if (modelDetails) menu.append(modelDetails);
       more.append(summary, menu);
       attachAnswerMoreMenu(body, more, summary, menu);
       (actions || meta).append(more);
@@ -12125,7 +13583,9 @@ export function refreshChat(
             }, 2000);
           }
         });
-        webchatStatusRow.appendChild(refreshBtn);
+        // Re-fetching replaces the stored history, so a read-only body
+        // leaves it out.
+        if (!readOnly) webchatStatusRow.appendChild(refreshBtn);
       }
     }
 
@@ -12155,13 +13615,13 @@ export function refreshChat(
       note.textContent = "⚠ Response reached the model’s output limit";
       outputLimitRow.appendChild(note);
 
-      const originalEntry = getAvailableModelEntries().find(
-        (entry) =>
-          (msg.modelEntryId && entry.entryId === msg.modelEntryId) ||
-          (!msg.modelEntryId &&
-            entry.model === msg.modelName &&
-            entry.providerLabel === msg.modelProviderLabel),
-      );
+      const originalEntry = msg.modelEntryId
+        ? getModelEntryById(msg.modelEntryId)
+        : getAvailableModelEntries().find(
+            (entry) =>
+              entry.model === msg.modelName &&
+              entry.providerLabel === msg.modelProviderLabel,
+          );
       const continueButton = doc.createElementNS(
         HTML_NS,
         "button",
@@ -12188,6 +13648,7 @@ export function refreshChat(
           originalEntry.apiBase,
           originalEntry.providerProtocol,
           originalEntry.advanced?.profileOverride,
+          resolveSelectionSurfaceForBody(body),
         );
         void retryLatestAssistantResponse(
           body,
@@ -12208,7 +13669,7 @@ export function refreshChat(
           { continueIncomplete: true },
         );
       });
-      outputLimitRow.appendChild(continueButton);
+      if (!readOnly) outputLimitRow.appendChild(continueButton);
     }
 
     if (isUser && inlineEditEl) {
@@ -12230,6 +13691,12 @@ export function refreshChat(
         ".llm-assistant-answer",
       );
       if (previousAnswer) disposeStreamingMarkdown(previousAnswer);
+      existingTargetedWrapper
+        .querySelectorAll<HTMLElement>(".llm-agent-reasoning-text")
+        .forEach((text) => disposeStreamingMarkdown(text));
+      const expandedQuoteCards = collectExpandedQuoteCardKeys(
+        existingTargetedWrapper,
+      );
       // A completed ordinary Chat turn is no longer a streaming view.
       // Do not retain its retired wrapper when a targeted refresh finalizes it.
       const mounted = mountedAssistantViews.get(chatBox);
@@ -12238,7 +13705,15 @@ export function refreshChat(
       existingTargetedWrapper.replaceWith(wrapper);
       restoreExpandedQuoteCards(wrapper, expandedQuoteCards);
     } else {
-      chatBox.appendChild(wrapper);
+      target.appendChild(wrapper);
+    }
+    drawnMessageRecords.set(wrapper, {
+      message: msg,
+      content: snapshotDrawnInput(msg),
+      context: messageRenderContext(index, msg),
+    });
+    if (!isUser && !msg.streaming && msg.answerHighlights?.length) {
+      paintAnswerMarks(bubble, msg.answerHighlights);
     }
     if (
       !useTargetedRerender &&
@@ -12253,15 +13728,334 @@ export function refreshChat(
       markerBubble.className = "llm-bubble";
       renderForkSourceMarkerInto(markerBubble, body, doc, forkLink);
       markerWrapper.appendChild(markerBubble);
-      chatBox.appendChild(markerWrapper);
+      target.appendChild(markerWrapper);
     }
     if (isUser && hasUserContext) {
       wrapper.classList.add("llm-user-context-aligned");
+      alignedPromptsDrawn.push(wrapper);
     }
+  };
+
+  // A long conversation draws the messages at the reading position (the
+  // newest ones, or the ones around a restored scroll anchor) now and the
+  // rest on later frames (see progressiveChatRender.ts).
+  // Messages [drawnFrom, drawnTo) are in the DOM. The others wait to be
+  // drawn until the reader scrolls near them or something needs one of them
+  // (see drawWaitingMessages).
+  const total = history.length;
+  let drawnFrom = 0;
+  let drawnTo = total;
+  const messageWrapperAt = (index: number): HTMLElement | null => {
+    for (const child of Array.from(chatBox.children) as HTMLElement[]) {
+      if (child.dataset.messageIndex === `${index}`) return child;
+    }
+    return null;
+  };
+  // Older messages go before the first drawn one; newer ones after the
+  // last drawn one and its fork marker, before any card that follows.
+  const insertionPoint = (
+    side: "above" | "below",
+  ): { parent: HTMLDivElement; before: ChildNode | null } | null => {
+    if (side === "above") {
+      const first = messageWrapperAt(drawnFrom);
+      return first ? { parent: chatBox, before: first } : null;
+    }
+    const last = messageWrapperAt(drawnTo - 1);
+    if (!last) return null;
+    let before = last.nextElementSibling;
+    while (before?.classList.contains("llm-fork-source-marker-wrapper")) {
+      before = before.nextElementSibling;
+    }
+    return { parent: chatBox, before };
+  };
+
+  // A collapsed Zotero context pane can still report a positive chat height
+  // (and width from padding) while its enclosing shell has no layout width.
+  const viewport = chatBox.parentElement ?? chatBox;
+  const canMeasureViewport = () =>
+    viewport.clientWidth > 0 && chatBox.clientHeight > 0;
+  const renderMessagesProgressively = (): void => {
+    const anchorIndex =
+      baselineSnapshot.mode === "manual"
+        ? resolveAnchorMessageIndex(history, baselineSnapshot.anchor)
+        : -1;
+    const firstPassRange = planProgressiveChatRenderRange({
+      total,
+      allowed:
+        !panelExtensions?.afterRender &&
+        !panelExtensions?.readOnly &&
+        !panelExtensions?.sideChat,
+      scrollMode: baselineSnapshot.mode,
+      anchorIndex,
+      requiredIndices: panelEditIndex >= 0 ? [panelEditIndex] : [],
+    });
+    const firstPass = doc.createDocumentFragment();
+    for (
+      let index = firstPassRange.start;
+      index < firstPassRange.end;
+      index += 1
+    ) {
+      renderMessageInto(index, history[index], firstPass);
+    }
+    chatBox.appendChild(firstPass);
+    drawnFrom = firstPassRange.start;
+    drawnTo = firstPassRange.end;
+    if (drawnFrom <= 0 && drawnTo >= total) return;
+    const drawRange = (from: number, to: number, side: "above" | "below") => {
+      const point = insertionPoint(side);
+      if (!point) return false;
+      const fragment = doc.createDocumentFragment();
+      for (let index = from; index < to; index += 1) {
+        renderMessageInto(index, history[index], fragment);
+      }
+      point.parent.insertBefore(fragment, point.before);
+      return true;
+    };
+    // The first paint has two viewports of messages on each side of the
+    // reading position (the bottom, or the restored anchor), so the position
+    // lands exactly and a short scroll never reaches an edge before the
+    // next frame adds more.
+    const readingTop = (): number | null => {
+      if (anchorIndex < 0) return null;
+      const anchor = messageWrapperAt(anchorIndex);
+      return anchor ? anchor.getBoundingClientRect().top : null;
+    };
+    const heightAbove = (): number => {
+      const first = messageWrapperAt(drawnFrom);
+      const top = readingTop();
+      if (!first) return Number.POSITIVE_INFINITY;
+      if (top === null) return chatBox.scrollHeight;
+      return top - first.getBoundingClientRect().top;
+    };
+    const heightBelow = (): number => {
+      const last = messageWrapperAt(drawnTo - 1);
+      const top = readingTop();
+      if (!last || top === null) return Number.POSITIVE_INFINITY;
+      return last.getBoundingClientRect().bottom - top;
+    };
+    // Zotero can mount a reader before the panel has laid out its children.
+    // In that state scrollHeight stays equal to clientHeight even after many
+    // pages are appended. Bound this synchronous pass, then let the existing
+    // frame scheduler fill any remaining space after layout.
+    const fillStart = Date.now();
+    const canFill = () =>
+      Date.now() - fillStart < PROGRESSIVE_CHAT_RENDER_FRAME_BUDGET_MS &&
+      canMeasureViewport();
+    const wanted = () => chatBox.clientHeight * 2;
+    while (drawnTo < total && canFill() && heightBelow() < wanted()) {
+      const to = Math.min(total, drawnTo + PROGRESSIVE_CHAT_RENDER_FILL_STEP);
+      if (!drawRange(drawnTo, to, "below")) break;
+      drawnTo = to;
+    }
+    while (drawnFrom > 0 && canFill() && heightAbove() < wanted()) {
+      const from = Math.max(0, drawnFrom - PROGRESSIVE_CHAT_RENDER_FILL_STEP);
+      if (!drawRange(from, drawnFrom, "above")) break;
+      drawnFrom = from;
+    }
+    drawWaitingMessages();
+  };
+
+  /**
+   * Draws the messages outside [drawnFrom, drawnTo) as the reader scrolls
+   * within two viewports of them, a frame's budget at a time; every one at
+   * once when something needs them (flushPendingChatRender: the turn rail,
+   * "Show in answer"). Drawing a long answer costs a frame or more, so
+   * drawing them all on later frames kept Zotero busy for seconds after a
+   * long chat opened, for messages the reader had not scrolled to.
+   */
+  const drawWaitingMessages = (): void => {
+    if (drawnFrom <= 0 && drawnTo >= total) return;
+    const win = doc.defaultView;
+    const now = () => win?.performance?.now?.() ?? Date.now();
+    const rawHistoryAtRender = rawHistory;
+    const rawLengthAtRender = rawHistory.length;
+    const waiting = new Set<Message>([
+      ...history.slice(0, drawnFrom),
+      ...history.slice(drawnTo),
+    ]);
+    let frameHandle: number | null = null;
+    let layoutObserver: ResizeObserver | undefined;
+    let done = false;
+    const stop = () => {
+      done = true;
+      if (frameHandle !== null) win?.cancelAnimationFrame(frameHandle);
+      frameHandle = null;
+      layoutObserver?.disconnect();
+      waiting.clear();
+      chatBox.removeEventListener("scroll", schedule);
+      clearPendingChatRender(chatBox, pending);
+    };
+    const reach = () => chatBox.clientHeight * 2;
+    const nearDrawnTop = () => drawnFrom > 0 && chatBox.scrollTop < reach();
+    const nearDrawnBottom = () =>
+      drawnTo < total &&
+      chatBox.scrollHeight - chatBox.clientHeight - chatBox.scrollTop < reach();
+    const isStillShown = () =>
+      isLivePanelBody(chatBox) &&
+      Number(panelRoot?.dataset.itemId || 0) === conversationKey;
+    // `all`: draw every waiting message, wherever the reader is.
+    const drawWaiting = (budgetMs: number, all: boolean) => {
+      frameHandle = null;
+      if (done) return;
+      if (
+        !isStillShown() ||
+        chatHistory.get(conversationKey) !== rawHistoryAtRender ||
+        rawHistoryAtRender.length !== rawLengthAtRender
+      ) {
+        // The history changed under the waiting messages without a full
+        // render of this panel; draw it again from the current history.
+        const redraw = isStillShown();
+        stop();
+        if (redraw) refreshChat(body, item);
+        return;
+      }
+      // Hidden reader tabs must not drain the whole history a frame at a
+      // time. Resume when the shell gains usable dimensions. Explicit
+      // navigation (all) always keeps its synchronous access to every turn.
+      if (!all && win?.ResizeObserver && !canMeasureViewport()) {
+        if (!layoutObserver) {
+          layoutObserver = new win.ResizeObserver(() => {
+            if (!canMeasureViewport()) return;
+            layoutObserver?.disconnect();
+            layoutObserver = undefined;
+            schedule();
+          });
+          layoutObserver.observe(viewport);
+          layoutObserver.observe(chatBox);
+        }
+        return;
+      }
+      const drawBelow = drawnTo < total && (all || nearDrawnBottom());
+      const drawAbove = drawnFrom > 0 && (all || nearDrawnTop());
+      if (!drawBelow && !drawAbove) return;
+      conversationIsIdle = !history.some((m) => m.streaming);
+      const started = now();
+      const overBudget = () => now() - started >= budgetMs;
+      let inserted = true;
+      const firstPromptDrawn = alignedPromptsDrawn.length;
+      withScrollGuard(chatBox, conversationKey, () => {
+        // Newer messages first: the end of the conversation is where new
+        // turns and their cards arrive.
+        if (drawBelow) {
+          const point = insertionPoint("below");
+          if (!point) {
+            inserted = false;
+            return;
+          }
+          const fragment = doc.createDocumentFragment();
+          let to = drawnTo;
+          do {
+            renderMessageInto(to, history[to], fragment);
+            waiting.delete(history[to]);
+            to += 1;
+          } while (to < total && !overBudget());
+          // A render started while these were built owns the box now.
+          if (
+            done ||
+            (point.before && point.before.parentNode !== point.parent)
+          ) {
+            inserted = false;
+            return;
+          }
+          point.parent.insertBefore(fragment, point.before);
+          drawnTo = to;
+        }
+        if (drawAbove && !overBudget()) {
+          const point = insertionPoint("above");
+          if (!point) {
+            inserted = false;
+            return;
+          }
+          const fragment = doc.createDocumentFragment();
+          let from = drawnFrom;
+          do {
+            from -= 1;
+            const messageNodes = doc.createDocumentFragment();
+            renderMessageInto(from, history[from], messageNodes);
+            fragment.insertBefore(messageNodes, fragment.firstChild);
+            waiting.delete(history[from]);
+          } while (from > 0 && !overBudget());
+          if (
+            done ||
+            (point.before && point.before.parentNode !== point.parent)
+          ) {
+            inserted = false;
+            return;
+          }
+          point.parent.insertBefore(fragment, point.before);
+          drawnFrom = from;
+        }
+        syncUserContextAlignmentWidths(
+          body,
+          alignedPromptsDrawn.slice(firstPromptDrawn),
+        );
+      });
+      if (!inserted) {
+        stop();
+        return;
+      }
+      if (drawnFrom > 0 || drawnTo < total) {
+        schedule();
+        return;
+      }
+      stop();
+      syncConversationTurnNavigator(body, history, { conversationKey });
+    };
+    const schedule = () => {
+      if (done || frameHandle !== null) return;
+      if (win?.requestAnimationFrame) {
+        frameHandle = win.requestAnimationFrame(() =>
+          drawWaiting(PROGRESSIVE_CHAT_RENDER_FRAME_BUDGET_MS, false),
+        );
+      } else {
+        drawWaiting(Number.POSITIVE_INFINITY, false);
+      }
+    };
+    const pending: PendingChatRender = {
+      conversationKey,
+      isPending: (message) => waiting.has(message as Message),
+      flush: () => {
+        if (done) return;
+        if (frameHandle !== null) win?.cancelAnimationFrame(frameHandle);
+        frameHandle = null;
+        drawWaiting(Number.POSITIVE_INFINITY, true);
+      },
+      cancel: stop,
+    };
+    setPendingChatRender(chatBox, pending);
+    chatBox.addEventListener("scroll", schedule, { passive: true });
+    schedule();
+  };
+
+  if (useTargetedRerender) {
+    for (const [index, msg] of history.entries()) {
+      if (targetedMessageWrappers.has(msg)) {
+        renderMessageInto(index, msg, chatBox);
+      }
+    }
+  } else if (kept.wrappers.length) {
+    drawnFrom = kept.first;
+    const fragment = doc.createDocumentFragment();
+    for (
+      let index = kept.first + kept.wrappers.length;
+      index < total;
+      index += 1
+    ) {
+      renderMessageInto(index, history[index], fragment);
+    }
+    chatBox.appendChild(fragment);
+    // Older messages the reader has not scrolled to stay waiting.
+    drawWaitingMessages();
+    syncEarlierMessagesLine(chatBox, conversationKey);
+  } else {
+    renderMessagesProgressively();
+    // A full render emptied the box; the staged render adds older messages
+    // after the line, before the first drawn one.
+    syncEarlierMessagesLine(chatBox, conversationKey);
   }
 
   syncTaskProgressPanel(body);
-  syncUserContextAlignmentWidths(body);
+  syncUserContextAlignmentWidths(body, alignedPromptsDrawn);
   syncConversationTurnNavigator(body, history, {
     conversationKey,
     targetedMessages: useTargetedRerender ? requestedRerenders : undefined,
@@ -12297,6 +14091,9 @@ export function refreshConversationPanels(
   const conversationKey = getConversationKey(primaryItem);
   const refreshedPanels = new Set<Element>();
   const refreshOne = (body: Element, item: Zotero.Item) => {
+    // A closed sending window is skipped (the loop below unregisters it);
+    // the panels that remain still get every chunk and the final answer.
+    if (!isLivePanelBody(body)) return;
     if (!isPanelConversationCurrent(body, item)) return;
     const chatBox = body.querySelector(
       "#llm-chat-box",
@@ -12321,7 +14118,7 @@ export function refreshConversationPanels(
   refreshOne(primaryBody, primaryItem);
 
   for (const [body, getItem] of activeContextPanels.entries()) {
-    if (!(body as Element).isConnected) {
+    if (!isLivePanelBody(body)) {
       unregisterContextPanel(body);
       continue;
     }

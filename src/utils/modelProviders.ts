@@ -1,4 +1,3 @@
-import { config } from "../../package.json";
 import { DEFAULT_TEMPERATURE } from "./llmDefaults";
 import {
   normalizeMaxTokens,
@@ -9,28 +8,45 @@ import { normalizeModelInputModeForRuntime } from "./modelInputMode";
 import {
   isProviderProtocol,
   normalizeProviderProtocolForAuthMode,
+  type ModelProviderAuthMode,
   type ProviderProtocol,
 } from "./providerProtocol";
 import {
   detectProviderPreset,
   getProviderPreset,
   normalizeProviderPresetId,
+  providerPresetCatalogRequiresApiKey,
   resolveProviderPresetId,
 } from "./providerPresets";
 import type { ProviderPresetId } from "./providerPresets";
 import type { ModelInputMode, OutputTokenLimitSetting } from "../shared/types";
 import {
-  CATALOG_EXCLUDED_AUTH_MODES,
-  refreshConfiguredModelCatalogs,
+  getModelCatalogRevision,
+  getModelCatalogStatus,
+  MODEL_MAKERS,
+  readCatalogModels,
+  recognizeModelMaker,
+  refreshModelCatalog,
 } from "../modelCapabilities";
 import { normalizeProfileOverride } from "../modelCapabilities";
 import type {
+  DiscoveredModel,
   ModelCatalogIdentity,
   ModelProfileOverride,
 } from "../modelCapabilities";
 import { CODEX_DIRECT_RESPONSES_URL } from "../codexAuth/auth";
-import { getCodexDirectCatalogSnapshot } from "../codexAuth/modelCatalog";
+import {
+  getCodexDirectCatalogSnapshot,
+  loadCodexDirectCatalog,
+} from "../codexAuth/modelCatalog";
 import { WEBCHAT_TARGETS } from "../webchat/types";
+import { trimmedString } from "../core/values";
+import {
+  getZoteroPrefs,
+  prefKey,
+  readStringPref,
+  writePref,
+} from "./pluginPrefs";
 
 export type LegacyModelSlotKey =
   | "primary"
@@ -58,17 +74,19 @@ export type ModelProviderModel = AdvancedModelConfig & {
   providerProtocol?: ProviderProtocol;
 };
 
-export type ModelProviderAuthMode =
-  | "api_key"
-  | "codex_auth"
-  | "codex_app_server"
-  | "copilot_auth"
-  | "webchat"; // [webchat]
+export type { ModelProviderAuthMode };
 
 export type ConfigurableModelProviderAuthMode = Exclude<
   ModelProviderAuthMode,
   "codex_auth" | "webchat"
 >;
+
+/**
+ * What the user chose to show or hide in the model picker, by
+ * `maker:<maker>` or `model:<model id, lower case>`. A model's own choice wins
+ * over its maker's; everything else is shown.
+ */
+export type ModelVisibility = Record<string, boolean>;
 
 export type StandardModelProviderGroup = {
   id: string;
@@ -90,6 +108,9 @@ export type StandardModelProviderGroup = {
    * upstream conversation. Also explicit; no naming convention decides it.
    */
   directWebPdf?: boolean;
+  /** The request format the user chose for the whole provider; absent is automatic. */
+  protocolOverride?: ProviderProtocol;
+  modelVisibility?: ModelVisibility;
 };
 
 export type CodexDirectModelRow = {
@@ -120,6 +141,7 @@ export type CodexDirectProviderGroup = {
   providerProtocol: "codex_responses";
   models: CodexDirectModelRow[];
   presetIdOverride?: undefined;
+  modelVisibility?: ModelVisibility;
 };
 
 export type ModelProviderGroup =
@@ -139,8 +161,10 @@ type RuntimeModelEntryBase = {
   displayModelLabel: string;
   catalogAvailability?: "available" | "unverified" | "saved-unavailable";
   /** Route capabilities configured on this model's provider group. */
-  paperRegistry: boolean;
-  directWebPdf: boolean;
+  paperRegistry?: boolean;
+  directWebPdf?: boolean;
+  /** Added or adjusted in Settings, rather than only listed by the provider. */
+  saved?: boolean;
 };
 
 export type RuntimeModelEntry = RuntimeModelEntryBase &
@@ -155,6 +179,21 @@ export type RuntimeModelEntry = RuntimeModelEntryBase &
         advanced?: never;
       }
   );
+
+/** Display labels can coincide even when the Settings presets differ. */
+export function groupModelChoices(entries: readonly RuntimeModelEntry[]) {
+  const groups = new Map<string, RuntimeModelEntry[]>();
+  for (const entry of entries) {
+    const group = groups.get(entry.groupId);
+    if (group) group.push(entry);
+    else groups.set(entry.groupId, [entry]);
+  }
+  return Array.from(groups, ([groupId, entries]) => ({
+    groupId,
+    providerLabel: entries[0].providerLabel,
+    entries,
+  }));
+}
 
 export type LegacyModelSlot = AdvancedModelConfig & {
   key: LegacyModelSlotKey;
@@ -176,39 +215,18 @@ type AdvancedModelConfigInput = {
   profileOverride?: unknown;
 };
 
-type ZoteroPrefsAPI = {
-  get?: (key: string, global?: boolean) => unknown;
-  set?: (key: string, value: unknown, global?: boolean) => void;
-};
-
 const MODEL_PROVIDER_GROUPS_PREF_KEY = "modelProviderGroups";
 const MODEL_PROVIDER_GROUPS_MIGRATION_VERSION_PREF_KEY =
   "modelProviderGroupsMigrationVersion";
 const OUTPUT_TOKEN_AUTO_MIGRATION_NOTICE_PREF_KEY =
   "outputTokenAutoMigrationNoticePending";
 const LAST_USED_MODEL_ENTRY_ID_PREF_KEY = "lastUsedModelEntryId";
+const RECENT_MODEL_ENTRY_IDS_PREF_KEY = "recentModelEntryIds";
+/** How many models the picker repeats on top of its full list. */
+const RECENT_MODEL_COUNT = 5;
 const LEGACY_LAST_MODEL_PROFILE_PREF_KEY = "lastUsedModelProfile";
 const MODEL_PROVIDER_GROUPS_MIGRATION_VERSION = 9;
 const modelProviderGroupListeners = new Set<() => void>();
-
-function getZoteroPrefs(): ZoteroPrefsAPI | null {
-  return (
-    (Zotero as unknown as { Prefs?: ZoteroPrefsAPI } | undefined)?.Prefs || null
-  );
-}
-
-function prefKey(key: string): string {
-  return `${config.prefsPrefix}.${key}`;
-}
-
-function getStringPref(key: string): string {
-  const value = getZoteroPrefs()?.get?.(prefKey(key), true);
-  return typeof value === "string" ? value : "";
-}
-
-function setPref(key: string, value: unknown): void {
-  getZoteroPrefs()?.set?.(prefKey(key), value, true);
-}
 
 function getMigrationVersion(): number {
   const value = getZoteroPrefs()?.get?.(
@@ -224,12 +242,8 @@ function createId(prefix: "provider" | "model"): string {
   return `${prefix}-${Date.now()}-${token}`;
 }
 
-function normalizeString(value: unknown): string {
-  return typeof value === "string" ? value.trim() : "";
-}
-
 function normalizeApiBase(apiBase: string): string {
-  return normalizeString(apiBase).replace(/\/+$/, "");
+  return trimmedString(apiBase).replace(/\/+$/, "");
 }
 
 function normalizeProviderAuthMode(value: unknown): ModelProviderAuthMode {
@@ -326,6 +340,7 @@ export function deriveProviderLabel(
   if (lowerHost.includes("dashscope") || lowerHost.includes("aliyuncs.com")) {
     return "Qwen";
   }
+  if (lowerHost.includes("siliconflow.")) return "SiliconFlow";
 
   return host;
 }
@@ -358,7 +373,20 @@ type RawProviderGroup = {
   presetIdOverride?: unknown;
   paperRegistry?: unknown;
   directWebPdf?: unknown;
+  protocolOverride?: unknown;
+  modelVisibility?: unknown;
 };
+
+function normalizeModelVisibility(value: unknown): {
+  modelVisibility?: ModelVisibility;
+} {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const choices = Object.entries(value).filter(
+    ([key, shown]) =>
+      typeof shown === "boolean" && /^(?:maker|model):./.test(key),
+  );
+  return choices.length ? { modelVisibility: Object.fromEntries(choices) } : {};
+}
 
 function normalizeCodexDirectModelRow(
   model: unknown,
@@ -370,7 +398,7 @@ function normalizeCodexDirectModelRow(
       typeof rawModel.id === "string" && rawModel.id.trim()
         ? rawModel.id.trim()
         : createId("model"),
-    model: normalizeString(rawModel.model),
+    model: trimmedString(rawModel.model),
   };
 }
 
@@ -412,9 +440,9 @@ function normalizeWebChatTargetRows(models: unknown): WebChatTargetRow[] {
   for (const value of rawRows) {
     if (!value || typeof value !== "object") continue;
     const raw = value as { id?: unknown; model?: unknown };
-    const rawId = normalizeString(raw.id);
+    const rawId = trimmedString(raw.id);
     firstRowId ||= rawId;
-    const model = supportedByName.get(normalizeString(raw.model).toLowerCase());
+    const model = supportedByName.get(trimmedString(raw.model).toLowerCase());
     if (!model || seenTargets.has(model)) continue;
     const id = rawId && !seenIds.has(rawId) ? rawId : createId("model");
     seenIds.add(id);
@@ -448,8 +476,8 @@ function normalizeGroup(
         : [],
     );
     const selectedModel =
-      normalizeString(rawGroup.selectedModel) ||
-      normalizeString(rawGroup.codexDirectModel);
+      trimmedString(rawGroup.selectedModel) ||
+      trimmedString(rawGroup.codexDirectModel);
     if (
       selectedModel &&
       !models.some(
@@ -466,6 +494,7 @@ function normalizeGroup(
       authMode: "codex_auth",
       providerProtocol: "codex_responses",
       models,
+      ...normalizeModelVisibility(rawGroup.modelVisibility),
     };
   }
 
@@ -485,11 +514,11 @@ function normalizeGroup(
         )
         .filter((entry): entry is ModelProviderModel => Boolean(entry))
     : [];
-  const apiBase = normalizeApiBase(normalizeString(rawGroup.apiBase));
+  const apiBase = normalizeApiBase(trimmedString(rawGroup.apiBase));
   return {
     id,
     apiBase,
-    apiKey: normalizeString(rawGroup.apiKey),
+    apiKey: trimmedString(rawGroup.apiKey),
     authMode,
     providerProtocol: normalizeProviderProtocolForAuthMode({
       protocol: rawGroup.providerProtocol,
@@ -500,6 +529,10 @@ function normalizeGroup(
     presetIdOverride: normalizeProviderPresetId(rawGroup.presetIdOverride),
     ...(rawGroup.paperRegistry === true ? { paperRegistry: true } : {}),
     ...(rawGroup.directWebPdf === true ? { directWebPdf: true } : {}),
+    ...(isProviderProtocol(rawGroup.protocolOverride)
+      ? { protocolOverride: rawGroup.protocolOverride }
+      : {}),
+    ...normalizeModelVisibility(rawGroup.modelVisibility),
   };
 }
 
@@ -508,22 +541,22 @@ function resolveLegacyCodexDirectSelection(raw: unknown[]): {
   legacySelectedModel: string;
   lastUsedWasDirect: boolean;
 } {
-  const lastUsedEntryId = getStringPref(LAST_USED_MODEL_ENTRY_ID_PREF_KEY);
+  const lastUsedEntryId = readStringPref(LAST_USED_MODEL_ENTRY_ID_PREF_KEY);
   let firstSavedSelection = "";
   let firstMigratedRow = "";
   for (const value of raw) {
     if (!value || typeof value !== "object") continue;
     const group = value as RawProviderGroup;
     if (normalizeProviderAuthMode(group.authMode) !== "codex_auth") continue;
-    const groupId = normalizeString(group.id);
+    const groupId = trimmedString(group.id);
     const rows = Array.isArray(group.models)
       ? group.models
           .map(normalizeCodexDirectModelRow)
           .filter((row): row is CodexDirectModelRow => Boolean(row))
       : [];
     const selected =
-      normalizeString(group.selectedModel) ||
-      normalizeString(group.codexDirectModel);
+      trimmedString(group.selectedModel) ||
+      trimmedString(group.codexDirectModel);
     firstSavedSelection ||= selected;
     firstMigratedRow ||= rows.find((row) => row.model)?.model || "";
 
@@ -601,7 +634,7 @@ function normalizeAndCollapseModelProviderGroups(
     }
   }
   if (migrateStoredGroups) {
-    const lastUsedEntryId = getStringPref(LAST_USED_MODEL_ENTRY_ID_PREF_KEY);
+    const lastUsedEntryId = readStringPref(LAST_USED_MODEL_ENTRY_ID_PREF_KEY);
     const selectedRow = directGroup?.models.find(
       (row) =>
         row.model.toLowerCase() === selectedModel.toLowerCase() &&
@@ -618,7 +651,7 @@ function normalizeAndCollapseModelProviderGroups(
     if (!hasSelectableModelEntryId(groups, migratedEntryId)) {
       migratedEntryId = getFirstSelectableModelEntryId(groups);
     }
-    setPref(LAST_USED_MODEL_ENTRY_ID_PREF_KEY, migratedEntryId);
+    writePref(LAST_USED_MODEL_ENTRY_ID_PREF_KEY, migratedEntryId);
   }
   return groups;
 }
@@ -638,7 +671,7 @@ function normalizeGroupModel(
     providerProtocol?: unknown;
     profileOverride?: unknown;
   };
-  const modelName = normalizeString(rawModel.model);
+  const modelName = trimmedString(rawModel.model);
   const advanced = normalizeAdvancedModelConfig(
     {
       temperature: Number(rawModel.temperature),
@@ -667,19 +700,28 @@ function normalizeGroupModel(
   };
 }
 
-function resolveRuntimeProviderProtocol(
-  group: ModelProviderGroup,
-  modelEntry?: ModelProviderModel,
+/**
+ * The request format a model is called with: the user's choice for the model,
+ * then for the provider, then what the provider says the model needs, then the
+ * provider's own default.
+ */
+export function resolveModelProtocol(
+  group: StandardModelProviderGroup,
+  listing: Pick<ProviderModelListing, "protocol" | "row">,
 ): ProviderProtocol {
+  const chosen =
+    (listing.row as ModelProviderModel | undefined)?.providerProtocol ||
+    group.protocolOverride ||
+    listing.protocol;
   const authMode = normalizeProviderAuthMode(group.authMode);
   const presetId = resolveProviderPresetId(group);
   const fallback =
     presetId === "customized"
       ? undefined
       : getProviderPreset(presetId).defaultProtocol;
-  if (modelEntry?.providerProtocol) {
+  if (chosen) {
     return normalizeProviderProtocolForAuthMode({
-      protocol: modelEntry.providerProtocol,
+      protocol: chosen,
       authMode,
       apiBase: group.apiBase,
       ...(fallback ? { fallback } : {}),
@@ -729,8 +771,8 @@ function parseStoredModelProviderGroups(raw: string): ModelProviderGroup[] {
 }
 
 function storeModelProviderGroups(groups: ModelProviderGroup[]): void {
-  setPref(MODEL_PROVIDER_GROUPS_PREF_KEY, JSON.stringify(groups));
-  setPref(
+  writePref(MODEL_PROVIDER_GROUPS_PREF_KEY, JSON.stringify(groups));
+  writePref(
     MODEL_PROVIDER_GROUPS_MIGRATION_VERSION_PREF_KEY,
     MODEL_PROVIDER_GROUPS_MIGRATION_VERSION,
   );
@@ -752,30 +794,30 @@ function resolveLegacyModelSlot(
   const modelName =
     key === "primary"
       ? (
-          getStringPref(`model${suffix}`) ||
-          getStringPref("model") ||
+          readStringPref(`model${suffix}`) ||
+          readStringPref("model") ||
           "gpt-4o-mini"
         ).trim()
-      : getStringPref(`model${suffix}`).trim();
+      : readStringPref(`model${suffix}`).trim();
   const apiBase =
     key === "primary"
       ? normalizeApiBase(
-          getStringPref(`apiBase${suffix}`) || getStringPref("apiBase") || "",
+          readStringPref(`apiBase${suffix}`) || readStringPref("apiBase") || "",
         )
-      : normalizeApiBase(getStringPref(`apiBase${suffix}`));
+      : normalizeApiBase(readStringPref(`apiBase${suffix}`));
   const apiKey =
     key === "primary"
       ? (
-          getStringPref(`apiKey${suffix}`) ||
-          getStringPref("apiKey") ||
+          readStringPref(`apiKey${suffix}`) ||
+          readStringPref("apiKey") ||
           ""
         ).trim()
-      : getStringPref(`apiKey${suffix}`).trim();
+      : readStringPref(`apiKey${suffix}`).trim();
   const temperature = normalizeTemperature(
-    getStringPref(`temperature${suffix}`) || `${DEFAULT_TEMPERATURE}`,
+    readStringPref(`temperature${suffix}`) || `${DEFAULT_TEMPERATURE}`,
   );
   const inputTokenCap = normalizeOptionalInputTokenCap(
-    getStringPref(`inputTokenCap${suffix}`),
+    readStringPref(`inputTokenCap${suffix}`),
   );
 
   if (!apiBase && !apiKey && !modelName) return null;
@@ -847,7 +889,7 @@ function migrateLegacyModelProviderGroups(): ModelProviderGroup[] {
     "maxTokensSecondary",
     "maxTokensTertiary",
     "maxTokensQuaternary",
-  ].some((key) => Boolean(getStringPref(key)));
+  ].some((key) => Boolean(readStringPref(key)));
   const legacySlots = (
     ["primary", "secondary", "tertiary", "quaternary"] as LegacyModelSlotKey[]
   )
@@ -856,10 +898,10 @@ function migrateLegacyModelProviderGroups(): ModelProviderGroup[] {
   const migration = buildModelProviderGroupsFromLegacySlots(legacySlots);
   storeModelProviderGroups(migration.groups);
   if (hadLegacyOutputTokenSetting) {
-    setPref(OUTPUT_TOKEN_AUTO_MIGRATION_NOTICE_PREF_KEY, true);
+    writePref(OUTPUT_TOKEN_AUTO_MIGRATION_NOTICE_PREF_KEY, true);
   }
 
-  const legacyLastUsedProfile = getStringPref(
+  const legacyLastUsedProfile = readStringPref(
     LEGACY_LAST_MODEL_PROFILE_PREF_KEY,
   )
     .trim()
@@ -869,7 +911,7 @@ function migrateLegacyModelProviderGroups(): ModelProviderGroup[] {
     legacyLastUsedProfile in migration.legacyToEntryId &&
     migration.legacyToEntryId[legacyLastUsedProfile as LegacyModelSlotKey]
   ) {
-    setPref(
+    writePref(
       LAST_USED_MODEL_ENTRY_ID_PREF_KEY,
       migration.legacyToEntryId[legacyLastUsedProfile as LegacyModelSlotKey],
     );
@@ -879,12 +921,12 @@ function migrateLegacyModelProviderGroups(): ModelProviderGroup[] {
 }
 
 function ensureModelProviderGroups(): ModelProviderGroup[] {
-  const raw = getStringPref(MODEL_PROVIDER_GROUPS_PREF_KEY);
+  const raw = readStringPref(MODEL_PROVIDER_GROUPS_PREF_KEY);
   if (raw.trim()) {
     const parsed = parseStoredModelProviderGroups(raw);
     if (getMigrationVersion() < MODEL_PROVIDER_GROUPS_MIGRATION_VERSION) {
       storeModelProviderGroups(parsed);
-      setPref(OUTPUT_TOKEN_AUTO_MIGRATION_NOTICE_PREF_KEY, true);
+      writePref(OUTPUT_TOKEN_AUTO_MIGRATION_NOTICE_PREF_KEY, true);
     }
     return parsed;
   }
@@ -894,8 +936,61 @@ function ensureModelProviderGroups(): ModelProviderGroup[] {
   return migrateLegacyModelProviderGroups();
 }
 
+/** Deep copy of plain JSON-shaped data (groups and runtime entries). */
+function clonePlainData<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((entry) => clonePlainData(entry)) as T;
+  }
+  if (value && typeof value === "object") {
+    const copy: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value)) {
+      copy[key] = clonePlainData(entry);
+    }
+    return copy as T;
+  }
+  return value;
+}
+
+// One click in a chat panel reads the provider groups 15-25 times. Parsing
+// and normalizing the stored JSON each time showed up in click latency, so
+// reads reuse the last result while the stored value and its migration
+// version are unchanged. Callers get their own copy and may mutate it.
+let cachedGroupsKey: string | null = null;
+let cachedGroups: ModelProviderGroup[] = [];
+
+function readModelProviderGroupsCacheKey(): string | null {
+  // Only a migrated, non-empty value is a pure function of the stored
+  // string; the legacy and pre-migration paths write prefs and stay uncached.
+  if (getMigrationVersion() < MODEL_PROVIDER_GROUPS_MIGRATION_VERSION) {
+    return null;
+  }
+  const raw = readStringPref(MODEL_PROVIDER_GROUPS_PREF_KEY);
+  return raw.trim() ? raw : null;
+}
+
+function readModelProviderGroupsShared(): {
+  key: string | null;
+  groups: ModelProviderGroup[];
+} {
+  const key = readModelProviderGroupsCacheKey();
+  if (key !== null && key === cachedGroupsKey) {
+    return { key, groups: cachedGroups };
+  }
+  const groups = ensureModelProviderGroups();
+  // Migration may have rewritten the stored value; key on what is stored now.
+  const storedKey = readModelProviderGroupsCacheKey();
+  if (storedKey !== null) {
+    cachedGroupsKey = storedKey;
+    cachedGroups = clonePlainData(groups);
+  } else {
+    cachedGroupsKey = null;
+    cachedGroups = [];
+  }
+  return { key: storedKey, groups };
+}
+
 export function getModelProviderGroups(): ModelProviderGroup[] {
-  return ensureModelProviderGroups();
+  return clonePlainData(readModelProviderGroupsShared().groups);
 }
 
 /** Consume the one-time notice emitted after resetting stored caps to Auto. */
@@ -905,12 +1000,43 @@ export function consumeOutputTokenAutoMigrationNotice(): boolean {
       prefKey(OUTPUT_TOKEN_AUTO_MIGRATION_NOTICE_PREF_KEY),
       true,
     ) === true;
-  if (pending) setPref(OUTPUT_TOKEN_AUTO_MIGRATION_NOTICE_PREF_KEY, false);
+  if (pending) writePref(OUTPUT_TOKEN_AUTO_MIGRATION_NOTICE_PREF_KEY, false);
   return pending;
 }
 
-export function setModelProviderGroups(groups: ModelProviderGroup[]): void {
+export function setModelProviderGroups(
+  groups: ModelProviderGroup[],
+  options: {
+    /**
+     * False saves now and leaves the notification to a later
+     * notifyModelProviderGroupsChanged() (settings text fields coalesce
+     * keystrokes this way).
+     */
+    notify?: boolean;
+  } = {},
+): void {
   storeModelProviderGroups(normalizeModelProviderGroups(groups));
+  if (options.notify !== false) notifyModelProviderGroupsChanged();
+}
+
+/** Moves a provider before another one, or to the end. Settings, the picker
+ * and the first provider's default model all follow this one order. */
+export function moveModelProviderGroup(
+  id: string,
+  beforeId: string | null,
+): void {
+  const groups = getModelProviderGroups();
+  const from = groups.findIndex((group) => group.id === id);
+  if (from < 0 || id === beforeId) return;
+  const [moved] = groups.splice(from, 1);
+  const to = beforeId
+    ? groups.findIndex((group) => group.id === beforeId)
+    : groups.length;
+  groups.splice(to < 0 ? groups.length : to, 0, moved);
+  setModelProviderGroups(groups);
+}
+
+export function notifyModelProviderGroupsChanged(): void {
   for (const listener of modelProviderGroupListeners) listener();
 }
 
@@ -919,47 +1045,40 @@ export function subscribeModelProviderGroups(listener: () => void): () => void {
   return () => modelProviderGroupListeners.delete(listener);
 }
 
-// The `apiBase` field is repurposed as a local "Codex CLI Path" under
-// `codex_app_server`. When toggling between that mode and the others, drop
-// the stored value if it doesn't fit the new role so the user never sees a
-// stale URL under the path label, or a Windows path under the API URL label.
-export function migrateApiBaseForAuthModeChange(
-  previousAuthMode: ModelProviderAuthMode,
-  nextAuthMode: ModelProviderAuthMode,
-  apiBase: string,
-): string {
-  if (nextAuthMode === "codex_auth") return CODEX_DIRECT_RESPONSES_URL;
-  if (previousAuthMode === "codex_auth") {
-    return "";
-  }
-  const trimmed = apiBase.trim();
-  if (!trimmed) return apiBase;
-  const looksLikeUrl = /^https?:\/\//i.test(trimmed);
-  if (
-    nextAuthMode === "codex_app_server" &&
-    previousAuthMode !== "codex_app_server" &&
-    looksLikeUrl
-  ) {
-    return "";
-  }
-  if (
-    previousAuthMode === "codex_app_server" &&
-    nextAuthMode !== "codex_app_server" &&
-    !looksLikeUrl
-  ) {
-    return "";
-  }
-  return apiBase;
-}
+export type NewProviderKind = ProviderPresetId | "webchat" | "codex_auth";
 
-export function createEmptyProviderGroup(): ModelProviderGroup {
+/** A provider as the user adds it, before its key or sign-in. */
+export function createProviderGroup(kind: NewProviderKind): ModelProviderGroup {
+  const id = createId("provider");
+  if (kind === "webchat") {
+    return {
+      id,
+      authMode: "webchat",
+      providerProtocol: "web_sync",
+      models: WEBCHAT_TARGETS.map(({ modelName }) =>
+        createWebChatTargetRow(modelName),
+      ),
+    };
+  }
+  if (kind === "codex_auth") {
+    return {
+      id,
+      apiBase: CODEX_DIRECT_RESPONSES_URL,
+      apiKey: "",
+      authMode: "codex_auth",
+      providerProtocol: "codex_responses",
+      models: [],
+    };
+  }
+  const preset = kind === "customized" ? null : getProviderPreset(kind);
   return {
-    id: createId("provider"),
-    apiBase: "",
+    id,
+    apiBase: preset?.defaultApiBase || "",
     apiKey: "",
-    authMode: "api_key",
-    providerProtocol: "openai_chat_compat",
+    authMode: kind === "copilot" ? "copilot_auth" : "api_key",
+    providerProtocol: preset?.defaultProtocol || "openai_chat_compat",
     models: [],
+    ...(kind === "copilot" ? {} : { presetIdOverride: kind }),
   };
 }
 
@@ -986,125 +1105,304 @@ export function createWebChatTargetRow(
   return { id: createId("model"), model: model.trim() };
 }
 
+let cachedRuntimeEntriesGroupsKey: string | null = null;
+let cachedRuntimeEntriesCodexSnapshot: unknown = null;
+let cachedRuntimeEntriesCatalogRevision = -1;
+let cachedRuntimeEntries: RuntimeModelEntry[] = [];
+
+/**
+ * The models of every provider, hidden ones left out. The entries are shared
+ * between callers, which must not change them: there can be a thousand, and
+ * the chat reads them often.
+ */
 export function getRuntimeModelEntries(): RuntimeModelEntry[] {
-  const groups = getModelProviderGroups();
-  const entries: RuntimeModelEntry[] = [];
+  return [...readRuntimeModelEntriesShared()];
+}
 
-  for (const [groupIndex, group] of groups.entries()) {
-    const authMode = normalizeProviderAuthMode(group.authMode);
-    if (group.authMode === "codex_auth") {
-      const snapshot = getCodexDirectCatalogSnapshot();
-      for (const row of group.models) {
-        const modelName = row.model.trim();
-        if (!modelName) continue;
-        const catalogModel =
-          snapshot.status === "ready"
-            ? snapshot.models.find(
-                (model) =>
-                  model.model.toLowerCase() === modelName.toLowerCase(),
-              )
-            : undefined;
-        entries.push({
-          entryId: row.id,
-          groupId: group.id,
-          model: modelName,
-          apiBase: CODEX_DIRECT_RESPONSES_URL,
-          apiKey: "",
-          authMode: "codex_auth",
-          providerProtocol: "codex_responses",
-          providerLabel: "Codex Direct (Legacy)",
-          providerOrder: groupIndex,
-          displayModelLabel: catalogModel?.displayName || modelName,
-          paperRegistry: false,
-          directWebPdf: false,
-          advanced: normalizeAdvancedModelConfig(undefined, authMode),
-          catalogAvailability:
-            snapshot.status !== "ready"
-              ? "unverified"
-              : catalogModel
-                ? "available"
-                : "saved-unavailable",
-        });
-      }
-      continue;
-    }
-    if (group.authMode === "webchat") {
-      const providerLabel = `${deriveProviderLabel("", groupIndex + 1)} (web)`;
-      for (const modelEntry of group.models) {
-        const modelName = modelEntry.model.trim();
-        if (!modelName) continue;
-        entries.push({
-          entryId: modelEntry.id,
-          groupId: group.id,
-          model: modelName,
-          apiBase: "",
-          apiKey: "",
-          authMode: "webchat",
-          providerProtocol: "web_sync",
-          providerLabel,
-          providerOrder: groupIndex,
-          displayModelLabel: `web/${modelName}`,
-          paperRegistry: false,
-          directWebPdf: false,
-        });
-      }
-      continue;
-    }
-    const presetId = resolveProviderPresetId(group);
-    const baseProviderLabel =
-      presetId === "customized"
-        ? deriveProviderLabel(group.apiBase, groupIndex + 1)
-        : getProviderPreset(presetId).label;
-    const providerLabel =
-      authMode === "codex_app_server"
-        ? `${baseProviderLabel} (app server)`
-        : authMode === "copilot_auth"
-          ? `${baseProviderLabel} (copilot auth)`
-          : baseProviderLabel;
-    const normalizedCounts = new Map<string, number>();
-    for (const modelEntry of group.models) {
-      const modelName = modelEntry.model.trim();
-      if (!modelName) continue;
-      const normalizedModel = modelName.toLowerCase();
-      const duplicateCount = (normalizedCounts.get(normalizedModel) || 0) + 1;
-      normalizedCounts.set(normalizedModel, duplicateCount);
-      const baseModelLabel =
-        authMode === "codex_app_server"
-          ? `codex-app/${modelName}`
-          : authMode === "copilot_auth"
-            ? `copilot/${modelName}`
-            : modelName;
-      const providerProtocol = resolveRuntimeProviderProtocol(
-        group,
-        modelEntry,
-      );
-      entries.push({
-        entryId: modelEntry.id,
-        groupId: group.id,
-        model: modelName,
-        apiBase: normalizeApiBase(group.apiBase),
-        apiKey: group.apiKey.trim(),
-        authMode: group.authMode,
-        providerProtocol,
-        providerLabel,
-        providerOrder: groupIndex,
-        displayModelLabel:
-          duplicateCount > 1
-            ? `${baseModelLabel} #${duplicateCount}`
-            : baseModelLabel,
-        paperRegistry: group.paperRegistry === true,
-        directWebPdf: group.directWebPdf === true,
-        advanced: normalizeAdvancedModelConfig(modelEntry),
-      });
-    }
-
-    // Live catalog models are deliberately NOT surfaced here.  The runtime
-    // list only contains models the user pinned in preferences; the catalog
-    // feeds capability resolution (limits, reasoning) and the preferences
-    // model picker instead.
+function readRuntimeModelEntriesShared(): readonly RuntimeModelEntry[] {
+  const { key, groups } = readModelProviderGroupsShared();
+  // Codex Direct rows read the live catalog snapshot, which is replaced (never
+  // mutated) when it changes, so its identity is part of the cache key.
+  const codexSnapshot = getCodexDirectCatalogSnapshot();
+  const catalogRevision = getModelCatalogRevision();
+  if (
+    key !== null &&
+    key === cachedRuntimeEntriesGroupsKey &&
+    codexSnapshot === cachedRuntimeEntriesCodexSnapshot &&
+    catalogRevision === cachedRuntimeEntriesCatalogRevision
+  ) {
+    return cachedRuntimeEntries;
   }
-
+  const entries = groups.flatMap((group, index) =>
+    listProviderModels(group)
+      .filter((model) => isModelShown(group, model.id))
+      // Never share nested objects with the cached groups.
+      .map((model) =>
+        clonePlainData(buildRuntimeModelEntry(group, index, model)),
+      ),
+  );
+  cachedRuntimeEntriesGroupsKey = key;
+  cachedRuntimeEntriesCodexSnapshot = codexSnapshot;
+  cachedRuntimeEntriesCatalogRevision = catalogRevision;
+  cachedRuntimeEntries = key !== null ? entries : [];
   return entries;
+}
+
+const CATALOG_ENTRY_SEPARATOR = "::model::";
+
+/**
+ * The id of a model the user never added in Settings. It holds the model's
+ * name, so a chat that stored it finds its model before the provider's list
+ * has loaded, and after the provider stops listing the model.
+ */
+export function catalogModelEntryId(groupId: string, model: string): string {
+  return `${groupId}${CATALOG_ENTRY_SEPARATOR}${model}`;
+}
+
+/** One model of a provider: a row from Settings, a model it lists, or both. */
+export type ProviderModelListing = {
+  id: string;
+  /** The provider's own name for the model, when it gives a distinct one. */
+  displayName?: string;
+  /** The request format the provider says this model needs. */
+  protocol?: ProviderProtocol;
+  row?: ModelProviderModel | CodexDirectModelRow | WebChatTargetRow;
+  /** 2 for the second Settings row of one model, and so on. */
+  copy: number;
+};
+
+function readProviderCatalog(
+  group: ModelProviderGroup,
+): Array<Omit<DiscoveredModel, "source">> {
+  if (group.authMode === "codex_auth") {
+    return getCodexDirectCatalogSnapshot().models.map((model) => ({
+      id: model.model,
+      displayName: model.displayName,
+    }));
+  }
+  if (group.authMode === "webchat" || group.authMode === "codex_app_server") {
+    return [];
+  }
+  const models = [...readCatalogModels(buildProviderCatalogIdentity(group))];
+  // Newest first where the provider dates its models, else its own order.
+  if (models.every((model) => (model.created || 0) > 0)) {
+    models.sort((left, right) => right.created! - left.created!);
+  }
+  return models;
+}
+
+/**
+ * Every model of a provider, once each: Settings rows the provider does not
+ * list come first, then its list, with a Settings row standing in for the
+ * model it names.
+ */
+export function listProviderModels(
+  group: ModelProviderGroup,
+): ProviderModelListing[] {
+  const rowsByModel = new Map<string, ProviderModelListing[]>();
+  for (const row of group.models) {
+    const id = row.model.trim();
+    if (!id) continue;
+    const rows = rowsByModel.get(id.toLowerCase()) || [];
+    rows.push({ id, row, copy: rows.length + 1 });
+    rowsByModel.set(id.toLowerCase(), rows);
+  }
+  const catalog = readProviderCatalog(group);
+  const nameCounts = new Map<string, number>();
+  for (const { displayName } of catalog) {
+    if (displayName) {
+      nameCounts.set(displayName, (nameCounts.get(displayName) || 0) + 1);
+    }
+  }
+  const listed = catalog.flatMap((model): ProviderModelListing[] => {
+    const displayName =
+      model.displayName && nameCounts.get(model.displayName) === 1
+        ? model.displayName
+        : undefined;
+    const rows = rowsByModel.get(model.id.toLowerCase());
+    rowsByModel.delete(model.id.toLowerCase());
+    return (rows || [{ id: model.id, copy: 1 }]).map((listing) => ({
+      ...listing,
+      ...(displayName ? { displayName } : {}),
+      ...(model.protocol ? { protocol: model.protocol } : {}),
+    }));
+  });
+  return [...Array.from(rowsByModel.values()).flat(), ...listed];
+}
+
+const makerVisibilityKey = (maker: string) => `maker:${maker}`;
+const modelVisibilityKey = (model: string) =>
+  `model:${model.trim().toLowerCase()}`;
+
+/** Whether the model picker shows the model. */
+export function isModelShown(
+  group: ModelProviderGroup,
+  model: string,
+): boolean {
+  if (group.authMode === "webchat") return true;
+  const choices = group.modelVisibility;
+  if (!choices) return true;
+  return (
+    choices[modelVisibilityKey(model)] ??
+    choices[makerVisibilityKey(recognizeModelMaker(model).maker)] ??
+    true
+  );
+}
+
+/** Show or hide one model. */
+export function setModelShown(
+  group: StandardModelProviderGroup | CodexDirectProviderGroup,
+  model: string,
+  shown: boolean,
+): void {
+  const choices = { ...group.modelVisibility };
+  delete choices[modelVisibilityKey(model)];
+  group.modelVisibility = choices;
+  if (isModelShown(group, model) !== shown) {
+    choices[modelVisibilityKey(model)] = shown;
+  }
+}
+
+/** Show or hide every model of one maker, those listed later included. */
+export function setMakerShown(
+  group: StandardModelProviderGroup | CodexDirectProviderGroup,
+  maker: string,
+  shown: boolean,
+): void {
+  const choices = { ...group.modelVisibility };
+  for (const key of Object.keys(choices)) {
+    if (
+      key.startsWith("model:") &&
+      recognizeModelMaker(key.slice("model:".length)).maker === maker
+    ) {
+      delete choices[key];
+    }
+  }
+  if (shown) delete choices[makerVisibilityKey(maker)];
+  else choices[makerVisibilityKey(maker)] = false;
+  group.modelVisibility = choices;
+}
+
+/**
+ * Models by maker, when they come from more than one known maker; else null.
+ * The largest maker comes first and the unrecognized models come last.
+ */
+export function groupByMaker<T>(
+  models: readonly T[],
+  modelId: (model: T) => string,
+): Array<{ maker: string; models: T[] }> | null {
+  const groups = new Map<string, T[]>();
+  for (const model of models) {
+    const { maker } = recognizeModelMaker(modelId(model));
+    const group = groups.get(maker);
+    if (group) group.push(model);
+    else groups.set(maker, [model]);
+  }
+  const known = groups.size - (groups.has(MODEL_MAKERS.other) ? 1 : 0);
+  if (known < 2) return null;
+  const isOther = (maker: string) => Number(maker === MODEL_MAKERS.other);
+  // By the model's own name, highest version first, whatever tier or owner
+  // stands before it. The plain "org/model" leads its "Pro/org/model" twin.
+  const ownName = (id: string) => id.slice(id.lastIndexOf("/") + 1);
+  return Array.from(groups, ([maker, models]) => ({
+    maker,
+    models: models.sort(
+      (left, right) =>
+        ownName(modelId(right)).localeCompare(ownName(modelId(left)), "en", {
+          numeric: true,
+          sensitivity: "base",
+        }) || modelId(left).length - modelId(right).length,
+    ),
+  })).sort(
+    (left, right) =>
+      isOther(left.maker) - isOther(right.maker) ||
+      right.models.length - left.models.length ||
+      left.maker.localeCompare(right.maker),
+  );
+}
+
+/** A provider's name as the picker and Settings show it. */
+export function getProviderGroupLabel(
+  group: ModelProviderGroup,
+  groupIndex: number,
+): string {
+  if (group.authMode === "codex_auth") return "Codex Direct (Legacy)";
+  if (group.authMode === "webchat") {
+    return "WebChat";
+  }
+  const presetId = resolveProviderPresetId(group);
+  const label =
+    presetId === "customized"
+      ? deriveProviderLabel(group.apiBase, groupIndex + 1)
+      : getProviderPreset(presetId).label;
+  if (group.authMode === "codex_app_server") return `${label} (app server)`;
+  if (group.authMode === "copilot_auth") return `${label} (copilot auth)`;
+  return label;
+}
+
+function buildRuntimeModelEntry(
+  group: ModelProviderGroup,
+  groupIndex: number,
+  listing: ProviderModelListing,
+): RuntimeModelEntry {
+  const model = listing.id;
+  const base = {
+    entryId: listing.row?.id || catalogModelEntryId(group.id, model),
+    groupId: group.id,
+    paperRegistry: "paperRegistry" in group && group.paperRegistry === true,
+    directWebPdf: "directWebPdf" in group && group.directWebPdf === true,
+    model,
+    providerLabel: getProviderGroupLabel(group, groupIndex),
+    providerOrder: groupIndex,
+    saved: Boolean(listing.row),
+  };
+  if (group.authMode === "webchat") {
+    return {
+      ...base,
+      apiBase: "",
+      apiKey: "",
+      authMode: "webchat",
+      providerProtocol: "web_sync",
+      displayModelLabel: `web/${model}`,
+    };
+  }
+  if (group.authMode === "codex_auth") {
+    const snapshot = getCodexDirectCatalogSnapshot();
+    const listed = snapshot.models.some(
+      (entry) => entry.model.toLowerCase() === model.toLowerCase(),
+    );
+    return {
+      ...base,
+      apiBase: CODEX_DIRECT_RESPONSES_URL,
+      apiKey: "",
+      authMode: "codex_auth",
+      providerProtocol: "codex_responses",
+      displayModelLabel: listing.displayName || model,
+      advanced: normalizeAdvancedModelConfig(undefined, group.authMode),
+      catalogAvailability:
+        snapshot.status !== "ready"
+          ? "unverified"
+          : listed
+            ? "available"
+            : "saved-unavailable",
+    };
+  }
+  const row = listing.row as ModelProviderModel | undefined;
+  const label =
+    group.authMode === "codex_app_server"
+      ? `codex-app/${model}`
+      : group.authMode === "copilot_auth"
+        ? `copilot/${model}`
+        : listing.displayName || model;
+  return {
+    ...base,
+    apiBase: normalizeApiBase(group.apiBase),
+    apiKey: group.apiKey.trim(),
+    authMode: group.authMode,
+    providerProtocol: resolveModelProtocol(group, listing),
+    displayModelLabel: listing.copy > 1 ? `${label} #${listing.copy}` : label,
+    advanced: normalizeAdvancedModelConfig(row),
+  };
 }
 
 /**
@@ -1119,40 +1417,209 @@ export function buildProviderCatalogIdentity(
     provider: presetId === "customized" ? undefined : presetId,
     model: "",
     apiBase: group.apiBase,
-    protocol: group.providerProtocol,
+    protocol:
+      (presetId === "customized" &&
+        group.authMode === "api_key" &&
+        group.protocolOverride) ||
+      group.providerProtocol,
     authMode: group.authMode,
     apiKey: group.apiKey,
     scope: group.id,
   };
 }
 
-/** Refresh live /models catalogs for all configured API-key provider groups. */
+/** Refreshes the model list of every provider that can be asked for one. */
 export async function refreshConfiguredProviderModelCatalogs(options?: {
   force?: boolean;
   timeoutMs?: number;
 }): Promise<void> {
-  const groups = getModelProviderGroups();
-  await refreshConfiguredModelCatalogs(
-    groups
-      // Copilot and codex tokens need dedicated exchanges and webchat has no
-      // HTTP catalog; the generic /models fetch would fail (or 401-spam) them.
-      .filter((group) => !CATALOG_EXCLUDED_AUTH_MODES.has(group.authMode))
-      .map((group) => buildProviderCatalogIdentity(group)),
-    options,
+  await Promise.allSettled(
+    getModelProviderGroups().map((group) =>
+      refreshProviderModelCatalog(group, options),
+    ),
   );
+}
+
+/** Refreshes one provider's model list, however it hands it out. */
+export async function refreshProviderModelCatalog(
+  group: ModelProviderGroup,
+  options?: { force?: boolean; timeoutMs?: number },
+): Promise<void> {
+  if (!canListProviderModels(group)) return;
+  if (group.authMode === "codex_auth") {
+    await loadCodexDirectCatalog(options);
+    return;
+  }
+  const identity = buildProviderCatalogIdentity(group);
+  if (group.authMode !== "copilot_auth") {
+    await refreshModelCatalog(identity, options);
+    return;
+  }
+  await refreshModelCatalog(identity, {
+    ...options,
+    load: async () => {
+      const { fetchCopilotModelList } = await import("./llmClient");
+      const models = await fetchCopilotModelList({ githubToken: group.apiKey });
+      return models.map(({ id, name, protocol }) => ({
+        id,
+        displayName: name,
+        ...(protocol ? { protocol } : {}),
+        source: "live" as const,
+      }));
+    },
+  });
+}
+
+/** Whether the provider hands out a model list, and has the key for it. */
+export function canListProviderModels(group: ModelProviderGroup): boolean {
+  switch (group.authMode) {
+    case "webchat":
+    case "codex_app_server":
+      return false;
+    case "codex_auth":
+      return true;
+    case "copilot_auth":
+      return group.apiKey.trim().startsWith("ghu_");
+    default:
+      return (
+        Boolean(group.apiKey.trim()) ||
+        !providerPresetCatalogRequiresApiKey(resolveProviderPresetId(group))
+      );
+  }
 }
 
 export function getModelEntryById(
   entryId: string | undefined | null,
 ): RuntimeModelEntry | null {
-  const normalizedId = normalizeString(entryId);
+  const normalizedId = trimmedString(entryId);
   if (!normalizedId) return null;
+  const listed = readRuntimeModelEntriesShared().find(
+    (entry) => entry.entryId === normalizedId,
+  );
+  if (listed) return listed;
+  // A hidden model, or one the provider does not list (yet, or any more),
+  // still answers in the chats that use it.
+  const { groups } = readModelProviderGroupsShared();
+  for (const [index, group] of groups.entries()) {
+    const prefix = catalogModelEntryId(group.id, "");
+    const namedModel =
+      normalizedId.startsWith(prefix) &&
+      group.authMode !== "webchat" &&
+      normalizedId.slice(prefix.length);
+    const row = group.models.find(
+      (row) =>
+        Boolean(row.model.trim()) &&
+        (row.id === normalizedId ||
+          row.model.trim().toLowerCase() === (namedModel || "").toLowerCase()),
+    );
+    const model = row?.model.trim() || namedModel;
+    if (!model) continue;
+    const listing = listProviderModels(group).find(
+      (listing) => listing.id === model,
+    );
+    return clonePlainData(
+      buildRuntimeModelEntry(group, index, {
+        ...listing,
+        id: model,
+        copy: 1,
+        ...(row ? { row } : {}),
+      }),
+    );
+  }
+  return null;
+}
+
+/** The model a chat starts with before the user picks one. */
+export function getDefaultModelEntry(
+  suits: (entry: RuntimeModelEntry) => boolean = () => true,
+): RuntimeModelEntry | null {
+  // The first provider's own row, if the user added one, before the first
+  // model that provider happens to list.
+  const entries = readRuntimeModelEntriesShared().filter(suits);
   return (
-    getRuntimeModelEntries().find((entry) => entry.entryId === normalizedId) ||
+    entries.find(
+      (entry) => entry.saved && entry.groupId === entries[0].groupId,
+    ) ||
+    entries[0] ||
     null
   );
 }
 
+export function getDefaultProviderGroup(): ModelProviderGroup | null {
+  const groups = getModelProviderGroups();
+  return groups[0] || null;
+}
+
+export function getFirstSelectableModelEntryId(
+  groups: readonly ModelProviderGroup[],
+): string {
+  for (const group of groups) {
+    const entry = group.models.find((model) => model.model.trim());
+    if (entry) return entry.id;
+  }
+  return "";
+}
+
+export function getLastUsedModelEntryId(): string {
+  return readStringPref(LAST_USED_MODEL_ENTRY_ID_PREF_KEY).trim();
+}
+
+export function setLastUsedModelEntryId(entryId: string): void {
+  writePref(LAST_USED_MODEL_ENTRY_ID_PREF_KEY, entryId.trim());
+}
+
+/** Why the picker has no API model to show. */
+export function explainMissingModels(): "no_key" | "loading" | "failed" {
+  const { groups } = readModelProviderGroupsShared();
+  const reachable = groups.filter(canListProviderModels);
+  if (!reachable.length) return "no_key";
+  return reachable.some((group) =>
+    group.authMode === "codex_auth"
+      ? getCodexDirectCatalogSnapshot().status === "loading"
+      : !getModelCatalogStatus(buildProviderCatalogIdentity(group)),
+  )
+    ? "loading"
+    : "failed";
+}
+
+function readRecentModelEntryIds(): string[] {
+  try {
+    const ids = JSON.parse(readStringPref(RECENT_MODEL_ENTRY_IDS_PREF_KEY));
+    return Array.isArray(ids)
+      ? ids.filter((id): id is string => typeof id === "string")
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * The models picked last, latest first. Before the first picks fill it, it is
+ * topped up with the models the user added in Settings.
+ */
+export function getRecentModelEntryIds(selectedEntryId = ""): string[] {
+  const entries = readRuntimeModelEntriesShared();
+  const listed = new Set(entries.map((entry) => entry.entryId));
+  const picked = readRecentModelEntryIds();
+  if (selectedEntryId && !picked.includes(selectedEntryId))
+    picked.unshift(selectedEntryId);
+  const added = entries
+    .filter((entry) => entry.saved && entry.authMode !== "webchat")
+    .map((entry) => entry.entryId);
+  return Array.from(new Set([...picked, ...added]))
+    .filter((id) => listed.has(id))
+    .slice(0, RECENT_MODEL_COUNT);
+}
+
+/** Also keeps the model it replaces, which may never have been picked. */
+export function noteRecentModelEntry(entryId: string, replaced = ""): void {
+  const ids = Array.from(
+    new Set([entryId, replaced, ...readRecentModelEntryIds()]),
+  )
+    .filter(Boolean)
+    .slice(0, RECENT_MODEL_COUNT);
+  writePref(RECENT_MODEL_ENTRY_IDS_PREF_KEY, JSON.stringify(ids));
+}
 export type ModelRouteCapabilities = {
   paperRegistry: boolean;
   directWebPdf: boolean;
@@ -1187,13 +1654,13 @@ export function resolveConfiguredModelCapabilities(params: {
     // conversation, and never infer a route from the model name alone.
     return { paperRegistry: false, directWebPdf: false };
   }
-  const entryId = normalizeString(params.entryId);
+  const entryId = params.entryId?.trim();
   if (entryId) {
     const entry = entries.find((candidate) => candidate.entryId === entryId);
     if (entry) return getRuntimeModelCapabilities(entry);
   }
 
-  const model = normalizeString(params.model);
+  const model = params.model?.trim();
   if (!model) return { paperRegistry: false, directWebPdf: false };
   const apiBase = params.apiBase ? normalizeApiBase(params.apiBase) : "";
   const matches = entries.filter(
@@ -1221,43 +1688,3 @@ export function resolveConfiguredModelCapabilities(params: {
   return { paperRegistry: false, directWebPdf: false };
 }
 
-export function getDefaultModelEntry(): RuntimeModelEntry | null {
-  const entries = getRuntimeModelEntries();
-  return entries[0] || null;
-}
-
-export function getDefaultProviderGroup(): ModelProviderGroup | null {
-  const groups = getModelProviderGroups();
-  return groups[0] || null;
-}
-
-export function getFirstSelectableModelEntryId(
-  groups: readonly ModelProviderGroup[],
-): string {
-  for (const group of groups) {
-    const entry = group.models.find((model) => model.model.trim());
-    if (entry) return entry.id;
-  }
-  return "";
-}
-
-export function getLastUsedModelEntryId(): string {
-  return getStringPref(LAST_USED_MODEL_ENTRY_ID_PREF_KEY).trim();
-}
-
-export function setLastUsedModelEntryId(entryId: string): void {
-  setPref(LAST_USED_MODEL_ENTRY_ID_PREF_KEY, entryId.trim());
-}
-
-export function getCodexDirectProviderGroup(): CodexDirectProviderGroup | null {
-  return (
-    getModelProviderGroups().find(
-      (group): group is CodexDirectProviderGroup =>
-        group.authMode === "codex_auth",
-    ) || null
-  );
-}
-
-export function getModelProviderGroupsPrefKey(): string {
-  return MODEL_PROVIDER_GROUPS_PREF_KEY;
-}

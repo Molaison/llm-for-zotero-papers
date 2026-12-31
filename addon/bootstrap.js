@@ -38,7 +38,9 @@ async function startup({ id, version, resourceURI, rootURI }, reason) {
     `${rootURI}/content/scripts/__addonRef__.js`,
     ctx,
   );
-  await Zotero.__addonInstance__.hooks.onStartup();
+  await Zotero.__addonInstance__.hooks.onStartup({
+    isUpgrade: isUpgradeReason(reason),
+  });
 }
 
 async function onMainWindowLoad({ window }, reason) {
@@ -54,7 +56,9 @@ async function shutdown({ id, version, resourceURI, rootURI }, reason) {
     return;
   }
 
-  await Zotero.__addonInstance__?.hooks.onShutdown();
+  await Zotero.__addonInstance__?.hooks.onShutdown({
+    isUpgrade: isUpgradeReason(reason),
+  });
 
   if (chromeHandle) {
     chromeHandle.destruct();
@@ -63,3 +67,11 @@ async function shutdown({ id, version, resourceURI, rootURI }, reason) {
 }
 
 async function uninstall(data, reason) {}
+
+// Zotero applies a plugin update in the running app. Only the old version's
+// shutdown reliably sees the upgrade reason: Zotero's onInstalling deletes the
+// addonVersions entry before onInstalled reads it, so the new startup gets
+// ADDON_INSTALL. The isUpgrade flag at startup is informational and unused.
+function isUpgradeReason(reason) {
+  return reason === ADDON_UPGRADE || reason === ADDON_DOWNGRADE;
+}

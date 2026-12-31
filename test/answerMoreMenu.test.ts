@@ -1,4 +1,4 @@
-import { attachFloatingMenuInteractionController } from "../src/modules/contextPanel/setupHandlers/controllers/floatingMenuInteractionController";
+import {restoreRetryFocus} from "../src/modules/contextPanel/answerMoreMenu";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import { positionFloatingMenu, setFloatingMenuOpen } from "../src/modules/contextPanel/setupHandlers/controllers/menuController";
@@ -93,7 +93,7 @@ describe("answer More floating placement and ownership", () => {
       const exports = {} as {openRetryModelMenu: (anchor: any)=>void};
       const noop = () => {};
       let positioned = false;
-      runInNewContext(compiled,{exports,item:{},body:h.owner,retryModelMenu:retryMenu,retryMenuAnchor:null,
+      runInNewContext(compiled,{exports,menus:{closeMany:noop},MENUS_CLOSED_BY_RETRY_MODEL_MENU:[],item:{},body:h.owner,retryModelMenu:retryMenu,retryMenuAnchor:null,
         closeSlashMenu:noop,closeResponseMenu:noop,closeExportMenu:noop,closePromptMenu:noop,
         closeHistoryNewMenu:noop,closeHistoryMenu:noop,closeModelMenu:noop,closeReasoningMenu:noop,
         rebuildRetryModelMenu:noop,closeRetryModelMenu:noop,RETRY_MODEL_MENU_OPEN_CLASS:"llm-model-menu-open",
@@ -123,7 +123,7 @@ describe("answer More floating placement and ownership", () => {
       closeAnswerMoreMenu(h.owner as any);
     }
   });
-  it("captures Escape by the actual retry-menu event target and restores a visible entry, never hidden Retry", () => {
+  it("on picker Escape restores a visible entry, never hidden Retry", () => {
     for (const detached of [false,true]) {
       const h=fixture(8); h.more.className="llm-answer-more"; h.open();
       h.menu.dispatchFakeEvent("click",{target:h.action}); h.flushTask();
@@ -141,36 +141,9 @@ describe("answer More floating placement and ownership", () => {
       Object.assign(doc,{querySelectorAll:()=>[],activeElement:input,
         addEventListener:(type:string,listener:any,capture?:boolean)=>{if(type==="keydown") captures.push(capture===true);add(type,listener,capture);}});
       Object.assign(doc.defaultView,{getComputedStyle:()=>({visibility:"visible"})});
-      let anchor:FakeElement|null=h.action, closes=0;
-      const close=()=>{closes++;setFloatingMenuOpen(retryMenu as any,"llm-model-menu-open",false);anchor=null;};
-      attachFloatingMenuInteractionController({body:h.owner,panelDoc:doc,retryModelMenu:retryMenu,
-        getRetryMenuAnchor:()=>anchor,closeRetryModelMenu:close,
-        getPaperChipMenu:()=>null,getPaperChipMenuSticky:()=>false,
-      } as any);
-      assert.include(captures,true,"handler must run during document capture, before Reader bubbling");
-      const key=(target:FakeElement,key:string)=>{
-        const event=new Event("keydown",{bubbles:true,cancelable:true});
-        Object.defineProperties(event,{target:{value:target},key:{value:key}});
-        let stopped=false;
-        event.stopPropagation=()=>{stopped=true;Event.prototype.stopPropagation.call(event);};
-        h.events.dispatchEvent(event);
-        return {event,stopped};
-      };
-      const arrow=key(option,"ArrowDown");
-      assert.isFalse(arrow.event.defaultPrevented); assert.isFalse(arrow.stopped);
-      const elsewhere=key(input,"Escape");
-      assert.isFalse(elsewhere.event.defaultPrevented);assert.equal(closes,0);
-      const escape=key(option,"Escape"); // event.target is authoritative, not activeElement.
-      assert.isTrue(escape.event.defaultPrevented);assert.isTrue(escape.stopped);
-      assert.equal(closes,1);assert.equal(retryMenu.style.display,"none");
+      restoreRetryFocus(h.owner as any,h.action as any);
       assert.strictEqual(h.focused(),detached ? input : h.summary);
       assert.notStrictEqual(h.focused(),h.action);
-      const closed=key(option,"Escape");
-      assert.isFalse(closed.event.defaultPrevented);assert.equal(closes,1);
-      // The existing outside-pointer close remains independent of keyboard focus restoration.
-      setFloatingMenuOpen(retryMenu as any,"llm-model-menu-open",true);
-      h.events.dispatchEvent(new Event("pointerdown"));
-      assert.equal(closes,2);assert.equal(retryMenu.style.display,"none");
     }
   });
 

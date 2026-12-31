@@ -6,21 +6,12 @@ import type {
 import { libraryMutationHandlers } from "./handlerRegistry";
 import type {
   LibraryMutationHandler,
-  LibraryMutationOperationOf,
   LibraryMutationOperationType,
   MutationTargetJudgment,
 } from "./handlerDefinition";
 import type { ZoteroGateway } from "../zoteroGateway";
 import type { ForwardExecution } from "./forwardExecutors";
 import { asMutationStateView, type MutationStateView } from "./stateView";
-
-export function getLibraryMutationHandler<
-  Type extends LibraryMutationOperationType,
->(operation: LibraryMutationOperationOf<Type>): LibraryMutationHandler<Type> {
-  return libraryMutationHandlers[
-    operation.type
-  ] as unknown as LibraryMutationHandler<Type>;
-}
 
 export function capabilityForLibraryMutation(
   operation: LibraryMutationOperation | LibraryMutationOperationType,
@@ -174,6 +165,24 @@ export function judgeLibraryMutationTargets(
     | undefined;
   return judge?.(
     operation as never,
+    asMutationStateView(before),
+    asMutationStateView(after),
+  );
+}
+
+/**
+ * The handler's reason that a call which changed nothing found nothing to
+ * do, proved by the states around it; undefined otherwise.
+ */
+export function mutationNoChangeOutcome(
+  operation: LibraryMutationOperation,
+  result: unknown,
+  before: LibraryMutationState | MutationStateView,
+  after: LibraryMutationState | MutationStateView,
+): string | undefined {
+  return libraryMutationHandlers[operation.type].noChangeOutcome(
+    operation as never,
+    result,
     asMutationStateView(before),
     asMutationStateView(after),
   );

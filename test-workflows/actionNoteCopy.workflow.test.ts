@@ -38,17 +38,8 @@ describe("workflow: native source-note copy", function () {
         blob: new win.Blob([pixels], { type: "image/png" }),
         parentItemID: source.id,
       });
-      // Use the note editor's native serialization, including the real image
-      // dimensions. Opening a note otherwise races this exact copy check.
       source.setNote(
-        `<div data-schema-version="9"><p><strong>Original provenance</strong></p>
-<p><strong>Model response:</strong> original-model</p>
-<h1>Original note</h1>
-<p>The paper's preserved paragraph: &amp;lt;literal&amp;gt; and variable_name.</p>
-<p><img alt="Fixture figure" width="1" height="1" data-attachment-key="${image.key}"></p>
-<hr>
-<p>Written by LLM-for-Zotero.</p>
-</div>`,
+        `<p><strong>Original provenance</strong></p><p><strong>Model response:</strong> original-model</p><div><h1>Original note</h1><p>The paper&#039;s preserved paragraph: &amp;lt;literal&amp;gt; and variable_name.</p><img data-attachment-key="${image.key}" alt="Fixture figure"></div><hr><p>Written by LLM-for-Zotero.</p>`,
       );
       await source.saveTx();
       await source.reload(undefined as never, true);
@@ -101,7 +92,6 @@ describe("workflow: native source-note copy", function () {
       assert.isTrue(result.ok, JSON.stringify(result.content));
       assert.isTrue(
         result.actionReceipts!.some((receipt) => receipt.status === "applied"),
-        JSON.stringify(result.actionReceipts),
       );
       const created = destination
         .getChildItems()

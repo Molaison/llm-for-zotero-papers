@@ -1,10 +1,23 @@
 import { t } from "../../utils/i18n";
+import { copyFlatContentScope } from "./contentChrome";
 import { createSourcePopover } from "./sourcePopover";
-import { createContextIcon } from "./contextIcons";
-import { PARAGRAPH_CITATION_TOKEN_PATTERN } from "./quoteRenderPlan";
+import { openStandaloneViewerWindow } from "./standaloneMermaidWindow";
+import {
+  createCitationNumberer,
+  getAssistantRenderDisplay,
+  PARAGRAPH_CITATION_TOKEN_PATTERN,
+  paragraphCitationNumbers,
+  paragraphCitationPlaceholderIds,
+} from "./quoteRenderPlan";
+import { leadingSentenceClose } from "../../services/quotes/answerSentence";
 import { appLogger } from "../../core/logging";
 import { setStatus } from "./textUtils";
+import {
+  appendQuoteCardBodyContent,
+  renderQuoteCardMarkdownInto,
+} from "./quoteCardMarkdown";
 import { sanitizeText } from "../../utils/textSanitization";
+import { quoteComparisonKey } from "../../services/quotes/quoteKey";
 import {
   formatPaperCitationLabel,
   formatPaperSourceLabel,
@@ -20,14 +33,13 @@ import {
 import {
   findMatchingTrustedQuoteCitation,
   hasVerifiedQuoteLocation,
-  MIN_NEAR_COMPLETE_QUOTE_SUPPORT_COVERAGE,
-  MIN_NEAR_COMPLETE_QUOTE_SUPPORTED_TOKENS,
   normalizeQuoteCitations,
   QUOTE_CITATION_PATTERN,
   stripQuoteCitationAnchorsFromDisplayText,
 } from "../../services/quotes/quoteCitations";
 import {
   buildQuoteRenderPlan,
+  getBoundQuoteRenderOccurrences,
   getMessageQuoteDisplay,
   QUOTE_RENDER_OCCURRENCE_PATTERN,
   type QuoteRenderOccurrence,
@@ -43,6 +55,7 @@ import {
   parseStandaloneCitationLabel,
   stripCitationControlChars,
   stripCitationKeyFromLabel,
+  stripLeadingInlineCitationCue,
 } from "../../services/quotes/citationLabelParser";
 import {
   buildAutoNavigableCitationCandidateKeys as buildResolverAutoNavigableCitationCandidateKeys,
@@ -56,33 +69,35 @@ import { persistPendingChatScrollRestoreForElement } from "./chatScrollSnapshots
 import { isPdfContextAttachment } from "../../services/paperContent/contextAttachmentSupport";
 import {
   buildCitationQuoteHash,
-  clearCitationPageCache,
+  citationPageDisplayLabel,
   lookupCitationPage,
-  rememberCitationPage,
-} from "./citationNavigationCache";
+} from "../../services/pdf/citationNavigationCache";
 import {
-  type ExactQuoteJumpResult,
-  type LivePdfSelectionLocateResult,
-  locateQuoteInLivePdfReader,
   getPageLabelForIndex,
   lookupCachedQuoteLocationForAttachment,
-  resolvePageIndexForLabel,
-  scrollToExactQuoteInReader,
-  verifyQuoteLocationForAttachment,
+  resolvePageIndexForPageNumberLabel,
   warmPageTextCache,
   warmQuoteLocationCacheForAttachment,
-} from "./livePdfSelectionLocator";
+} from "../../services/pdf/livePdfSelectionLocator";
 import {
   resolveQuoteEvidenceProvenance,
   type QuoteEvidenceProvenance,
 } from "./quoteEvidenceProvenance";
+import { type QuoteTargetCandidate } from "./quoteCitationTargetResolver";
 import {
-  mergeQuoteTargetResolutions,
-  resolveVerifiedQuoteTarget,
-  type QuoteTargetCandidate,
-  type QuoteTargetResolution,
-  type QuoteTargetVerification,
-} from "./quoteCitationTargetResolver";
+  attemptCitationParagraphJump,
+  DIFFERENT_COPY_STATUS,
+  buildParagraphJumpFailureStatus,
+  buildParagraphJumpSuccessStatus,
+  getPdfAttachments,
+  getReaderItemId,
+  getSinglePdfAttachment,
+  navigateReaderToPage,
+  navigateToQuote,
+  openPaperForAbstractQuote,
+  openReaderForItem,
+  jumpedPage,
+} from "./quoteNavigator";
 import { resolveConversationBaseItem } from "./portalScope";
 import { searchPaperCandidates } from "./paperSearch";
 import { resolveQuoteCitationLookupText } from "./quoteNavigationText";
@@ -95,33 +110,12 @@ import {
   renderRenderedMathPreviewInto,
 } from "./renderedMarkdown";
 import type { Message, PaperContextRef, QuoteCitation } from "./types";
+import type { WebSourceAnchor } from "../../webAccess/types";
 import {
   buildTaskPaperPassageSearchTexts,
-  taskPaperPassagePageLabel,
+  taskPaperPassageTargetPageLabel,
   type TaskPaperPassageTarget,
 } from "./taskProgress/passageSource";
-
-type CitationParagraphJumpNavigation = {
-  reader: any;
-  contextItemId: number;
-  pageIndex: number;
-  pageLabel: string;
-  paragraphJump: ExactQuoteJumpResult;
-};
-
-type QuoteCitationPageHint = {
-  pageIndex?: number;
-  pageLabel?: string;
-};
-
-type QuoteNavigationProvenance = {
-  citationId?: string;
-  sourceFingerprint?: string;
-  sourceMatchPageOccurrence?: number;
-  preferredFullQuoteText?: string;
-  verifiedSourceMatchText?: string;
-  verifiedFullSpan?: boolean;
-};
 
 type CitationCandidateProvenance =
   | "message-context"
@@ -266,25 +260,14 @@ function logCitationNavigationTiming(
   });
 }
 
-function resolveQuoteCitationPageHint(
-  citation: QuoteCitation | null | undefined,
-): QuoteCitationPageHint | null {
-  if (!citation) return null;
-  const rawPageIndex = Number(citation.pageHintIndex);
-  const pageIndex =
-    Number.isFinite(rawPageIndex) && rawPageIndex >= 0
-      ? Math.floor(rawPageIndex)
-      : undefined;
-  const pageLabel = sanitizeText(citation.pageHintLabel || "").trim();
-  if (pageIndex === undefined && !pageLabel) return null;
-  const hint: QuoteCitationPageHint = {};
-  if (pageIndex !== undefined) hint.pageIndex = pageIndex;
-  if (pageLabel) hint.pageLabel = pageLabel;
-  return hint;
+/** A quote citation's stored page index, when it is a usable one. */
+function normalizeStoredPageHintIndex(value: unknown): number | undefined {
+  if (value === null || value === undefined || value === "") return undefined;
+  const pageIndex = Number(value);
+  return Number.isFinite(pageIndex) && pageIndex >= 0
+    ? Math.floor(pageIndex)
+    : undefined;
 }
-
-export const resolveQuoteCitationPageHintForTests =
-  resolveQuoteCitationPageHint;
 
 export type AssistantCitationPaperCandidate = {
   paperContext: PaperContextRef;
@@ -352,6 +335,9 @@ export const INLINE_CITATION_SKIP_SELECTOR = [
   ".llm-quote-citation-anchor",
   ".llm-quote-card",
   ".llm-paper-source-indicator",
+  // KaTeX's hidden MathML copy repeats the formula's text; a citation found
+  // there would be decorated a second time where no reader can see it.
+  ".katex-mathml",
 ].join(", ");
 
 const INLINE_CITATION_PATTERN =
@@ -365,9 +351,6 @@ type CitationMatchBuffer = {
   cleanText: string;
   cleanToOriginalIndex: number[];
 };
-
-const INLINE_CITATION_LEADING_CUE_PATTERN =
-  /^(?:e\.?\s*g\.?|i\.?\s*e\.?|see(?:\s+also)?|cf\.?|compare|for\s+example|for\s+instance|such\s+as|as\s+in|and\b|&)\s*[:,]?\s*/i;
 
 function buildCitationMatchBuffer(source: string): CitationMatchBuffer {
   const cleanToOriginalIndex: number[] = [];
@@ -407,70 +390,9 @@ function isYearOnlyCitationLabel(value: string): boolean {
   return /^(?:19|20)\d{2}[a-z]?$/.test(normalized);
 }
 
-function normalizeCachedCitationPageLabel(
-  pageIndex: number,
-  pageLabel?: string,
-): string | null {
-  const normalizedPageIndex = Number.isFinite(pageIndex)
-    ? Math.floor(pageIndex)
-    : NaN;
-  if (!Number.isFinite(normalizedPageIndex) || normalizedPageIndex < 0) {
-    return null;
-  }
-  const normalizedPageLabel = sanitizeText(pageLabel || "").trim();
-  return normalizedPageLabel || null;
-}
-
-export function rememberCachedCitationPage(
-  contextItemId: number,
-  quoteText: string,
-  pageIndex: number,
-  pageLabel?: string,
-): string | null {
-  const normalizedContextItemId = Number.isFinite(contextItemId)
-    ? Math.floor(contextItemId)
-    : NaN;
-  if (
-    !Number.isFinite(normalizedContextItemId) ||
-    normalizedContextItemId <= 0
-  ) {
-    return null;
-  }
-  const normalizedQuoteText = sanitizeText(quoteText || "").trim();
-  if (!normalizedQuoteText) return null;
-  const normalizedPageLabel = normalizeCachedCitationPageLabel(
-    pageIndex,
-    pageLabel,
-  );
-  if (!normalizedPageLabel) return null;
-  return rememberCitationPage({
-    contextItemId: normalizedContextItemId,
-    quoteText: normalizedQuoteText,
-    pageIndex: Math.floor(pageIndex),
-    pageLabel: normalizedPageLabel,
-  });
-}
-
-export function clearCachedCitationPagesForTests(): void {
-  clearCitationPageCache();
-}
-
-/**
- * Look up the citation page cache for a corrected page label.
- * Used by note saving to replace the LLM's claimed page with the
- * actual page verified by FindController.
- */
-export function lookupCachedCitationPage(
-  contextItemId: number,
-  quoteText: string,
-): string | null {
-  return (
-    lookupCitationPage({
-      contextItemId,
-      quoteText: sanitizeText(quoteText || "").trim(),
-    })?.pageLabel ?? null
-  );
-}
+// The verified page cache lives with the navigator that fills it; note saving
+// and the citation tests read it through this module.
+export { lookupCachedCitationPageLocation } from "./quoteNavigator";
 
 export function formatSourceLabelWithPage(
   baseSourceLabel: string,
@@ -490,17 +412,16 @@ export function formatUnverifiedCitationChipLabel(
     .trim();
 }
 
-function formatCitationDisplayTextWithPage(
+function citationLabelParts(
   displayCitationLabel: string,
   pageLabel?: string,
-): string {
-  const cleanCitation = formatUnverifiedCitationChipLabel(displayCitationLabel);
-  const cleanPage = sanitizeText(pageLabel || "").trim();
-  if (!cleanPage) return cleanCitation;
-  if (cleanCitation.endsWith(")")) {
-    return cleanCitation.replace(/\)$/, `, page ${cleanPage})`);
-  }
-  return `${cleanCitation}, page ${cleanPage}`;
+): [source: string, page: string] {
+  const label = formatUnverifiedCitationChipLabel(displayCitationLabel);
+  const page = sanitizeText(pageLabel || "").trim();
+  if (!page) return [label, ""];
+  return label.endsWith(")")
+    ? [`${label.slice(0, -1)}, `, `page ${page})`]
+    : [`${label}, `, `page ${page}`];
 }
 
 function setCitationButtonLabel(
@@ -508,28 +429,25 @@ function setCitationButtonLabel(
   displayCitationLabel: string,
   pageLabel?: string,
 ): void {
-  const labelText = formatCitationDisplayTextWithPage(
-    displayCitationLabel,
-    pageLabel,
-  );
-  // In the new icon-based layout the text span is a sibling of the button
-  // inside a shared .llm-citation-row / .llm-citation-inline-wrap container.
   const container = button.parentElement;
-  const textSpan = container?.querySelector(
-    ".llm-citation-text",
-  ) as HTMLSpanElement | null;
+  const textSpan =
+    container?.querySelector<HTMLSpanElement>(".llm-citation-text");
   if (textSpan) {
-    const rawText = textSpan.dataset.rawText;
-    if (rawText) {
-      textSpan.textContent = formatCitationDisplayTextWithPage(
-        rawText,
-        pageLabel,
-      );
+    const [source, page] = citationLabelParts(
+      textSpan.dataset.rawText || displayCitationLabel,
+      pageLabel,
+    );
+    if (page && container?.classList.contains("llm-citation-row")) {
+      const locator = textSpan.ownerDocument.createElement("span");
+      locator.className = "llm-citation-page";
+      locator.textContent = page;
+      textSpan.replaceChildren(source, locator);
     } else {
-      textSpan.textContent = labelText;
+      textSpan.textContent = source + page;
     }
   }
-  button.setAttribute("aria-label", `Jump to cited source: ${labelText}`);
+  const label = citationLabelParts(displayCitationLabel, pageLabel).join("");
+  button.setAttribute("aria-label", `Jump to cited source: ${label}`);
 }
 
 function getCitationBaseLabelForRefresh(textSpan: Element): string {
@@ -540,13 +458,6 @@ function getCitationBaseLabelForRefresh(textSpan: Element): string {
   const currentText = sanitizeText(textSpan.textContent || "").trim();
   if (!currentText) return "";
   return currentText.replace(/,\s*page\s+[^,)]*(\))$/i, "$1").trim();
-}
-
-function normalizeQuoteKey(value: string): string {
-  return sanitizeText(value || "")
-    .replace(/\s+/g, " ")
-    .trim()
-    .toLowerCase();
 }
 
 function parseCitationContextItemIds(value: unknown): number[] {
@@ -586,20 +497,9 @@ function lookupCachedCitationPageForContextIds(
       contextItemId,
       quoteText: normalizedQuoteText,
     });
-    const pageLabel = sanitizeText(cached?.pageLabel || "").trim();
-    if (pageLabel) return pageLabel;
+    if (cached) return citationPageDisplayLabel(cached);
   }
   return null;
-}
-
-export function lookupCachedCitationPageForContextIdsForTests(
-  contextItemIds: string,
-  quoteText: string,
-): string | null {
-  return lookupCachedCitationPageForContextIds(
-    parseCitationContextItemIds(contextItemIds),
-    quoteText,
-  );
 }
 
 function citationButtonsShareContext(
@@ -668,11 +568,6 @@ function formatStoredPaperSourceLabel(
   return `(${formatStoredPaperCitationLabel(paperContext)})`;
 }
 
-function getReaderItemId(reader: any): number {
-  const raw = Number(reader?._item?.id || reader?.itemID || 0);
-  return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
-}
-
 function isPdfBackedCitationCandidate(
   candidate: AssistantCitationPaperCandidate,
 ): boolean {
@@ -693,9 +588,6 @@ function isPdfBackedCitationCandidate(
     return false;
   }
 }
-
-export const isPdfBackedCitationCandidateForTests =
-  isPdfBackedCitationCandidate;
 
 function buildCitationCandidateKey(
   candidate: AssistantCitationPaperCandidate,
@@ -723,34 +615,6 @@ function getFirstPdfAttachment(
   item: Zotero.Item | null | undefined,
 ): Zotero.Item | null {
   return getPdfAttachments(item)[0] || null;
-}
-
-function getPdfAttachments(
-  item: Zotero.Item | null | undefined,
-): Zotero.Item[] {
-  if (!item) return [];
-  if (
-    item.isAttachment?.() &&
-    item.attachmentContentType === "application/pdf"
-  ) {
-    return [item];
-  }
-  const out: Zotero.Item[] = [];
-  const attachments = item.getAttachments?.() || [];
-  for (const attachmentId of attachments) {
-    const attachment = Zotero.Items.get(attachmentId) || null;
-    if (attachment?.attachmentContentType === "application/pdf") {
-      out.push(attachment);
-    }
-  }
-  return out;
-}
-
-function getSinglePdfAttachment(
-  item: Zotero.Item | null | undefined,
-): Zotero.Item | null {
-  const attachments = getPdfAttachments(item);
-  return attachments.length === 1 ? attachments[0] : null;
 }
 
 function addCitationCandidate(
@@ -1074,6 +938,7 @@ function replaceElementWithRenderedMarkdown(
     return;
   }
   const container = ownerDoc.createElement("div");
+  copyFlatContentScope(element, container);
   renderRenderedMarkdownInto(container, safeText, ownerDoc);
   const fragment = ownerDoc.createDocumentFragment();
   if (!container.firstChild) {
@@ -1220,24 +1085,6 @@ export function extractMarkdownBlockquoteTextsForCitationDecoration(
   }
   flush();
   return out;
-}
-
-function stripLeadingInlineCitationCue(value: string): {
-  stripped: string;
-  consumed: number;
-} {
-  let remaining = String(value || "");
-  let consumed = 0;
-  while (remaining) {
-    const cueMatch = remaining.match(INLINE_CITATION_LEADING_CUE_PATTERN);
-    if (!cueMatch) break;
-    consumed += cueMatch[0].length;
-    remaining = remaining.slice(cueMatch[0].length);
-  }
-  return {
-    stripped: remaining,
-    consumed,
-  };
 }
 
 function parseGroupedInlineCitationMatch(
@@ -1481,469 +1328,9 @@ export function matchAssistantCitationCandidates(
   );
 }
 
-async function waitForReaderForItem(targetItemId: number): Promise<any | null> {
-  const normalizedTargetItemId = Math.floor(targetItemId);
-  const startedAt = Date.now();
-  while (Date.now() - startedAt < 1600) {
-    const activeReader = getActiveReaderForSelectedTab();
-    if (getReaderItemId(activeReader) === normalizedTargetItemId) {
-      return activeReader;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 40));
-  }
-  return null;
-}
-
-type ReaderPageLocation = {
-  pageIndex: number;
-  pageLabel?: string;
-};
-
-function normalizeReaderPageLocation(
-  location: ReaderPageLocation | null | undefined,
-): ReaderPageLocation | undefined {
-  if (!location) return undefined;
-  const rawPageIndex = Number(location.pageIndex);
-  if (!Number.isFinite(rawPageIndex) || rawPageIndex < 0) return undefined;
-  const pageIndex = Math.floor(rawPageIndex);
-  const rawPageLabel = sanitizeText(location.pageLabel || "").trim();
-  return rawPageLabel ? { pageIndex, pageLabel: rawPageLabel } : { pageIndex };
-}
-
-function toZoteroReaderLocation(
-  location: ReaderPageLocation | undefined,
-): _ZoteroTypes.Reader.Location | undefined {
-  if (!location) return undefined;
-  return location.pageLabel
-    ? { pageIndex: location.pageIndex, pageLabel: location.pageLabel }
-    : { pageIndex: location.pageIndex };
-}
-
-async function openReaderForItem(
-  targetItemId: number,
-  location?: ReaderPageLocation,
-): Promise<any | null> {
-  const normalizedTargetItemId = Math.floor(targetItemId);
-
-  // Guard: only attempt to open items that Zotero's Reader can handle (PDFs).
-  // Non-PDF attachments (EPUB, HTML snapshot, etc.) cause "Unsupported
-  // attachment type" errors from the Reader API.
-  // When the target is a regular (non-attachment) item, resolve to its first
-  // PDF child attachment so Zotero.Reader.open() doesn't pick a non-PDF.
-  let effectiveTargetItemId = normalizedTargetItemId;
-  const targetItem = Zotero.Items.get(normalizedTargetItemId) || null;
-  if (targetItem) {
-    if (
-      targetItem.isAttachment?.() &&
-      targetItem.attachmentContentType &&
-      targetItem.attachmentContentType !== "application/pdf"
-    ) {
-      return null;
-    }
-    if (targetItem.isRegularItem?.() && !targetItem.isAttachment?.()) {
-      const pdfAttachment = getSinglePdfAttachment(targetItem);
-      if (!pdfAttachment) return null;
-      effectiveTargetItemId = Math.floor(pdfAttachment.id);
-    }
-  }
-
-  const normalizedLocation = normalizeReaderPageLocation(location);
-  const zoteroLocation = toZoteroReaderLocation(normalizedLocation);
-  const activeReader = getActiveReaderForSelectedTab();
-  if (getReaderItemId(activeReader) === effectiveTargetItemId) {
-    if (normalizedLocation) {
-      await navigateReaderToPage(
-        activeReader,
-        normalizedLocation.pageIndex,
-        normalizedLocation.pageLabel,
-      );
-    }
-    return activeReader;
-  }
-
-  const readerApi = Zotero.Reader as
-    | {
-        open?: (
-          itemID: number,
-          location?: _ZoteroTypes.Reader.Location,
-        ) => Promise<void | _ZoteroTypes.ReaderInstance>;
-      }
-    | undefined;
-  if (typeof readerApi?.open === "function") {
-    const openedReader = await readerApi.open(
-      effectiveTargetItemId,
-      zoteroLocation,
-    );
-    if (getReaderItemId(openedReader) === effectiveTargetItemId) {
-      if (normalizedLocation) {
-        await navigateReaderToPage(
-          openedReader,
-          normalizedLocation.pageIndex,
-          normalizedLocation.pageLabel,
-        );
-      }
-      return openedReader;
-    }
-  } else {
-    const pane = Zotero.getActiveZoteroPane?.() as
-      | {
-          viewPDF?: (
-            itemID: number,
-            location: _ZoteroTypes.Reader.Location,
-          ) => Promise<void>;
-        }
-      | undefined;
-    if (typeof pane?.viewPDF === "function") {
-      await pane.viewPDF(effectiveTargetItemId, zoteroLocation || {});
-    }
-  }
-
-  const waitedReader = await waitForReaderForItem(effectiveTargetItemId);
-  if (waitedReader && normalizedLocation) {
-    await navigateReaderToPage(
-      waitedReader,
-      normalizedLocation.pageIndex,
-      normalizedLocation.pageLabel,
-    );
-  }
-  return waitedReader;
-}
-
-async function navigateReaderToPage(
-  reader: any,
-  pageIndex: number,
-  pageLabel?: string,
-): Promise<boolean> {
-  if (typeof reader?.navigate !== "function") return false;
-  const normalizedPageIndex = Math.floor(pageIndex);
-  const normalizedPageLabel = sanitizeText(pageLabel || "").trim();
-  try {
-    if (normalizedPageLabel) {
-      await reader.navigate({
-        pageIndex: normalizedPageIndex,
-        pageLabel: normalizedPageLabel,
-      });
-    } else {
-      await reader.navigate({
-        pageIndex: normalizedPageIndex,
-      });
-    }
-    return true;
-  } catch {
-    try {
-      await reader.navigate({
-        pageIndex: normalizedPageIndex,
-      });
-      return true;
-    } catch {
-      return false;
-    }
-  }
-}
-
-function buildParagraphJumpFailureStatus(
-  pageLabel: string,
-  paragraphJump: ExactQuoteJumpResult,
-): string {
-  const reason = sanitizeText(paragraphJump.reason || "")
-    .replace(/\s+/g, " ")
-    .trim();
-  return reason
-    ? `Jumped to page ${pageLabel}. Paragraph jump failed: ${reason}`
-    : `Jumped to page ${pageLabel}. Paragraph jump failed.`;
-}
-
-function buildParagraphJumpSuccessStatus(
-  pageLabel: string,
-  paragraphJump: ExactQuoteJumpResult,
-): string {
-  return paragraphJump.navigationStatus === "paragraph-selected"
-    ? `Jumped to cited source (page ${pageLabel}, paragraph matched)`
-    : `Jumped to cited source (page ${pageLabel}, quote found; exact occurrence not selected)`;
-}
-
-function logParagraphJumpFailure(params: {
-  contextItemId: number;
-  displayCitationLabel: string;
-  quoteText: string;
-  pageIndex: number;
-  pageLabel: string;
-  paragraphJump: ExactQuoteJumpResult;
-}): void {
-  appLogger.warn("LLM citation paragraph jump failed", {
-    contextItemId: params.contextItemId,
-    citationLabel: params.displayCitationLabel,
-    quoteTextLength: sanitizeText(params.quoteText || "").length,
-    quoteTextHash: buildCitationQuoteHash(params.quoteText),
-    pageIndex: params.pageIndex,
-    pageLabel: params.pageLabel,
-    expectedPageIndex: params.paragraphJump.expectedPageIndex,
-    failureStage: params.paragraphJump.failureStage,
-    reason: params.paragraphJump.reason,
-    attempts: params.paragraphJump.queries.map((attempt) => ({
-      queryLength: attempt.query.length,
-      queryHash: buildCitationQuoteHash(attempt.query),
-      matchedPageIndexes: attempt.matchedPageIndexes,
-      totalMatches: attempt.totalMatches,
-    })),
-  });
-}
-
-async function attemptCitationParagraphJump(params: {
-  reader: any;
-  contextItemId: number;
-  displayCitationLabel: string;
-  quoteText: string;
-  pageIndex: number;
-  pageLabel: string;
-  citationId?: string;
-  sourceFingerprint?: string;
-  sourceMatchPageOccurrence?: number;
-  preferredFullQuoteText?: string;
-  verifiedSourceMatchText?: string;
-  verifiedFullSpan?: boolean;
-  /** More wordings of the same passage, tried after the ones above. */
-  fallbackQuoteTexts?: string[];
-}): Promise<ExactQuoteJumpResult> {
-  // Source navigation is user-initiated. Raise an existing PDF above standalone
-  // chat/document windows too, even if its paragraph cannot be highlighted.
-  Zotero.getMainWindow()?.focus();
-  // A cached source locator can be only a unique fragment. Try all complete
-  // displayed wording before that fallback, or its early success truncates
-  // the highlight even when the full passage is searchable.
-  const quoteTexts = Array.from(
-    new Set(
-      [
-        params.preferredFullQuoteText,
-        params.quoteText,
-        params.verifiedSourceMatchText,
-        ...(params.fallbackQuoteTexts || []),
-      ]
-        .map((value) => sanitizeText(value || "").trim())
-        .filter(Boolean),
-    ),
-  );
-  const paragraphJump = await scrollToExactQuoteInReader(
-    params.reader,
-    quoteTexts[0] || params.quoteText,
-    {
-      citationId: params.citationId,
-      expectedPageIndex: params.pageIndex,
-      sourceFingerprint: params.sourceFingerprint,
-      sourceMatchPageOccurrence: params.sourceMatchPageOccurrence,
-      fallbackQuoteTexts: quoteTexts.slice(1),
-      verifiedFullSpan: params.verifiedFullSpan,
-    },
-  );
-  if (!paragraphJump.matched) {
-    logParagraphJumpFailure({
-      contextItemId: params.contextItemId,
-      displayCitationLabel: params.displayCitationLabel,
-      quoteText: params.quoteText,
-      pageIndex: params.pageIndex,
-      pageLabel: params.pageLabel,
-      paragraphJump,
-    });
-  }
-  return paragraphJump;
-}
-
-export const attemptCitationParagraphJumpForTests =
-  attemptCitationParagraphJump;
-
-/**
- * Resolve the effective page label after a paragraph jump.  If
- * FindController landed on a different page than the text search
- * predicted, use FindController's result — it is authoritative.
- */
-function resolveJumpedPageLabel(
-  reader: any,
-  paragraphJump: ExactQuoteJumpResult,
-  fallbackPageLabel: string,
-): string {
-  if (paragraphJump.matched && paragraphJump.matchedPageIndex !== undefined) {
-    return (
-      getPageLabelForIndex(reader, paragraphJump.matchedPageIndex) ||
-      `${paragraphJump.matchedPageIndex + 1}`
-    );
-  }
-  return fallbackPageLabel;
-}
-
-async function navigateToCachedCitationPage(
-  contextItemId: number,
-  quoteText: string,
-  displayCitationLabel: string,
-  provenance?: QuoteNavigationProvenance,
-): Promise<CitationParagraphJumpNavigation | null> {
-  const cached = lookupCitationPage({ contextItemId, quoteText });
-  if (!cached) return null;
-  const targetPageIndex = Math.floor(cached.pageIndex);
-  const targetPageLabel =
-    typeof cached.pageLabel === "string" && cached.pageLabel.trim()
-      ? cached.pageLabel.trim()
-      : `${targetPageIndex + 1}`;
-
-  const reader = await openReaderForItem(contextItemId, {
-    pageIndex: targetPageIndex,
-    pageLabel: targetPageLabel,
-  });
-  if (!reader) return null;
-
-  const paragraphJump = await attemptCitationParagraphJump({
-    reader,
-    contextItemId,
-    displayCitationLabel,
-    quoteText,
-    pageIndex: targetPageIndex,
-    pageLabel: targetPageLabel,
-    ...provenance,
-  });
-  return {
-    reader,
-    contextItemId,
-    pageIndex: targetPageIndex,
-    pageLabel: targetPageLabel,
-    paragraphJump,
-  };
-}
-
-async function navigateToHiddenQuoteLocation(params: {
-  contextItemId: number;
-  quoteText: string;
-  displayCitationLabel: string;
-  pageIndex: number;
-  citationId?: string;
-  sourceFingerprint?: string;
-  sourceMatchPageOccurrence?: number;
-  preferredFullQuoteText?: string;
-  verifiedSourceMatchText?: string;
-  verifiedFullSpan?: boolean;
-}): Promise<CitationParagraphJumpNavigation | null> {
-  const targetPageIndex = Math.floor(params.pageIndex);
-  if (!Number.isFinite(targetPageIndex) || targetPageIndex < 0) return null;
-
-  const reader = await openReaderForItem(params.contextItemId, {
-    pageIndex: targetPageIndex,
-  });
-  if (!reader) return null;
-
-  const targetPageLabel =
-    getPageLabelForIndex(reader, targetPageIndex) || `${targetPageIndex + 1}`;
-
-  const paragraphJump = await attemptCitationParagraphJump({
-    reader,
-    contextItemId: params.contextItemId,
-    displayCitationLabel: params.displayCitationLabel,
-    quoteText: params.quoteText,
-    pageIndex: targetPageIndex,
-    pageLabel: targetPageLabel,
-    citationId: params.citationId,
-    sourceFingerprint: params.sourceFingerprint,
-    sourceMatchPageOccurrence: params.sourceMatchPageOccurrence,
-    preferredFullQuoteText: params.preferredFullQuoteText,
-    verifiedSourceMatchText: params.verifiedSourceMatchText,
-    verifiedFullSpan: params.verifiedFullSpan,
-  });
-  return {
-    reader,
-    contextItemId: params.contextItemId,
-    pageIndex: targetPageIndex,
-    pageLabel: targetPageLabel,
-    paragraphJump,
-  };
-}
-
-async function navigateToStoredQuotePageHint(params: {
-  contextItemId: number;
-  quoteText: string;
-  displayCitationLabel: string;
-  pageHint: QuoteCitationPageHint;
-  citationId?: string;
-  sourceFingerprint?: string;
-  sourceMatchPageOccurrence?: number;
-  preferredFullQuoteText?: string;
-  verifiedFullSpan?: boolean;
-  onReaderOpened?: () => void;
-}): Promise<CitationParagraphJumpNavigation | null> {
-  const hintedPageIndex =
-    params.pageHint.pageIndex !== undefined
-      ? Math.floor(params.pageHint.pageIndex)
-      : undefined;
-  const hintedPageLabel = sanitizeText(params.pageHint.pageLabel || "").trim();
-  if (
-    hintedPageIndex !== undefined &&
-    (!Number.isFinite(hintedPageIndex) || hintedPageIndex < 0)
-  ) {
-    return null;
-  }
-  if (hintedPageIndex === undefined && !hintedPageLabel) return null;
-
-  const reader =
-    hintedPageIndex !== undefined
-      ? await openReaderForItem(params.contextItemId, {
-          pageIndex: hintedPageIndex,
-          pageLabel: hintedPageLabel || undefined,
-        })
-      : await openReaderForItem(params.contextItemId);
-  if (!reader) return null;
-  params.onReaderOpened?.();
-
-  let targetPageIndex = hintedPageIndex;
-  if (targetPageIndex === undefined) {
-    const resolvedPageIndex = resolvePageIndexForLabel(reader, hintedPageLabel);
-    if (resolvedPageIndex === null) return null;
-    targetPageIndex = resolvedPageIndex;
-    await navigateReaderToPage(reader, targetPageIndex, hintedPageLabel);
-  }
-
-  const targetPageLabel =
-    hintedPageLabel ||
-    getPageLabelForIndex(reader, targetPageIndex) ||
-    `${targetPageIndex + 1}`;
-
-  const paragraphJump = await attemptCitationParagraphJump({
-    reader,
-    contextItemId: params.contextItemId,
-    displayCitationLabel: params.displayCitationLabel,
-    quoteText: params.quoteText,
-    pageIndex: targetPageIndex,
-    pageLabel: targetPageLabel,
-    citationId: params.citationId,
-    sourceFingerprint: params.sourceFingerprint,
-    sourceMatchPageOccurrence: params.sourceMatchPageOccurrence,
-    preferredFullQuoteText: params.preferredFullQuoteText,
-    verifiedFullSpan: params.verifiedFullSpan,
-  });
-  return {
-    reader,
-    contextItemId: params.contextItemId,
-    pageIndex: targetPageIndex,
-    pageLabel: targetPageLabel,
-    paragraphJump,
-  };
-}
-
-function sortCandidatesForActiveReader(
-  candidates: AssistantCitationPaperCandidate[],
-): AssistantCitationPaperCandidate[] {
-  const activeReaderItemId = getReaderItemId(getActiveReaderForSelectedTab());
-  if (!activeReaderItemId) return candidates.slice();
-  return candidates.slice().sort((left, right) => {
-    const leftProvenance = getEffectiveCitationCandidateProvenance(left);
-    const rightProvenance = getEffectiveCitationCandidateProvenance(right);
-    if (leftProvenance !== rightProvenance) {
-      return (
-        rankCitationCandidateProvenance(rightProvenance) -
-        rankCitationCandidateProvenance(leftProvenance)
-      );
-    }
-    return (
-      Number(right.contextItemId === activeReaderItemId) -
-      Number(left.contextItemId === activeReaderItemId)
-    );
-  });
-}
+const HAS_PARAGRAPH_CITATION_TOKEN = new RegExp(
+  PARAGRAPH_CITATION_TOKEN_PATTERN.source,
+);
 
 const scheduledCitationCacheWarmReaders = new WeakSet<object>();
 const startedCitationCacheWarmReaders = new WeakSet<object>();
@@ -2112,30 +1499,6 @@ function updateCitationButtonPage(
   if (!button || !pageLabel) return;
   if (!button.isConnected) return;
   setCitationButtonLabel(button, displayCitationLabel, pageLabel);
-  // Direct DOM fallback: if setCitationButtonLabel didn't update the text
-  // (e.g. DOM structure mismatch), force-update the text span directly.
-  try {
-    const container = button.parentElement;
-    const textSpan = container?.querySelector(
-      ".llm-citation-text",
-    ) as HTMLElement | null;
-    if (textSpan) {
-      const current = textSpan.textContent || "";
-      if (current && !current.includes(`page ${pageLabel}`)) {
-        const stripped = current.replace(/,?\s*page\s+\S+/i, "").trim();
-        if (stripped.endsWith(")")) {
-          textSpan.textContent = stripped.replace(
-            /\)$/,
-            `, page ${pageLabel})`,
-          );
-        } else {
-          textSpan.textContent = `${stripped}, page ${pageLabel}`;
-        }
-      }
-    }
-  } catch {
-    /* best-effort */
-  }
 
   const syncKey = sanitizeText(button.dataset.citationSyncKey || "").trim();
   if (!syncKey) return;
@@ -2194,8 +1557,7 @@ function lookupVerifiedCachedCitationPageForButton(
       contextItemId: candidate.contextItemId,
       quoteText: normalizedQuoteText,
     });
-    const pageLabel = sanitizeText(cached?.pageLabel || "").trim();
-    if (pageLabel) return pageLabel;
+    if (cached) return citationPageDisplayLabel(cached);
   }
   return undefined;
 }
@@ -2411,9 +1773,6 @@ function shouldSearchLibraryForCitation(params: {
   );
 }
 
-export const shouldSearchLibraryForCitationForTests =
-  shouldSearchLibraryForCitation;
-
 function buildAutoNavigableCitationCandidateKeys(params: {
   extractedCitation: ExtractedCitationLabel | null;
   orderedCandidates: AssistantCitationPaperCandidate[];
@@ -2469,34 +1828,6 @@ function isAutoNavigableCitationCandidate(
   autoNavigableCandidateKeys: Set<string>,
 ): boolean {
   return autoNavigableCandidateKeys.has(buildCitationCandidateKey(candidate));
-}
-
-export function resolveAutoNavigableCitationCandidatesForTests(input: {
-  extractedCitation: ExtractedCitationLabel | null;
-  orderedCandidates: AssistantCitationPaperCandidate[];
-  staticCandidates: AssistantCitationPaperCandidate[];
-}): AssistantCitationPaperCandidate[] {
-  const keys = buildAutoNavigableCitationCandidateKeys(input);
-  return input.orderedCandidates.filter((candidate) =>
-    isAutoNavigableCitationCandidate(candidate, keys),
-  );
-}
-
-function selectSingleAutoNavigablePdfHintCandidate(params: {
-  orderedCandidates: AssistantCitationPaperCandidate[];
-  autoNavigableCandidateKeys: Set<string>;
-}): AssistantCitationPaperCandidate | null {
-  const autoNavigableCandidates = params.orderedCandidates.filter(
-    (candidate) =>
-      isPdfBackedCitationCandidate(candidate) &&
-      isAutoNavigableCitationCandidate(
-        candidate,
-        params.autoNavigableCandidateKeys,
-      ),
-  );
-  return autoNavigableCandidates.length === 1
-    ? autoNavigableCandidates[0]
-    : null;
 }
 
 function mergeCitationCandidates(
@@ -2764,61 +2095,6 @@ function resolveAuthoritativeNonPdfCitationCandidate(input: {
     : null;
 }
 
-export const resolveAuthoritativeNonPdfCitationCandidateForTests =
-  resolveAuthoritativeNonPdfCitationCandidate;
-
-type ResolvedQuoteCitationMatch = {
-  candidate: AssistantCitationPaperCandidate;
-  pageIndex: number;
-  /**
-   * Only set when a reader actually reported it.  Zotero navigates by label
-   * when one is supplied, and a PDF's printed labels need not track its page
-   * order, so guessing one from the index can land on the wrong page.
-   */
-  pageLabel?: string;
-  quoteText: string;
-  sourceMatchText?: string;
-  sourceMatchPageOccurrence?: number;
-};
-
-/**
- * A quote must have one substantial passage in common with a paper before that
- * paper can be called its source.  Coverage alone cannot tell a real passage
- * from several stock phrases unioned together: a same-field paper sharing
- * "we recorded from hippocampal CA1", "population activity was not stable" and
- * "behavioural performance remained unchanged" reaches 0.82 coverage while its
- * longest common run is under a third of the quote.
- */
-const MIN_QUOTE_SOURCE_ANCHOR_TOKENS = 12;
-
-/**
- * Whether a located result is strong enough to call this paper the quote's
- * source.  A complete alignment answers yes on its own; anything partial has
- * to clear the answer-time gate's own bars — the same coverage ratio, the same
- * minimum of supported tokens — plus one substantial contiguous passage.
- */
-function locatedResultIdentifiesQuoteSource(
-  result: LivePdfSelectionLocateResult,
-): boolean {
-  const pooled = Number(result.sourceMatchQuoteTokenSupportCoverage);
-  if (!Number.isFinite(pooled)) {
-    // No pooled figure means the whole quote aligned as one span.
-    return true;
-  }
-  const supportedTokens = Number(result.sourceMatchSupportedQuoteTokenCount);
-  const longestRun = Number(result.sourceMatchLongestRunTokenCount);
-  return (
-    pooled >= MIN_NEAR_COMPLETE_QUOTE_SUPPORT_COVERAGE &&
-    (!Number.isFinite(supportedTokens) ||
-      supportedTokens >= MIN_NEAR_COMPLETE_QUOTE_SUPPORTED_TOKENS) &&
-    (!Number.isFinite(longestRun) ||
-      longestRun >= MIN_QUOTE_SOURCE_ANCHOR_TOKENS)
-  );
-}
-
-export const locatedResultIdentifiesQuoteSourceForTests =
-  locatedResultIdentifiesQuoteSource;
-
 /**
  * Papers the conversation itself carries are settled before — and judged more
  * leniently than — a paper that a library label search merely proposed.
@@ -2827,137 +2103,6 @@ function isAuthoritativeCitationCandidate(
   candidate: AssistantCitationPaperCandidate,
 ): boolean {
   return candidate.provenance !== "library-search";
-}
-
-/**
- * Whether a hit found by *opening* a candidate may move the reader.
- *
- * The background verifier refuses a paper that a library search merely proposed
- * when it accounts for only part of the quote.  This path is reached for the
- * papers whose text would not extract in the background, and it must apply the
- * same rule: otherwise a scanned decoy sharing one long phrase walks straight
- * through the gate its extractable twin is held to, and the click parks the
- * user on a paper the answer never used.
- *
- * A paper the conversation itself carries keeps the latitude it has elsewhere —
- * writers stitch quotes, and no single span need cover the whole of one.
- */
-function acceptsOpenedQuoteMatch(params: {
-  authoritative: boolean;
-  result: LivePdfSelectionLocateResult;
-}): boolean {
-  if (params.result.status !== "resolved") return false;
-  if (params.result.computedPageIndex === null) return false;
-  return (
-    params.authoritative || locatedResultIdentifiesQuoteSource(params.result)
-  );
-}
-
-export const acceptsOpenedQuoteMatchForTests = acceptsOpenedQuoteMatch;
-
-/**
- * Read a candidate's PDF text in the background to decide whether it really
- * contains the quote.  This deliberately does not open a reader tab: a click
- * may have several candidates in range and only the winner should ever appear
- * on screen.
- */
-async function verifyQuoteInCitationCandidate(
-  candidate: QuoteTargetCandidate,
-  quoteText: string,
-): Promise<QuoteTargetVerification> {
-  const result = await verifyQuoteLocationForAttachment(
-    candidate.contextItemId,
-    quoteText,
-  );
-  // When the whole quote does not align, the locator falls back to the largest
-  // contiguous span that occurs exactly once.  A short shared phrase must not
-  // be enough to send the reader to a paper the conversation never used — but
-  // "partial" is not the same as "a fragment".  Writers quote by stitching,
-  // and a quote assembled from three passages of the right paper is fully
-  // accounted for by it while no single span covers even half.  So judge on
-  // how much of the quote this document accounts for in total, using the same
-  // threshold the answer-time quote gate already trusts.
-  if (
-    result.status === "resolved" &&
-    !candidate.authoritative &&
-    !locatedResultIdentifiesQuoteSource(result)
-  ) {
-    return {
-      status: "not-found",
-      reason: "Only part of the cited quote appears in this paper.",
-    };
-  }
-  return {
-    // A quote too short to identify a page is a property of the quote, not of
-    // this PDF, so it counts as "not here" rather than "could not be read" —
-    // re-reading it through the viewer would give the same verdict.
-    status:
-      result.status === "selection-too-short" ? "not-found" : result.status,
-    pageIndex: result.computedPageIndex,
-    sourceMatchText: result.sourceMatchText,
-    sourceMatchPageOccurrence: result.sourceMatchPageOccurrence,
-    reason: result.reason,
-  };
-}
-
-/**
- * Opening a paper that turns out not to hold the quote is exactly the tab
- * spam this path exists to avoid, so only the few best guesses are tried.
- */
-const MAX_OPENED_QUOTE_VERIFICATION_CANDIDATES = 3;
-
-/**
- * Last resort for PDFs whose text the background worker cannot read (scanned
- * or otherwise unextractable).  Opening the reader lets the viewer supply text
- * the worker could not, which is how this path behaved before verification
- * moved into the background.
- */
-async function locateQuoteByOpeningCitationCandidates(params: {
-  candidates: AssistantCitationPaperCandidate[];
-  searchTexts: string[];
-}): Promise<{
-  matches: ResolvedQuoteCitationMatch[];
-  reason: string;
-}> {
-  const matches: ResolvedQuoteCitationMatch[] = [];
-  let reason = "";
-  for (const candidate of params.candidates.slice(
-    0,
-    MAX_OPENED_QUOTE_VERIFICATION_CANDIDATES,
-  )) {
-    const reader = await openReaderForItem(candidate.contextItemId);
-    if (!reader) {
-      reason = "Could not open the cited paper.";
-      continue;
-    }
-    for (const searchText of params.searchTexts) {
-      const result = await locateQuoteInLivePdfReader(reader, searchText, {
-        skipFindController: true,
-      });
-      if (
-        acceptsOpenedQuoteMatch({
-          authoritative: isAuthoritativeCitationCandidate(candidate),
-          result,
-        })
-      ) {
-        const pageIndex = Math.floor(result.computedPageIndex as number);
-        matches.push({
-          candidate,
-          pageIndex,
-          // Left unset when the reader has no printed label for this page;
-          // see ResolvedQuoteCitationMatch.pageLabel.
-          pageLabel: getPageLabelForIndex(reader, pageIndex) || undefined,
-          quoteText: searchText,
-          sourceMatchText: result.sourceMatchText,
-          sourceMatchPageOccurrence: result.sourceMatchPageOccurrence,
-        });
-        break;
-      }
-      if (result.reason) reason = result.reason;
-    }
-    if (matches.length) break;
-  }
-  return { matches, reason };
 }
 
 /**
@@ -3097,7 +2242,34 @@ async function navigateUntrustedQuoteCitation(params: {
     pdfCandidateCount: pdfCandidates.length,
     navigationMode: "untrusted-quote",
   });
-  if (!pdfCandidates.length || !searchTexts.length) {
+  const outcome = await navigateToQuote({
+    candidates: buildQuoteTargetCandidates(
+      pdfCandidates,
+      params.extractedCitation,
+    ),
+    // The recorded paper may not hold the quote after all — its item id may
+    // have been reused, or its text may not extract.  Rather than dead-end on
+    // provenance, fall back to looking the paper up like any other quote.
+    moreCandidates: recordedCandidates.length
+      ? async () =>
+          buildQuoteTargetCandidates(
+            (await searchForCandidates()).filter((candidate) =>
+              isPdfBackedCitationCandidate(candidate),
+            ),
+            params.extractedCitation,
+          )
+      : undefined,
+    searchTexts,
+    displayCitationLabel: params.displayCitationLabel,
+    policy: {
+      jumpFallbackTexts: false,
+      rememberPage: true,
+    },
+    trace: (stage, details) =>
+      markCitationNavigationTiming(params.timing, stage, details),
+  });
+
+  if (outcome.kind === "no-candidates") {
     if (params.status) {
       setStatus(
         params.status,
@@ -3109,99 +2281,11 @@ async function navigateUntrustedQuoteCitation(params: {
     }
     return false;
   }
-
-  let candidatesByContextItemId = new Map(
-    pdfCandidates.map((candidate) => [candidate.contextItemId, candidate]),
-  );
-  const verifyCandidates = (
-    candidates: AssistantCitationPaperCandidate[],
-  ): Promise<QuoteTargetResolution> =>
-    resolveVerifiedQuoteTarget({
-      candidates: buildQuoteTargetCandidates(
-        candidates,
-        params.extractedCitation,
-      ),
-      searchTexts,
-      verify: verifyQuoteInCitationCandidate,
-    });
-  let resolution = await verifyCandidates(pdfCandidates);
-  if (resolution.status !== "resolved" && recordedCandidates.length) {
-    // The recorded paper did not hold the quote after all — its item id may
-    // have been reused, or its text may not extract.  Rather than dead-end on
-    // provenance, fall back to looking the paper up like any other quote.
-    const searched = (await searchForCandidates()).filter((candidate) =>
-      isPdfBackedCitationCandidate(candidate),
-    );
-    const fallbackCandidates = searched.filter(
-      (candidate) => !candidatesByContextItemId.has(candidate.contextItemId),
-    );
-    if (fallbackCandidates.length) {
-      candidatesByContextItemId = new Map(
-        [...pdfCandidates, ...fallbackCandidates].map((candidate) => [
-          candidate.contextItemId,
-          candidate,
-        ]),
-      );
-      // Only the papers the first pass skipped are re-read, so the second
-      // verdict covers fewer papers than the click does.  Merging keeps the
-      // recorded paper's standing — a scanned PDF stays eligible for the
-      // viewer fallback instead of being written off by a search that failed
-      // somewhere else.
-      resolution = mergeQuoteTargetResolutions({
-        recorded: resolution,
-        searched: await verifyCandidates(fallbackCandidates),
-      });
-    }
-  }
-  markCitationNavigationTiming(params.timing, "quote verification", {
-    status: resolution.status,
-    // How many PDFs this click had to read. A jump to a paper the answer
-    // recorded should be 1; higher means the label search did the work.
-    pdfsRead: resolution.readCount,
-  });
-
-  let match: ResolvedQuoteCitationMatch | null = null;
-  let lastReason = "The cited quote was not found in the cited paper.";
-  if (resolution.status === "resolved") {
-    const candidate = candidatesByContextItemId.get(resolution.contextItemId);
-    if (candidate) {
-      match = {
-        candidate,
-        pageIndex: resolution.pageIndex,
-        quoteText: resolution.quoteText,
-        sourceMatchText: resolution.sourceMatchText,
-        sourceMatchPageOccurrence: resolution.sourceMatchPageOccurrence,
-      };
-    }
-  } else if (resolution.status === "unverifiable") {
-    // Background text extraction failed for these; fall back to the viewer.
-    const opened = await locateQuoteByOpeningCitationCandidates({
-      candidates: resolution.contextItemIds
-        .map((contextItemId) => candidatesByContextItemId.get(contextItemId))
-        .filter((candidate): candidate is AssistantCitationPaperCandidate =>
-          Boolean(candidate),
-        ),
-      searchTexts,
-    });
-    match = opened.matches[0] || null;
-    if (opened.reason) lastReason = opened.reason;
-    if (!match && !opened.reason) lastReason = resolution.reason;
-  } else {
-    lastReason = resolution.reason;
-  }
-
-  if (!match) {
-    if (params.status) setStatus(params.status, lastReason, "error");
+  if (outcome.kind === "not-found" || outcome.kind === "unverifiable") {
+    if (params.status) setStatus(params.status, outcome.reason, "error");
     return false;
   }
-
-  // Only the verified winner is ever opened, so a click can never leave the
-  // user parked on a paper that does not contain the quote.
-  const reader = await openReaderForItem(match.candidate.contextItemId, {
-    pageIndex: match.pageIndex,
-    pageLabel: match.pageLabel,
-  });
-  if (!reader) {
+  if (outcome.kind === "open-failed") {
     if (params.status) {
       setStatus(
         params.status,
@@ -3211,46 +2295,29 @@ async function navigateUntrustedQuoteCitation(params: {
     }
     return false;
   }
-  const pageLabel =
-    getPageLabelForIndex(reader, match.pageIndex) ||
-    match.pageLabel ||
-    `${match.pageIndex + 1}`;
-
-  const paragraphJump = await attemptCitationParagraphJump({
-    reader,
-    contextItemId: match.candidate.contextItemId,
-    displayCitationLabel: params.displayCitationLabel,
-    quoteText: match.quoteText,
-    pageIndex: match.pageIndex,
-    pageLabel,
-    sourceMatchPageOccurrence: match.sourceMatchPageOccurrence,
-    verifiedSourceMatchText: match.sourceMatchText,
-  });
-  const jumpedLabel = resolveJumpedPageLabel(reader, paragraphJump, pageLabel);
-  if (paragraphJump.matched) {
-    rememberCachedCitationPage(
-      match.candidate.contextItemId,
-      match.quoteText,
-      paragraphJump.matchedPageIndex ?? match.pageIndex,
-      jumpedLabel,
-    );
+  if (outcome.kind === "jumped") {
     updateCitationButtonPage(
       params.button,
       params.displayCitationLabel,
-      jumpedLabel,
+      outcome.pageLabel,
     );
   }
   if (params.status) {
-    const statusMessage = paragraphJump.matched
-      ? buildParagraphJumpSuccessStatus(jumpedLabel, paragraphJump)
-      : buildParagraphJumpFailureStatus(jumpedLabel, paragraphJump);
+    const statusMessage =
+      outcome.kind === "jumped"
+        ? buildParagraphJumpSuccessStatus(
+            outcome.pageLabel,
+            outcome.jump,
+            outcome.samePageCopyCount,
+          )
+        : buildParagraphJumpFailureStatus(outcome.pageLabel, outcome.jump);
     setStatus(
       params.status,
       statusMessage,
-      paragraphJump.matched ? "ready" : "error",
+      outcome.kind === "jumped" ? "ready" : "error",
     );
   }
-  return paragraphJump.matched;
+  return outcome.kind === "jumped";
 }
 
 async function resolveAndNavigateAssistantCitation(params: {
@@ -3350,6 +2417,23 @@ async function resolveAndNavigateAssistantCitation(params: {
       extractedCitation,
     });
     if (nonPdfCandidate) {
+      // A paper with no PDF: its abstract quote is from its Zotero record.
+      const opened =
+        quoteCitation?.sourceChunkKind === "abstract"
+          ? await openPaperForAbstractQuote(quoteCitation)
+          : "failed";
+      if (opened !== "failed") {
+        timingOutcome = `abstract-${opened}`;
+        if (status)
+          setStatus(
+            status,
+            opened === "opened"
+              ? "This quote is from the paper's abstract: opened the paper at its first page."
+              : "This quote is from the paper's abstract: selected the paper in the library.",
+            "ready",
+          );
+        return;
+      }
       if (status)
         setStatus(
           status,
@@ -3398,512 +2482,111 @@ async function resolveAndNavigateAssistantCitation(params: {
       return;
     }
 
-    let lastReason = "Could not resolve the cited quote to a unique page.";
-
-    // Cache check — skip rank-0 candidates to avoid stale entries from
-    // whatever PDF happens to be open winning over the actual cited paper.
-    for (const candidate of orderedCandidates) {
-      if (!isPdfBackedCitationCandidate(candidate)) continue;
-      if (
-        !isAutoNavigableCitationCandidate(candidate, autoNavigableCandidateKeys)
-      )
-        continue;
-      const cached = await navigateToCachedCitationPage(
-        candidate.contextItemId,
-        normalizedQuoteText,
-        params.displayCitationLabel,
-        {
-          citationId: quoteCitation?.id,
-          sourceFingerprint: quoteCitation?.sourceFingerprint,
-          sourceMatchPageOccurrence: quoteCitation?.sourceMatchPageOccurrence,
-          preferredFullQuoteText,
-          verifiedFullSpan,
-        },
-      );
-      if (cached) {
-        markCitationNavigationTiming(timing, "cache lookup", {
-          cache: "verified-page",
-          contextItemId: cached.contextItemId,
-        });
-        const effectiveLabel = resolveJumpedPageLabel(
-          cached.reader,
-          cached.paragraphJump,
-          cached.pageLabel,
-        );
-        if (cached.paragraphJump.matched) {
-          // Use FindController's actual page if it landed somewhere different
-          // than the cached (possibly wrong) page.
-          rememberCachedCitationPage(
-            cached.contextItemId,
-            normalizedQuoteText,
-            cached.paragraphJump.matchedPageIndex ?? cached.pageIndex,
-            effectiveLabel,
-          );
-          updateCitationButtonPage(
-            params.button,
-            params.displayCitationLabel,
-            effectiveLabel,
-          );
-          if (status) {
-            setStatus(
-              status,
-              buildParagraphJumpSuccessStatus(
-                effectiveLabel,
-                cached.paragraphJump,
-              ),
-              "ready",
-            );
-          }
-          timingOutcome = "verified-cache";
-          quoteJumpSucceeded = true;
-          return;
-        }
-        lastReason = buildParagraphJumpFailureStatus(
-          effectiveLabel,
-          cached.paragraphJump,
-        );
-        // A stale/early cache miss is not a verdict. Continue to the full
-        // live-PDF locator before deciding that a quote is unsearchable.
-      }
-    }
-    markCitationNavigationTiming(timing, "cache lookup", {
-      cache: "verified-page",
-      result: "miss",
-    });
-
-    // Hidden page-index cache — never shown during render, but lets click
-    // navigation jump to the likely page immediately before FindController
-    // verifies/refines the paragraph and page label.
-    for (const candidate of orderedCandidates) {
-      if (!isPdfBackedCitationCandidate(candidate)) continue;
-      if (
-        !isAutoNavigableCitationCandidate(candidate, autoNavigableCandidateKeys)
-      )
-        continue;
-      const hiddenLocation =
+    // Only candidates a click may navigate to on its own are tried.
+    const navigableCandidates = orderedCandidates.filter(
+      (candidate) =>
+        isPdfBackedCitationCandidate(candidate) &&
+        isAutoNavigableCitationCandidate(candidate, autoNavigableCandidateKeys),
+    );
+    if (status) setStatus(status, "Locating cited quote...", "sending");
+    const outcome = await navigateToQuote({
+      // A page cache that already places the quote in a paper (a verified
+      // jump, or the hidden location the render warmed) puts that paper
+      // first. It never moves the reader: the paper is still read first.
+      candidates: buildQuoteTargetCandidates(
+        navigableCandidates,
+        extractedCitation,
+      ).map((candidate) =>
+        lookupCitationPage({
+          contextItemId: candidate.contextItemId,
+          quoteText: normalizedQuoteText,
+        }) ||
         lookupCachedQuoteLocationForAttachment(
           candidate.contextItemId,
           normalizedQuoteText,
-        ) ??
-        (await warmQuoteLocationCacheForAttachment(
-          candidate.contextItemId,
-          normalizedQuoteText,
-        ));
-      if (!hiddenLocation) continue;
-      const cached = await navigateToHiddenQuoteLocation({
-        contextItemId: candidate.contextItemId,
-        quoteText: normalizedQuoteText,
-        displayCitationLabel: params.displayCitationLabel,
-        pageIndex: hiddenLocation.pageIndex,
-        citationId: quoteCitation?.id,
-        sourceFingerprint:
-          quoteCitation?.sourceFingerprint || hiddenLocation.sourceFingerprint,
-        sourceMatchPageOccurrence:
-          quoteCitation?.sourceMatchPageOccurrence ??
-          hiddenLocation.sourceMatchPageOccurrence,
-        preferredFullQuoteText,
-        verifiedSourceMatchText: hiddenLocation.sourceMatchText,
-        verifiedFullSpan,
-      });
-      if (!cached) continue;
-      markCitationNavigationTiming(timing, "cache lookup", {
-        cache: "hidden-quote-location",
-        contextItemId: cached.contextItemId,
-      });
-
-      const effectiveLabel = resolveJumpedPageLabel(
-        cached.reader,
-        cached.paragraphJump,
-        cached.pageLabel,
-      );
-      if (cached.paragraphJump.matched) {
-        rememberCachedCitationPage(
-          cached.contextItemId,
-          normalizedQuoteText,
-          cached.paragraphJump.matchedPageIndex ?? cached.pageIndex,
-          effectiveLabel,
-        );
-        updateCitationButtonPage(
-          params.button,
-          params.displayCitationLabel,
-          effectiveLabel,
-        );
-        if (status) {
-          setStatus(
-            status,
-            buildParagraphJumpSuccessStatus(
-              effectiveLabel,
-              cached.paragraphJump,
-            ),
-            "ready",
-          );
-        }
-        timingOutcome = "hidden-cache";
-        quoteJumpSucceeded = true;
-        return;
-      }
-      lastReason = buildParagraphJumpFailureStatus(
-        effectiveLabel,
-        cached.paragraphJump,
-      );
-      // The hidden cache is only a fast page hint. Failed verification falls
-      // through to an exhaustive live search.
-    }
-    markCitationNavigationTiming(timing, "cache lookup", {
-      cache: "hidden-quote-location",
-      result: "miss",
-    });
-
-    // Stored quote page hint — non-authoritative fast first paint after
-    // verified caches miss. navigateToStoredQuotePageHint calls
-    // attemptCitationParagraphJump, and failures continue to full
-    // quote-location fallback instead of treating the hinted page as proof.
-    const storedPageHint =
-      navigationMode === "trusted-quote"
-        ? resolveQuoteCitationPageHint(quoteCitation)
-        : null;
-    const hintedCandidate = storedPageHint
-      ? selectSingleAutoNavigablePdfHintCandidate({
-          orderedCandidates,
-          autoNavigableCandidateKeys,
-        })
-      : null;
-    if (storedPageHint && hintedCandidate) {
-      if (status) {
-        setStatus(status, "Opening cited page hint...", "sending");
-      }
-      const hinted = await navigateToStoredQuotePageHint({
-        contextItemId: hintedCandidate.contextItemId,
-        quoteText: normalizedQuoteText,
-        displayCitationLabel: params.displayCitationLabel,
-        pageHint: storedPageHint,
+        )
+          ? { ...candidate, cachedPage: true }
+          : candidate,
+      ),
+      searchTexts: [normalizedQuoteText],
+      preferredFullQuoteText,
+      displayCitationLabel: params.displayCitationLabel,
+      certificate: {
         citationId: quoteCitation?.id,
         sourceFingerprint: quoteCitation?.sourceFingerprint,
         sourceMatchPageOccurrence: quoteCitation?.sourceMatchPageOccurrence,
-        preferredFullQuoteText,
+        // The stored page hint only picks among identical copies of the
+        // quote; it never opens or moves a reader.
+        pageIndex: normalizeStoredPageHintIndex(quoteCitation?.pageHintIndex),
         verifiedFullSpan,
-        onReaderOpened: () => {
-          markCitationNavigationTiming(timing, "hint open", {
-            contextItemId: hintedCandidate.contextItemId,
-            pageHint: storedPageHint,
-          });
-          if (status) {
-            setStatus(status, "Verifying cited quote...", "sending");
-          }
-        },
-      });
-      if (hinted) {
-        markCitationNavigationTiming(timing, "paragraph jump", {
-          source: "stored-page-hint",
-          contextItemId: hinted.contextItemId,
-          matched: hinted.paragraphJump.matched,
-          matchedPageIndex: hinted.paragraphJump.matchedPageIndex,
-        });
-        const effectiveLabel = resolveJumpedPageLabel(
-          hinted.reader,
-          hinted.paragraphJump,
-          hinted.pageLabel,
-        );
-        if (hinted.paragraphJump.matched) {
-          rememberCachedCitationPage(
-            hinted.contextItemId,
-            normalizedQuoteText,
-            hinted.paragraphJump.matchedPageIndex ?? hinted.pageIndex,
-            effectiveLabel,
+      },
+      policy: {
+        rememberPage: true,
+        // Only a click that resolved no candidate at all searches whatever
+        // PDF is open.
+        activeReaderFallback: !orderedCandidates.length,
+      },
+      trace: (stage, details) =>
+        markCitationNavigationTiming(timing, stage, details),
+    });
+    timingOutcome = outcome.kind === "jumped" ? outcome.tier : outcome.kind;
+    // An abstract quote may come from the Zotero record, which has no page:
+    // when no PDF page holds it, the click opens the paper instead.
+    if (
+      quoteCitation?.sourceChunkKind === "abstract" &&
+      (outcome.kind === "not-found" ||
+        outcome.kind === "unverifiable" ||
+        outcome.kind === "no-candidates")
+    ) {
+      const opened = await openPaperForAbstractQuote(quoteCitation);
+      if (opened !== "failed") {
+        timingOutcome = `abstract-${opened}`;
+        if (status)
+          setStatus(
+            status,
+            opened === "opened"
+              ? "This quote is from the paper's abstract: opened the paper at its first page."
+              : "This quote is from the paper's abstract: selected the paper in the library.",
+            "ready",
           );
-          updateCitationButtonPage(
-            params.button,
-            params.displayCitationLabel,
-            effectiveLabel,
-          );
-          if (status) {
-            setStatus(
-              status,
-              buildParagraphJumpSuccessStatus(
-                effectiveLabel,
-                hinted.paragraphJump,
-              ),
-              "ready",
-            );
-          }
-          timingOutcome = "stored-page-hint";
-          quoteJumpSucceeded = true;
-          return;
-        }
-        lastReason = buildParagraphJumpFailureStatus(
-          effectiveLabel,
-          hinted.paragraphJump,
-        );
-        // Wrong or unverified stored hint: continue to full quote-location fallback.
-      } else {
-        markCitationNavigationTiming(timing, "hint open", {
-          result: "unresolved",
-          pageHint: storedPageHint,
-        });
+        return;
       }
     }
-
-    // Use the explicit page as a navigation hint only when we do not already
-    // have a verified cached page for this quote. The cache stores the
-    // authoritative page after eager resolution or a FindController jump.
-    const explicitPageLabel = sanitizeText(
-      params.button.dataset.citationPageLabel || "",
-    ).trim();
-    if (explicitPageLabel) {
-      const bestRanked = orderedCandidates.find(
-        (c) =>
-          isPdfBackedCitationCandidate(c) &&
-          isAutoNavigableCitationCandidate(c, autoNavigableCandidateKeys),
+    if (outcome.kind === "jumped") {
+      updateCitationButtonPage(
+        params.button,
+        params.displayCitationLabel,
+        outcome.pageLabel,
       );
-      if (bestRanked) {
-        const target = await openReaderForItem(bestRanked.contextItemId);
-        if (target) {
-          const pageIndex = resolvePageIndexForLabel(target, explicitPageLabel);
-          if (pageIndex === null) {
-            lastReason = `Could not resolve cited page label "${explicitPageLabel}".`;
-          } else {
-            const paragraphJump = await attemptCitationParagraphJump({
-              reader: target,
-              contextItemId: bestRanked.contextItemId,
-              displayCitationLabel: params.displayCitationLabel,
-              quoteText: normalizedQuoteText,
-              pageIndex,
-              pageLabel: explicitPageLabel,
-              citationId: quoteCitation?.id,
-              sourceFingerprint: quoteCitation?.sourceFingerprint,
-              sourceMatchPageOccurrence:
-                quoteCitation?.sourceMatchPageOccurrence,
-              preferredFullQuoteText,
-              verifiedFullSpan,
-            });
-            const jumpedLabel = resolveJumpedPageLabel(
-              target,
-              paragraphJump,
-              explicitPageLabel,
-            );
-            if (paragraphJump.matched) {
-              rememberCachedCitationPage(
-                bestRanked.contextItemId,
-                normalizedQuoteText,
-                paragraphJump.matchedPageIndex ?? pageIndex,
-                jumpedLabel,
-              );
-              updateCitationButtonPage(
-                params.button,
-                params.displayCitationLabel,
-                jumpedLabel,
-              );
-              if (status) {
-                setStatus(
-                  status,
-                  buildParagraphJumpSuccessStatus(jumpedLabel, paragraphJump),
-                  "ready",
-                );
-              }
-              timingOutcome = "explicit-page-hint";
-              quoteJumpSucceeded = true;
-              return;
-            }
-            lastReason = buildParagraphJumpFailureStatus(
-              jumpedLabel,
-              paragraphJump,
-            );
-            // A rendered page label is only a hint. Continue through the full
-            // PDF text before returning a failure.
-          }
-        }
-      }
-    }
-
-    if (status) setStatus(status, "Locating cited quote...", "sending");
-
-    // Last-resort: if there are still no candidates, try the active reader
-    // directly without needing a candidate entry.
-    if (!orderedCandidates.length) {
-      const activeReader = getActiveReaderForSelectedTab();
-      if (activeReader) {
-        markCitationNavigationTiming(timing, "full quote locate", {
-          source: "active-reader",
-          phase: "start",
-        });
-        const result = await locateQuoteInLivePdfReader(
-          activeReader,
-          normalizedQuoteText,
-          { skipFindController: true, exactOnly: true },
+      if (status) {
+        setStatus(
+          status,
+          buildParagraphJumpSuccessStatus(
+            outcome.pageLabel,
+            outcome.jump,
+            outcome.samePageCopyCount,
+          ),
+          "ready",
         );
-        markCitationNavigationTiming(timing, "full quote locate", {
-          source: "active-reader",
-          status: result.status,
-          computedPageIndex: result.computedPageIndex,
-        });
-        if (result.status === "resolved" && result.computedPageIndex !== null) {
-          const pageIndex = Math.floor(result.computedPageIndex);
-          const pageLabel =
-            getPageLabelForIndex(activeReader, pageIndex) || `${pageIndex + 1}`;
-          const paragraphJump = await attemptCitationParagraphJump({
-            reader: activeReader,
-            contextItemId: getReaderItemId(activeReader),
-            displayCitationLabel: params.displayCitationLabel,
-            quoteText: normalizedQuoteText,
-            pageIndex,
-            pageLabel,
-            citationId: quoteCitation?.id,
-            sourceFingerprint: quoteCitation?.sourceFingerprint,
-            sourceMatchPageOccurrence:
-              quoteCitation?.sourceMatchPageOccurrence ??
-              result.sourceMatchPageOccurrence,
-            preferredFullQuoteText,
-            verifiedSourceMatchText: result.sourceMatchText,
-            verifiedFullSpan,
-          });
-          markCitationNavigationTiming(timing, "paragraph jump", {
-            source: "full-quote-locate-active-reader",
-            matched: paragraphJump.matched,
-            matchedPageIndex: paragraphJump.matchedPageIndex,
-          });
-          const jumpedLabel = resolveJumpedPageLabel(
-            activeReader,
-            paragraphJump,
-            pageLabel,
-          );
-          if (paragraphJump.matched) {
-            rememberCachedCitationPage(
-              getReaderItemId(activeReader),
-              normalizedQuoteText,
-              paragraphJump.matchedPageIndex ?? pageIndex,
-              jumpedLabel,
-            );
-            updateCitationButtonPage(
-              params.button,
-              params.displayCitationLabel,
-              jumpedLabel,
-            );
-            if (status) {
-              setStatus(
-                status,
-                buildParagraphJumpSuccessStatus(jumpedLabel, paragraphJump),
-                "ready",
-              );
-            }
-            timingOutcome = "full-search-active-reader";
-            quoteJumpSucceeded = true;
-            return;
-          }
-          lastReason = buildParagraphJumpFailureStatus(
-            jumpedLabel,
-            paragraphJump,
-          );
-        }
-        if (result.status !== "resolved") {
-          if (result.reason) lastReason = result.reason;
-          else if (result.status === "not-found")
-            lastReason = "The cited quote was not found in the paper text.";
-          else if (result.status === "ambiguous")
-            lastReason = "The cited quote matched multiple pages.";
-        }
-      } else {
-        lastReason = "No PDF reader is currently open.";
       }
+      quoteJumpSucceeded = true;
+      return;
     }
-
-    for (const candidate of orderedCandidates) {
-      if (!isPdfBackedCitationCandidate(candidate)) continue;
-      if (
-        !isAutoNavigableCitationCandidate(candidate, autoNavigableCandidateKeys)
-      )
-        continue;
-      const reader = await openReaderForItem(candidate.contextItemId);
-      if (!reader) {
-        lastReason = "Could not open the cited paper.";
-        continue;
-      }
-      markCitationNavigationTiming(timing, "full quote locate", {
-        source: "candidate",
-        contextItemId: candidate.contextItemId,
-        phase: "start",
-      });
-      const result = await locateQuoteInLivePdfReader(
-        reader,
-        normalizedQuoteText,
-        { skipFindController: true, exactOnly: true },
+    if (status) {
+      setStatus(
+        status,
+        outcome.kind === "page-only"
+          ? outcome.differentCopy
+            ? DIFFERENT_COPY_STATUS
+            : buildParagraphJumpFailureStatus(outcome.pageLabel, outcome.jump)
+          : outcome.kind === "open-failed"
+            ? "Could not open the cited paper."
+            : outcome.kind === "no-candidates"
+              ? "Could not resolve the cited quote to a unique page."
+              : outcome.reason,
+        "error",
       );
-      markCitationNavigationTiming(timing, "full quote locate", {
-        source: "candidate",
-        contextItemId: candidate.contextItemId,
-        status: result.status,
-        computedPageIndex: result.computedPageIndex,
-      });
-      if (result.status === "resolved" && result.computedPageIndex !== null) {
-        const pageIndex = Math.floor(result.computedPageIndex);
-        const pageLabel =
-          getPageLabelForIndex(reader, pageIndex) || `${pageIndex + 1}`;
-        const paragraphJump = await attemptCitationParagraphJump({
-          reader,
-          contextItemId: candidate.contextItemId,
-          displayCitationLabel: params.displayCitationLabel,
-          quoteText: normalizedQuoteText,
-          pageIndex,
-          pageLabel,
-          citationId: quoteCitation?.id,
-          sourceFingerprint: quoteCitation?.sourceFingerprint,
-          sourceMatchPageOccurrence:
-            quoteCitation?.sourceMatchPageOccurrence ??
-            result.sourceMatchPageOccurrence,
-          preferredFullQuoteText,
-          verifiedSourceMatchText: result.sourceMatchText,
-          verifiedFullSpan,
-        });
-        markCitationNavigationTiming(timing, "paragraph jump", {
-          source: "full-quote-locate-candidate",
-          contextItemId: candidate.contextItemId,
-          matched: paragraphJump.matched,
-          matchedPageIndex: paragraphJump.matchedPageIndex,
-        });
-        const jumpedLabel = resolveJumpedPageLabel(
-          reader,
-          paragraphJump,
-          pageLabel,
-        );
-        if (paragraphJump.matched) {
-          rememberCachedCitationPage(
-            candidate.contextItemId,
-            normalizedQuoteText,
-            paragraphJump.matchedPageIndex ?? pageIndex,
-            jumpedLabel,
-          );
-          updateCitationButtonPage(
-            params.button,
-            params.displayCitationLabel,
-            jumpedLabel,
-          );
-          if (status) {
-            setStatus(
-              status,
-              buildParagraphJumpSuccessStatus(jumpedLabel, paragraphJump),
-              "ready",
-            );
-          }
-          timingOutcome = "full-search-candidate";
-          quoteJumpSucceeded = true;
-          return;
-        }
-        lastReason = buildParagraphJumpFailureStatus(
-          jumpedLabel,
-          paragraphJump,
-        );
-        continue;
-      }
-      if (result.reason) {
-        lastReason = result.reason;
-      } else if (result.status === "ambiguous") {
-        lastReason = "The cited quote matched multiple pages.";
-      } else if (result.status === "not-found") {
-        lastReason = "The cited quote was not found in the paper text.";
-      }
     }
-
-    if (status) setStatus(status, lastReason, "error");
-    timingOutcome = "not-found";
   } catch (error) {
     timingOutcome = "error";
     appLogger.warn("LLM: Failed to navigate assistant citation", error);
@@ -3966,6 +2649,19 @@ async function waitForTaskPaperPassageReader(reader: any): Promise<boolean> {
   return true;
 }
 
+/** A Task progress read's recorded page index, when it is a valid one. */
+function normalizeTaskPaperPassagePageIndex(
+  value: unknown,
+): number | undefined {
+  const pageIndex = Number(value);
+  return value !== undefined &&
+    value !== null &&
+    Number.isFinite(pageIndex) &&
+    pageIndex >= 0
+    ? Math.floor(pageIndex)
+    : undefined;
+}
+
 function formatStatus(
   template: string,
   values: Record<string, string | number>,
@@ -3984,6 +2680,37 @@ function resolveTaskPaperPassagePdf(
     if (itemId <= 0) continue;
     const pdf = getFirstPdfAttachment(Zotero.Items.get(itemId) || null);
     if (pdf) return pdf;
+  }
+  return null;
+}
+
+/**
+ * The first quote chip under `root` that cites the library paper, in the
+ * answer of `runId` when one is given, for Task progress's "Show in answer".
+ */
+export function findCitationChipForItem(
+  root: ParentNode,
+  itemId: number,
+  runId?: string,
+): HTMLElement | null {
+  const buttons = Array.from(
+    root.querySelectorAll("button.llm-citation-icon"),
+  ) as HTMLButtonElement[];
+  for (const button of buttons) {
+    if (runId && citationButtonAgentRunIdCache.get(button) !== runId) continue;
+    const candidates = citationButtonCandidateCache.get(button) || [];
+    const cites = candidates.some(
+      (candidate) =>
+        candidate.paperContext?.itemId === itemId ||
+        candidate.displayPaperContext?.itemId === itemId,
+    );
+    if (cites) {
+      return (
+        (button.closest(
+          ".llm-citation-row, .llm-citation-inline-wrap",
+        ) as HTMLElement | null) || button
+      );
+    }
   }
   return null;
 }
@@ -4050,88 +2777,45 @@ export async function navigateToTaskPaperPassage(params: {
       target.cleanedSnippet,
       target.rawSnippet,
     );
-    const pageLabel = taskPaperPassagePageLabel(target.label);
+    const pageLabel = taskPaperPassageTargetPageLabel(target);
     const displayLabel = target.label || "Task progress passage";
 
     if (searchTexts.length) {
       report(t("Locating this passage…"), "sending");
-      let match: {
-        pageIndex: number;
-        pageLabel?: string;
-        quoteText: string;
-        sourceMatchText?: string;
-        sourceMatchPageOccurrence?: number;
-      } | null = null;
-      // The paper is known, so it is the one authoritative candidate: a
-      // passage that only partly aligns (clipped, TeX dropped) still counts.
-      const resolution = await resolveVerifiedQuoteTarget({
+      const outcome = await navigateToQuote({
+        // The paper is known, so it is the one authoritative candidate: a
+        // passage that only partly aligns (clipped, TeX dropped) still counts.
         candidates: [
           { contextItemId: pdfId, authoritative: true, labelRank: 0 },
         ],
         searchTexts,
-        verify: verifyQuoteInCitationCandidate,
+        displayCitationLabel: displayLabel,
+        // The background worker could not read the PDF: let the viewer, when
+        // the attachment is one a citation could open.
+        openableInViewer: (contextItemId) =>
+          Boolean(buildCandidateForContextItemId(contextItemId)),
+        policy: {
+          jumpFallbackTexts: true,
+          rememberPage: false,
+        },
       });
-      if (resolution.status === "resolved") {
-        match = {
-          pageIndex: resolution.pageIndex,
-          quoteText: resolution.quoteText,
-          sourceMatchText: resolution.sourceMatchText,
-          sourceMatchPageOccurrence: resolution.sourceMatchPageOccurrence,
-        };
-      } else if (resolution.status === "unverifiable") {
-        // The background worker could not read the PDF: let the viewer.
-        const candidate = buildCandidateForContextItemId(pdfId);
-        if (candidate) {
-          const opened = await locateQuoteByOpeningCitationCandidates({
-            candidates: [candidate],
-            searchTexts,
-          });
-          match = opened.matches[0] || null;
-        }
+      if (outcome.kind === "open-failed") {
+        report(t("Could not open the paper."), "error");
+        return "failed";
       }
-      if (match) {
-        const reader = await openReaderForItem(pdfId, {
-          pageIndex: match.pageIndex,
-          pageLabel: match.pageLabel,
-        });
-        if (!reader) {
-          report(t("Could not open the paper."), "error");
-          return "failed";
-        }
-        const matchPageLabel =
-          getPageLabelForIndex(reader, match.pageIndex) ||
-          match.pageLabel ||
-          `${match.pageIndex + 1}`;
-        const paragraphJump = await attemptCitationParagraphJump({
-          reader,
-          contextItemId: pdfId,
-          displayCitationLabel: displayLabel,
-          quoteText: match.quoteText,
-          pageIndex: match.pageIndex,
-          pageLabel: matchPageLabel,
-          sourceMatchPageOccurrence: match.sourceMatchPageOccurrence,
-          verifiedSourceMatchText: match.sourceMatchText,
-          // Never `verifiedFullSpan`: it would switch off the page's
-          // largest-unique-partial-span fallback this passage may need.
-          fallbackQuoteTexts: searchTexts,
-        });
-        const jumpedLabel = resolveJumpedPageLabel(
-          reader,
-          paragraphJump,
-          matchPageLabel,
+      if (outcome.kind === "jumped") {
+        report(
+          formatStatus("Jumped to the passage (page {page})", {
+            page: outcome.pageLabel,
+          }),
+          "ready",
         );
-        if (paragraphJump.matched) {
-          report(
-            formatStatus("Jumped to the passage (page {page})", {
-              page: jumpedLabel,
-            }),
-            "ready",
-          );
-          return "jumped";
-        }
+        return "jumped";
+      }
+      if (outcome.kind === "page-only") {
         report(
           formatStatus("Opened page {page}; couldn't highlight this passage", {
-            page: jumpedLabel,
+            page: outcome.pageLabel,
           }),
           "warning",
         );
@@ -4148,14 +2832,30 @@ export async function navigateToTaskPaperPassage(params: {
       return "failed";
     }
     Zotero.getMainWindow()?.focus();
-    if (pageLabel) {
+    const recordedPageIndex = normalizeTaskPaperPassagePageIndex(
+      target.pageIndex,
+    );
+    if (recordedPageIndex !== undefined || pageLabel) {
       const ready = await waitForTaskPaperPassageReader(reader);
-      const pageIndex = ready
-        ? resolvePageIndexForLabel(reader, pageLabel)
-        : null;
+      // A read that recorded its page index goes to that page; its label is
+      // only shown. A read saved before reads recorded one has a label that
+      // was a page number guessed from the index, so it is read as a page
+      // number and never matched against the PDF's printed labels.
+      const pageIndex =
+        recordedPageIndex ??
+        (ready ? resolvePageIndexForPageNumberLabel(reader, pageLabel) : null);
+      // Navigation takes only the reader's own printed label.
+      const readerPageLabel =
+        pageIndex !== null
+          ? getPageLabelForIndex(reader, pageIndex)
+          : undefined;
+      const shownPageLabel =
+        readerPageLabel ||
+        pageLabel ||
+        (pageIndex !== null ? `${pageIndex + 1}` : "");
       if (pageIndex !== null && searchTexts.length) {
         report(t("Locating this passage…"), "sending");
-        await navigateReaderToPage(reader, pageIndex, pageLabel);
+        await navigateReaderToPage(reader, pageIndex, readerPageLabel);
         const paragraphJump = await attemptCitationParagraphJump({
           reader,
           contextItemId: pdfId,
@@ -4163,12 +2863,17 @@ export async function navigateToTaskPaperPassage(params: {
           quoteText: searchTexts[0],
           fallbackQuoteTexts: searchTexts.slice(1),
           pageIndex,
-          pageLabel,
+          ...(readerPageLabel ? { pageLabel: readerPageLabel } : {}),
         });
         if (paragraphJump.matched) {
           report(
             formatStatus("Jumped to the passage (page {page})", {
-              page: resolveJumpedPageLabel(reader, paragraphJump, pageLabel),
+              page: citationPageDisplayLabel(
+                jumpedPage(reader, paragraphJump, {
+                  pageIndex,
+                  pageLabel: readerPageLabel,
+                }),
+              ),
             }),
             "ready",
           );
@@ -4177,14 +2882,14 @@ export async function navigateToTaskPaperPassage(params: {
       }
       if (
         pageIndex !== null &&
-        (await navigateReaderToPage(reader, pageIndex, pageLabel))
+        (await navigateReaderToPage(reader, pageIndex, readerPageLabel))
       ) {
         report(
           formatStatus(
             searchTexts.length
               ? "Couldn't find this passage in the PDF; opened page {page}"
               : "Opened page {page}",
-            { page: pageLabel },
+            { page: shownPageLabel },
           ),
           searchTexts.length ? "warning" : "ready",
         );
@@ -4259,9 +2964,6 @@ function refreshAllCitationButtonPages(
     // Best-effort refresh — don't crash if DOM structure is unexpected
   }
 }
-
-export const refreshAllCitationButtonPagesForTests =
-  refreshAllCitationButtonPages;
 
 function resolveMatchingCandidatesForExtractedCitation(
   extractedCitation: ExtractedCitationLabel,
@@ -4378,11 +3080,6 @@ function createCitationButton(params: {
   textSpan.setAttribute("tabindex", "0");
   const navigationDisplayCitationLabel =
     matchedDisplayLabel || displayCitationLabel;
-  const labelText = formatCitationDisplayTextWithPage(
-    baseLabelText,
-    verifiedPageLabel,
-  );
-  textSpan.textContent = labelText;
   container.appendChild(textSpan);
 
   // --- Icon button (label and icon both activate the same jump) ---
@@ -4412,7 +3109,7 @@ function createCitationButton(params: {
   citationButtonNavigationModeCache.set(citationButton, navigationMode);
   citationButton.dataset.citationNavigationMode = navigationMode;
   citationButton.dataset.loading = "false";
-  citationButton.dataset.citationSyncKey = `${normalizeCitationLabel(baseSourceLabel)}\u241f${normalizeQuoteKey(params.quoteText)}`;
+  citationButton.dataset.citationSyncKey = `${normalizeCitationLabel(baseSourceLabel)}\u241f${quoteComparisonKey(params.quoteText)}`;
   citationButton.dataset.citationContextItemIds =
     buildCitationContextItemIdsDataset(params.candidates);
   const primaryContextItemId = parseCitationContextItemIds(
@@ -4421,10 +3118,6 @@ function createCitationButton(params: {
   if (primaryContextItemId) {
     citationButton.dataset.primaryCitationContextItemId =
       String(primaryContextItemId);
-  }
-  if (params.extractedCitation.pageLabel) {
-    citationButton.dataset.citationPageLabel =
-      params.extractedCitation.pageLabel;
   }
 
   // Tooltip: show a preview of the quoted text, or fallback to paper title
@@ -4441,11 +3134,6 @@ function createCitationButton(params: {
       ? `Jump to: ${paperTitle}`
       : "Jump to cited source";
   }
-  citationButton.setAttribute(
-    "aria-label",
-    `Jump to cited source: ${navigationDisplayCitationLabel}`,
-  );
-
   const handleCitationClick = (anchorElement?: Element | null) => {
     persistPendingChatScrollRestoreForElement(
       params.body,
@@ -4500,6 +3188,11 @@ function createCitationButton(params: {
   citationButton.addEventListener("keydown", handleCitationKeyDown);
 
   container.appendChild(citationButton);
+  setCitationButtonLabel(
+    citationButton,
+    navigationDisplayCitationLabel,
+    verifiedPageLabel,
+  );
 
   return container;
 }
@@ -4547,9 +3240,6 @@ function resolveQuoteCitationCandidates(
     : [];
 }
 
-export const resolveQuoteCitationCandidatesForTests =
-  resolveQuoteCitationCandidates;
-
 function resolveStoredQuoteCitationCandidates(
   citation: QuoteCitation,
 ): AssistantCitationPaperCandidate[] {
@@ -4596,9 +3286,6 @@ function resolveStoredQuoteCitationCandidates(
 
   return out;
 }
-
-export const getQuoteCitationLookupTextForTests =
-  resolveQuoteCitationLookupText;
 
 function getQuoteCitationDisplayText(citation: QuoteCitation): string {
   const displayText = stripQuoteCitationAnchorsFromDisplayText(
@@ -4674,20 +3361,6 @@ function hasActiveQuoteCardTextSelection(wrapper: HTMLElement): boolean {
   return false;
 }
 
-function renderQuoteCardMarkdownInto(
-  target: HTMLElement,
-  quoteText: string,
-  ownerDoc: Document,
-): void {
-  const safeText = sanitizeText(quoteText || "").trim();
-  if (!safeText) return;
-  const container = ownerDoc.createElement("div");
-  renderRenderedMarkdownInto(container, safeText, ownerDoc);
-  if (!appendQuoteCardBodyContent(target, container)) {
-    target.textContent = safeText;
-  }
-}
-
 export function buildQuoteCardPreviewText(quoteText: string): string {
   // A collapsed verified card is still a quotation. Keep inline Markdown-like
   // delimiters literal because they may be source text, not presentation markup.
@@ -4700,46 +3373,10 @@ function renderQuoteCardBodyMarkdown(
   body: HTMLElement,
   quoteText: string,
   ownerDoc: Document,
+  scopeSource?: Element,
 ): void {
-  renderQuoteCardMarkdownInto(body, quoteText, ownerDoc);
+  renderQuoteCardMarkdownInto(body, quoteText, ownerDoc, scopeSource);
 }
-
-// Markdown that sanitizes down to nothing still leaves nodes behind: the
-// renderer swaps a disallowed element for an empty text node rather than
-// dropping it. Node presence therefore proves nothing about what the reader
-// will see, so ask for text or for an element that paints on its own. A lone
-// <br> is deliberately absent — it occupies no visible space, and the caller's
-// raw-text fallback shows more than an empty card would.
-const QUOTE_CARD_SELF_RENDERING_SELECTOR = "img, svg, hr, input";
-
-function hasRenderableQuoteCardContent(source: ParentNode): boolean {
-  if ((source.textContent || "").trim()) return true;
-  return Boolean(source.querySelector?.(QUOTE_CARD_SELF_RENDERING_SELECTOR));
-}
-
-function appendQuoteCardBodyContent(
-  body: HTMLElement,
-  quoteContent: ParentNode | null | undefined,
-): boolean {
-  if (!quoteContent?.firstChild) return false;
-  const firstElement =
-    "firstElementChild" in quoteContent ? quoteContent.firstElementChild : null;
-  const hasSingleParagraph =
-    quoteContent.childNodes.length === 1 &&
-    firstElement?.tagName.toLowerCase() === "p";
-  const moveSource =
-    hasSingleParagraph && firstElement ? firstElement : quoteContent;
-  // Decide before mutating. Rolling back after the move would strand the
-  // caller's nodes and leave `quoteContent` unusable for the fallback render.
-  if (!hasRenderableQuoteCardContent(moveSource)) return false;
-  body.classList.add("llm-rendered-markdown");
-  while (moveSource.firstChild) {
-    body.appendChild(moveSource.firstChild);
-  }
-  return true;
-}
-
-export const appendQuoteCardBodyContentForTests = appendQuoteCardBodyContent;
 
 /**
  * Expanded/collapsed is reader state, not message state. When an answer is
@@ -4794,6 +3431,21 @@ export function restoreExpandedQuoteCards(
   }
 }
 
+// Only a card whose record was minted from the paper may claim a match.
+function unresolvedQuoteCardTooltip(params: {
+  quoteCitationId?: string;
+  citationContent?: Node;
+}): string {
+  if (params.quoteCitationId) {
+    return params.citationContent
+      ? "Found in the paper; click to locate it in the PDF."
+      : "Found in the paper.";
+  }
+  return params.citationContent
+    ? "Source match incomplete; click to search the paper."
+    : "Source match incomplete.";
+}
+
 function createQuoteCardElement(params: {
   ownerDoc: Document;
   quoteText: string;
@@ -4814,9 +3466,7 @@ function createQuoteCardElement(params: {
   wrapper.dataset.quoteInteractive = interactive ? "true" : "false";
   wrapper.dataset.expanded = interactive ? "false" : "true";
   if (status === "unresolved") {
-    wrapper.title = params.citationContent
-      ? "Source match incomplete; click to search the paper."
-      : "Source match incomplete.";
+    wrapper.title = unresolvedQuoteCardTooltip(params);
   }
   if (params.quoteCitationId) {
     wrapper.dataset.quoteCitationId = params.quoteCitationId;
@@ -4838,7 +3488,7 @@ function createQuoteCardElement(params: {
     if (status === "unresolved" && params.citationContent.nodeType === 1) {
       (params.citationContent as Element).setAttribute(
         "aria-label",
-        "Source match incomplete; click to search the paper.",
+        unresolvedQuoteCardTooltip(params),
       );
     }
     const citation = params.ownerDoc.createElement("span");
@@ -4854,7 +3504,12 @@ function createQuoteCardElement(params: {
     if (bodyRendered) return;
     bodyRendered = true;
     if (!appendQuoteCardBodyContent(body, params.quoteContent)) {
-      renderQuoteCardBodyMarkdown(body, params.quoteText, params.ownerDoc);
+      renderQuoteCardBodyMarkdown(
+        body,
+        params.quoteText,
+        params.ownerDoc,
+        body.isConnected ? body : (renderScopeSource ?? undefined),
+      );
     }
   };
 
@@ -4979,48 +3634,57 @@ function createFallbackQuoteCardElement(params: {
   });
 }
 
-function createParagraphCitationFooter(params: {
+/**
+ * One citation run's mark, drawn where the run was: the answer-wide numbers
+ * of its passages, opening the passages themselves.
+ */
+function createParagraphCitationMark(params: {
   ownerDoc: Document;
   body: Element;
   panelItem: Zotero.Item;
   candidates: AssistantCitationPaperCandidate[];
   citations: QuoteCitation[];
+  numberOf: (id: string) => number;
+  /** A named link in a draft review has no answer-wide citation number. */
+  linkLabel?: string;
 }): HTMLElement {
-  const icon = createContextIcon(
-    params.ownerDoc,
-    "text",
-    "llm-paper-source-icon",
-  );
+  const numbered = params.citations
+    .map((citation) => ({
+      citation,
+      number: params.numberOf(citation.id),
+    }))
+    .sort((left, right) => left.number - right.number);
+  const face = numbered.map((entry) => String(entry.number)).join(", ");
   const count = params.ownerDoc.createElement("span");
-  count.className = "llm-paper-source-count";
-  count.textContent = t(
-    params.citations.length === 1 ? "{number} Quote" : "{number} Quotes",
-  ).replace("{number}", String(params.citations.length));
-  const content = params.ownerDoc.createDocumentFragment();
-  content.append(icon, count);
-  const footer = createSourcePopover(params.ownerDoc, {
+  if (!params.linkLabel) count.className = "llm-paper-source-count";
+  count.textContent = params.linkLabel || face;
+  const mark = createSourcePopover(params.ownerDoc, {
     activation: "click",
-    label: `${count.textContent}: ${t("Supporting passages")}`,
-    icon: content,
+    label:
+      params.linkLabel ||
+      t("Supporting passages {numbers}").replace("{numbers}", face),
+    icon: count,
     populate: (popover) => {
       popover.classList.add("llm-paper-source-popover");
       const title = params.ownerDoc.createElement("div");
       title.className = "llm-paper-source-title";
-      title.textContent = t("Supporting passages");
+      title.textContent = params.linkLabel
+        ? t("Source passage")
+        : t("Supporting passages");
       popover.appendChild(title);
-      for (const [index, citation] of params.citations.entries()) {
+      for (const { citation, number } of numbered) {
         const row = params.ownerDoc.createElement("div");
         row.className = "llm-paper-source-passage";
         const heading = params.ownerDoc.createElement("span");
         heading.className = "llm-paper-source-heading";
         heading.textContent = t("Quote {number}").replace(
           "{number}",
-          String(index + 1),
+          String(number),
         );
         const sectionLabel = sanitizeText(
           citation.sourceSectionLabel || "",
         ).trim();
-        if (sectionLabel) heading.append(`，${sectionLabel}`);
+        if (sectionLabel) heading.append(` · ${sectionLabel}`);
         const card = createQuoteCitationAnchorElement({
           ...params,
           quoteCitation: citation,
@@ -5037,8 +3701,38 @@ function createParagraphCitationFooter(params: {
       }
     },
   });
-  footer.classList.add("llm-paper-source-indicator");
-  return footer;
+  if (params.linkLabel) {
+    mark.classList.add("llm-note-review-source");
+    return mark;
+  }
+  mark.classList.add("llm-paper-source-indicator", "llm-paper-cite-mark");
+  mark.dataset.citationIds = numbered
+    .map((entry) => entry.citation.id)
+    .join(" ");
+  mark.dataset.citationNumbers = numbered
+    .map((entry) => String(entry.number))
+    .join(" ");
+  return mark;
+}
+
+/** A review refers only to an original passage the current turn can locate. */
+export function createNoteReviewSourceLink(
+  body: HTMLElement,
+  citation: QuoteCitation,
+): HTMLElement | undefined {
+  if (!citation.itemId || !hasVerifiedQuoteLocation(citation)) return;
+  const source = extractStandalonePaperSourceLabel(citation.citationLabel);
+  const panelItem = Zotero.Items.get(citation.itemId);
+  if (!source || !panelItem || panelItem.deleted) return;
+  return createParagraphCitationMark({
+    ownerDoc: body.ownerDocument,
+    body,
+    panelItem,
+    candidates: collectAssistantCitationCandidates(panelItem, undefined),
+    citations: [citation],
+    numberOf: () => 1,
+    linkLabel: `${t("Source passage")} · ${source.displayCitationLabel} ↗`,
+  });
 }
 
 function createQuoteCitationAnchorElement(params: {
@@ -5223,10 +3917,12 @@ function buildQuoteBodyBatchMarkdown(
 function renderImmediateQuoteBodiesBatch(
   occurrences: QuoteRenderOccurrence[],
   ownerDoc: Document,
+  scopeSource?: Element,
 ): Map<string, DocumentFragment> {
   const immediate = occurrences.filter(needsImmediateQuoteRender);
   if (!immediate.length) return new Map();
   const batchContainer = ownerDoc.createElement("div");
+  if (scopeSource) copyFlatContentScope(scopeSource, batchContainer);
   try {
     renderRenderedMarkdownInto(
       batchContainer,
@@ -5316,30 +4012,115 @@ function liftQuoteCardsOutOfParagraph(paragraph: HTMLElement): void {
   parent.replaceChild(replacement, paragraph);
 }
 
+/**
+ * The answer element the quote cards are being built for. Cards that render
+ * their text right away (outside a document) copy its flat scope.
+ */
+let renderScopeSource: Element | null = null;
+
+function withRenderScope<T>(scopeSource: Element, run: () => T): T {
+  const previous = renderScopeSource;
+  renderScopeSource = scopeSource;
+  try {
+    return run();
+  } finally {
+    renderScopeSource = previous;
+  }
+}
+
 export function renderQuoteCitationPlaceholders(params: {
   body: Element;
   panelItem: Zotero.Item;
   bubble: HTMLDivElement;
   assistantMessage: Message;
   pairedUserMessage?: Message | null;
-}): void {
-  const display = getMessageQuoteDisplay(params.assistantMessage);
-  const plan = buildQuoteRenderPlan(display);
-  const hasParagraphCitation = /LLMPAPERCITE\d+END/.test(
-    params.bubble.textContent || "",
+  webSourceAnchors?: readonly WebSourceAnchor[];
+}): ReadonlyMap<string, QuoteCitation> | undefined {
+  return withRenderScope(params.body, () =>
+    renderQuoteCitationPlaceholdersNow(params),
   );
-  QUOTE_RENDER_OCCURRENCE_PATTERN.lastIndex = 0;
-  const hasQuoteOccurrence = QUOTE_RENDER_OCCURRENCE_PATTERN.test(
-    params.bubble.textContent || "",
-  );
-  QUOTE_RENDER_OCCURRENCE_PATTERN.lastIndex = 0;
+}
+
+/** Keep the original cards, PDF targets and reading order across widths. */
+function comparePassages(
+  cards: HTMLElement[],
+  occurrences: QuoteRenderOccurrence[],
+  renderCard: (
+    occurrence: QuoteRenderOccurrence,
+    body: HTMLElement,
+  ) => HTMLElement,
+): void {
   if (
-    !hasParagraphCitation &&
-    !hasQuoteOccurrence &&
-    !textContainsQuoteCitationPlaceholder(params.bubble.textContent || "")
-  ) {
+    cards.length < 2 ||
+    cards.some(
+      (card, index) =>
+        card.dataset.quoteStatus !== "verified" ||
+        !card.parentElement ||
+        (index > 0 && cards[index - 1].nextElementSibling !== card),
+    )
+  )
     return;
+  const doc = cards[0].ownerDocument;
+  const group = doc.createElement("div");
+  group.className = "llm-passage-comparison";
+  const grid = doc.createElement("div");
+  grid.className = "llm-passage-grid";
+  cards[0].before(group);
+  group.append(grid);
+  grid.append(...cards);
+  for (const card of cards) quoteCardExpansionControls.get(card)?.(true);
+  const title = t("Compare passages");
+  const button = doc.createElement("button");
+  button.type = "button";
+  button.textContent = title + " ↗";
+  button.addEventListener("click", () => {
+    openStandaloneViewerWindow(doc, {
+      kind: "markdown",
+      title,
+      contentLabel: title,
+      markdown: occurrences.map((passage) => passage.displayText).join("\n\n"),
+      renderMarkdown(target) {
+        target.classList.add("llm-block-larger-view", "llm-passage-grid");
+        for (const passage of occurrences) {
+          const card = renderCard(passage, target);
+          target.append(card);
+          quoteCardExpansionControls.get(card)?.(true);
+        }
+      },
+    });
+  });
+  group.append(button);
+}
+
+function renderQuoteCitationPlaceholdersNow(params: {
+  body: Element;
+  panelItem: Zotero.Item;
+  bubble: HTMLDivElement;
+  assistantMessage: Message;
+  pairedUserMessage?: Message | null;
+  webSourceAnchors?: readonly WebSourceAnchor[];
+}): ReadonlyMap<string, QuoteCitation> | undefined {
+  const hasTokens = containsCitationToken(params.bubble.textContent || "");
+  // Diagnostics can refer to a missing token, so keep the plan in debug logs.
+  if (!hasTokens && !appLogger.isEnabled("debug")) return;
+  // The same text and records the answer's tokens were built from.
+  const display = getAssistantRenderDisplay(params.assistantMessage, {
+    hasWebSources: Boolean(params.webSourceAnchors?.length),
+  });
+  const plan = buildQuoteRenderPlan(display);
+  if (plan.diagnostics.length) {
+    appLogger.debug("LLM quote render diagnostics", {
+      messageId: params.assistantMessage.id,
+      diagnostics: plan.diagnostics.map((diagnostic) => ({
+        kind: diagnostic.kind,
+        message: diagnostic.message,
+        quoteCitationId: diagnostic.quoteCitationId,
+        citationLabel: diagnostic.citationLabel,
+        quoteText: diagnostic.quoteText?.slice(0, 120),
+      })),
+    });
   }
+  if (!hasTokens) return;
   const occurrencesById = new Map(
     plan.occurrences.map((occurrence) => [occurrence.occurrenceId, occurrence]),
   );
@@ -5347,6 +4128,19 @@ export function renderQuoteCitationPlaceholders(params: {
   const citationsById = new Map(
     quoteCitations.map((citation) => [citation.id, citation]),
   );
+  // Trace text is planned from the message's records even when the answer's
+  // display override has none (agentTrace/render.ts).
+  const traceCitations =
+    params.assistantMessage.quoteDisplayOverride?.quoteCitations ||
+    params.assistantMessage.quoteCitations;
+  let passageSources = citationsById;
+  if (traceCitations && traceCitations !== display.quoteCitations) {
+    passageSources = new Map(citationsById);
+    for (const citation of normalizeQuoteCitations(traceCitations)) {
+      if (!passageSources.has(citation.id))
+        passageSources.set(citation.id, citation);
+    }
+  }
   const ownerDoc = params.bubble.ownerDocument;
   if (!ownerDoc) return;
   const candidates = collectAssistantCitationCandidates(
@@ -5356,38 +4150,75 @@ export function renderQuoteCitationPlaceholders(params: {
   const scopeCollectionIds = collectCitationScopeCollectionIds(
     params.pairedUserMessage,
   );
-  const immediateQuoteBodies = renderImmediateQuoteBodiesBatch(
-    plan.occurrences,
-    ownerDoc,
-  );
-  const targets: Text[] = [];
-  const walk = (node: Node): void => {
-    if (node.nodeType === 3) {
-      const textNode = node as Text;
-      const parent = textNode.parentElement;
-      if (!parent || shouldSkipInlineCitationNode(parent)) return;
-      const text = textNode.nodeValue || "";
-      QUOTE_RENDER_OCCURRENCE_PATTERN.lastIndex = 0;
-      const hasOccurrence = QUOTE_RENDER_OCCURRENCE_PATTERN.test(text);
-      QUOTE_RENDER_OCCURRENCE_PATTERN.lastIndex = 0;
-      if (
-        hasOccurrence ||
-        /LLMPAPERCITE\d+END/.test(text) ||
-        textContainsQuoteCitationPlaceholder(text)
-      ) {
-        targets.push(textNode);
-      }
-      return;
-    }
-    for (let child = node.firstChild; child; child = child.nextSibling) {
-      walk(child);
-    }
-  };
-  walk(params.bubble);
+  const targets = citationTextNodes(params.bubble, containsCitationToken);
 
-  const paragraphSources = new Map<HTMLElement, QuoteCitation[]>();
+  // A token resolves against the plan it was made from: a rendered element
+  // may carry its own (a trace segment), else the answer's plan applies.
+  const boundMaps = new Map<
+    QuoteRenderOccurrence[],
+    Map<string, QuoteRenderOccurrence>
+  >();
+  const occurrencesFor = (
+    textNode: Text,
+  ): Map<string, QuoteRenderOccurrence> => {
+    const bound = getBoundQuoteRenderOccurrences(textNode);
+    if (!bound) return occurrencesById;
+    let map = boundMaps.get(bound);
+    if (!map) {
+      map = new Map(
+        bound.map((occurrence) => [occurrence.occurrenceId, occurrence]),
+      );
+      boundMaps.set(bound, map);
+    }
+    return map;
+  };
+  const batchOccurrences = new Map(occurrencesById);
+  for (const textNode of targets) {
+    for (const [id, occurrence] of occurrencesFor(textNode)) {
+      if (!batchOccurrences.has(id)) batchOccurrences.set(id, occurrence);
+    }
+  }
+  const immediateQuoteBodies = renderImmediateQuoteBodiesBatch(
+    Array.from(batchOccurrences.values()),
+    ownerDoc,
+    params.body,
+  );
+
+  // Marks a pass drew earlier (trace text added later) keep their numbers.
+  const shownMarks = Array.from(
+    params.bubble.querySelectorAll<HTMLElement>(".llm-paper-cite-mark"),
+  ) as HTMLElement[];
+  const shownNumbers = shownMarks.flatMap((mark) => {
+    const numbers = (mark.dataset.citationNumbers || "").split(" ");
+    return (mark.dataset.citationIds || "")
+      .split(" ")
+      .map((id, index) => [id, Number(numbers[index])] as const);
+  });
+  const citationNumber = createCitationNumberer(
+    paragraphCitationNumbers(plan),
+    shownNumbers,
+  );
+  const comparisons = new Map<
+    string,
+    { cards: HTMLElement[]; passages: QuoteRenderOccurrence[] }
+  >();
+  const renderCard = (occurrence: QuoteRenderOccurrence, body: Element) =>
+    createQuoteRenderOccurrenceElement({
+      ownerDoc: body.ownerDocument,
+      body,
+      panelItem: params.panelItem,
+      candidates,
+      occurrence,
+      quoteContent:
+        body === params.body
+          ? immediateQuoteBodies.get(occurrence.occurrenceId)
+          : null,
+      agentRunId: params.assistantMessage.agentRunId,
+      scopeCollectionIds,
+    });
   for (const textNode of targets) {
     const text = textNode.nodeValue || "";
+    const nodeOccurrences = occurrencesFor(textNode);
     QUOTE_RENDER_OCCURRENCE_PATTERN.lastIndex = 0;
     const occurrenceMatches = Array.from(
       text.matchAll(QUOTE_RENDER_OCCURRENCE_PATTERN),
@@ -5429,41 +4260,56 @@ export function renderQuoteCitationPlaceholders(params: {
     ].sort((left, right) => left.index - right.index);
     for (const match of allMatches) {
       const start = match.index || 0;
-      const end = start + match.token.length;
-      if (start > cursor) {
-        fragment.appendChild(
-          ownerDoc.createTextNode(text.slice(cursor, start)),
-        );
+      let end = start + match.token.length;
+      let leading = text.slice(cursor, start);
+      // A placeholder names its own ids, so trace text resolves to its own.
+      const citations =
+        match.kind === "paragraph"
+          ? paragraphCitationPlaceholderIds(match.id).flatMap((id) => {
+              const citation = passageSources.get(id);
+              return citation ? [citation] : [];
+            })
+          : [];
+      if (match.kind === "paragraph") {
+        // A mark sits against its words: "0.46." and its mark, not "0.46 .".
+        leading = leading.replace(/\s+$/, "");
+        // The sentence's own closing punctuation comes before its mark.
+        const closing = citations.length
+          ? leadingSentenceClose(text.slice(end))
+          : "";
+        leading += closing;
+        end += closing.length;
+      }
+      if (leading) {
+        fragment.appendChild(ownerDoc.createTextNode(leading));
       }
       if (match.kind === "paragraph") {
-        const citations = plan.paragraphCitations[Number(match.id)] || [];
-        const container =
-          textNode.parentElement?.closest<HTMLElement>("p, li, td, th") ||
-          textNode.parentElement;
-        if (container && citations.length) {
-          const held = paragraphSources.get(container) || [];
-          const ids = new Set(held.map((citation) => citation.id));
-          paragraphSources.set(container, [
-            ...held,
-            ...citations.filter((citation) => !ids.has(citation.id)),
-          ]);
-        }
-      } else if (match.kind === "occurrence") {
-        const occurrence = occurrencesById.get(match.id);
-        if (occurrence) {
+        if (citations.length) {
           fragment.appendChild(
-            createQuoteRenderOccurrenceElement({
+            createParagraphCitationMark({
               ownerDoc,
               body: params.body,
               panelItem: params.panelItem,
               candidates,
-              occurrence,
-              quoteContent:
-                immediateQuoteBodies.get(occurrence.occurrenceId) || null,
-              agentRunId: params.assistantMessage.agentRunId,
-              scopeCollectionIds,
+              citations,
+              numberOf: citationNumber,
             }),
           );
+        }
+      } else if (match.kind === "occurrence") {
+        const occurrence = nodeOccurrences.get(match.id);
+        if (occurrence) {
+          const card = renderCard(occurrence, params.body);
+          fragment.appendChild(card);
+          if (occurrence.passageGroup) {
+            const group = comparisons.get(occurrence.passageGroup) ?? {
+              cards: [],
+              passages: [],
+            };
+            group.cards.push(card);
+            group.passages.push(occurrence);
+            comparisons.set(occurrence.passageGroup, group);
+          }
         }
       } else {
         const quoteCitation = citationsById.get(match.id);
@@ -5502,27 +4348,46 @@ export function renderQuoteCitationPlaceholders(params: {
       }
     }
   }
-  for (const [container, citations] of paragraphSources) {
-    container.appendChild(
-      createParagraphCitationFooter({
-        ownerDoc,
-        body: params.body,
-        panelItem: params.panelItem,
-        candidates,
-        citations,
-      }),
-    );
-  }
+  for (const { cards, passages } of comparisons.values())
+    comparePassages(cards, passages, renderCard);
+  // A table must resolve its copied labels against the same records as its buttons.
+  return passageSources;
 }
 
-function shouldSkipInlineCitationNode(element: Element | null): boolean {
-  if (!element) return true;
-  if (element.closest(INLINE_CITATION_SKIP_SELECTOR)) {
-    return true;
+function containsCitationToken(text: string): boolean {
+  QUOTE_RENDER_OCCURRENCE_PATTERN.lastIndex = 0;
+  const occurrence = QUOTE_RENDER_OCCURRENCE_PATTERN.test(text);
+  QUOTE_RENDER_OCCURRENCE_PATTERN.lastIndex = 0;
+  return (
+    occurrence ||
+    HAS_PARAGRAPH_CITATION_TOKEN.test(text) ||
+    textContainsQuoteCitationPlaceholder(text)
+  );
+}
+
+// Inspect ancestry only for candidate text, especially in large math trees.
+// Collect first because decorating a citation replaces its text node.
+function citationTextNodes(
+  bubble: HTMLElement,
+  matches: (text: string) => boolean,
+): Text[] {
+  const walker = bubble.ownerDocument.createTreeWalker(
+    bubble,
+    4 /* SHOW_TEXT */,
+  );
+  const targets: Text[] = [];
+  while (walker.nextNode()) {
+    const text = walker.currentNode as Text;
+    if (!matches(text.data)) continue;
+    const parent = text.parentElement;
+    if (
+      parent &&
+      !parent.closest(`${INLINE_CITATION_SKIP_SELECTOR}, script, style`)
+    ) {
+      targets.push(text);
+    }
   }
-  const tag = element.tagName.toLowerCase();
-  if (tag === "script" || tag === "style") return true;
-  return false;
+  return targets;
 }
 
 function decorateInlineCitationNodes(params: {
@@ -5532,40 +4397,19 @@ function decorateInlineCitationNodes(params: {
   panelItem: Zotero.Item;
   candidates: AssistantCitationPaperCandidate[];
 }): void {
-  const targets: Text[] = [];
-  const walk = (node: Node): void => {
-    if (node.nodeType === 3) {
-      const textNode = node as Text;
-      const parent = textNode.parentElement;
-      if (!parent || shouldSkipInlineCitationNode(parent)) return;
-      const text = textNode.nodeValue || "";
-      if (text.length < 8) return;
-      const trimmedText = stripCitationControlChars(sanitizeText(text)).trim();
-      if (extractStandalonePaperSourceLabel(trimmedText)) return;
-      const mentions = extractInlineCitationMentions(text);
-      if (mentions.length) targets.push(textNode);
-      return;
-    }
-    if (node.nodeType !== 1) return;
-    const element = node as Element;
-    if (shouldSkipInlineCitationNode(element)) return;
-    let child: Node | null = node.firstChild;
-    while (child) {
-      const next: Node | null = child.nextSibling;
-      walk(child);
-      child = next;
-    }
-  };
-  walk(params.bubble);
-  appLogger.debug(
-    "LLM citation decoration: inline text targets =",
-    targets.length,
+  if (!params.candidates.length) return;
+  // Parenthesized and narrative citations each need "(" or ",". Removing
+  // invisible direction marks cannot introduce either delimiter.
+  const targets = citationTextNodes(
+    params.bubble,
+    (text) => text.length >= 8 && (text.includes("(") || text.includes(",")),
   );
-
   for (const textNode of targets) {
-    const text = textNode.nodeValue || "";
+    const text = textNode.data;
     const mentions = extractInlineCitationMentions(text);
     if (!mentions.length) continue;
+    const trimmedText = stripCitationControlChars(sanitizeText(text)).trim();
+    if (extractStandalonePaperSourceLabel(trimmedText)) continue;
     const frag = params.ownerDoc.createDocumentFragment();
     let cursor = 0;
     let decoratedCount = 0;
@@ -5714,6 +4558,16 @@ export function decorateAssistantCitationLinks(params: {
   assistantMessage: Message;
   pairedUserMessage?: Message | null;
 }): void {
+  withRenderScope(params.body, () => decorateAssistantCitationLinksNow(params));
+}
+
+function decorateAssistantCitationLinksNow(params: {
+  body: Element;
+  panelItem: Zotero.Item;
+  bubble: HTMLDivElement;
+  assistantMessage: Message;
+  pairedUserMessage?: Message | null;
+}): void {
   const display = getMessageQuoteDisplay(params.assistantMessage);
   if (
     !sanitizeText(params.bubble.textContent || display.markdown || "").trim()
@@ -5742,18 +4596,23 @@ export function decorateAssistantCitationLinks(params: {
   const blockquotes = Array.from(
     params.bubble.querySelectorAll("blockquote"),
   ) as Element[];
-  const rawBlockquoteTexts =
-    extractMarkdownBlockquoteTextsForCitationDecoration(display.markdown);
-  appLogger.debug(
-    "LLM citation decoration: blockquotes found =",
-    blockquotes.length,
-    "candidates =",
-    candidates.length,
-    "bubble HTML length =",
-    String(params.bubble.innerHTML || "").length,
-    "bubble child count =",
-    params.bubble.childElementCount,
-  );
+  const rawBlockquoteTexts = blockquotes.length
+    ? extractMarkdownBlockquoteTextsForCitationDecoration(display.markdown)
+    : [];
+  // Serializing the bubble is expensive; build the argument only when the
+  // debug level is on.
+  if (appLogger.isEnabled("debug")) {
+    appLogger.debug(
+      "LLM citation decoration: blockquotes found =",
+      blockquotes.length,
+      "candidates =",
+      candidates.length,
+      "bubble HTML length =",
+      String(params.bubble.innerHTML || "").length,
+      "bubble child count =",
+      params.bubble.childElementCount,
+    );
+  }
   for (const [blockquoteIndex, blockquote] of blockquotes.entries()) {
     if (
       blockquote.closest(

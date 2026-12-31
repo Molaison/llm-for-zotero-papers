@@ -22,6 +22,7 @@ import type {
   AgentPendingAction,
   AgentRunEventRecord,
   AgentToolArtifact,
+  AgentToolProgress,
   AgentWorkCategory,
 } from "../../../agent/types";
 import {
@@ -36,6 +37,7 @@ import {
 } from "../../../codexAppServer/nativeActivityStages";
 import { withConversationWriteLock } from "../../../shared/conversationWriteFence";
 import { normalizeGeneratedChatImages } from "../../../shared/generatedImages";
+import type { ReasoningEvent } from "../../../shared/llm";
 import type { GeneratedChatImage, QuoteCitation } from "../../../shared/types";
 import { sanitizeText } from "../../../utils/textSanitization";
 import { agentRunTraceCache } from "../agentState";
@@ -69,7 +71,6 @@ type CodexNativeTraceDeltaEvent = {
 
 type CodexNativeMcpToolActivityEvent = {
   requestId: string;
-  phase: "started" | "completed";
   toolName: string;
   toolLabel?: string;
   serverName?: string;
@@ -88,7 +89,14 @@ type CodexNativeMcpToolActivityEvent = {
   correlationId?: string;
   /** What a successful read call read from each paper, for Task progress. */
   paperLedgerDelta?: TaskPaperLedgerDelta;
-};
+} & (
+  | { phase: "started" | "completed" }
+  | {
+      /** The running call's counted work, which moves its own row. */
+      phase: "progress";
+      progress: AgentToolProgress;
+    }
+);
 
 type CodexToolActivityEventPayload = Extract<
   AgentEvent,
@@ -218,9 +226,13 @@ export function createCodexNativeActivityTraceController(
   let boundMessage: Message | null = assistantMessage;
   const events: AgentRunEventRecord[] = [];
   const progressEventIndexes = new Map<string, number>();
+  /** Agent messages that have streamed text and are not completed yet. */
+  const openAgentMessageItemIds = new Set<string>();
   const toolEventIndexes = new Map<string, number>();
   const stageEventIndexes = new Map<string, number>();
   const mcpRequestToolItemIds = new Map<string, string>();
+  /** A call's row key → the index of the one progress event it keeps. */
+  const toolProgressIndexes = new Map<string, number>();
   /** MCP requests whose paper ledger update this trace already holds. */
   const mcpPaperLedgerRequestIds = new Set<string>();
   const activatedSkillIds = new Set<string>();
@@ -609,8 +621,86 @@ export function createCodexNativeActivityTraceController(
   ): boolean => {
     const itemId = sanitizeText(event.itemId || "").trim();
     if (!itemId) return false;
+    openAgentMessageItemIds.add(itemId);
     getProgressCoalescer(itemId).pushText(event.delta);
     return true;
+  };
+
+  /**
+   * The text of the message Codex was still writing, taken out of the trace.
+   *
+   * A message's text streams into the trace and becomes the answer only when
+   * the turn completes. A turn cut off mid-answer never completes, so its
+   * owner takes what had streamed and shows it as the interrupted answer;
+   * the trace gives it up, so it is not shown twice. "" when no message was
+   * being written (the turn stopped in a tool call, or between messages).
+   */
+  const takeUnfinishedAnswerText = (): string => {
+    flushAllProgressCoalescers("error");
+    const itemId = Array.from(openAgentMessageItemIds).pop();
+    if (!itemId) return "";
+    const index = progressEventIndexes.get(itemId);
+    const existing = index === undefined ? undefined : events[index];
+    if (index === undefined || existing?.payload.type !== "codex_progress")
+      return "";
+    const text = existing.payload.text || "";
+    if (!text.trim()) return "";
+    openAgentMessageItemIds.delete(itemId);
+    // An entry without text draws nothing; the other entries keep their place.
+    events[index] = { ...existing, payload: { ...existing.payload, text: "" } };
+    sync();
+    return text;
+  };
+
+  /** The reasoning item the trace's last Thinking row belongs to. */
+  let reasoningItemKey = "";
+  let reasoningRound = 0;
+
+  /**
+   * Show Codex's thinking as a Thinking row among the steps.
+   *
+   * Codex sends a summary of its reasoning; in an agent run the panel's
+   * reasoning panel is hidden, so this is the only place the reader sees
+   * it, in the order it arrived among the steps, as in the other modes.
+   * The summary streams in pieces: pieces of one reasoning item that arrive
+   * with nothing between them grow one row, so the stored trace holds one
+   * event per thought rather than one per piece.
+   */
+  const appendReasoning = (event: ReasoningEvent): void => {
+    if (!boundMessage) return;
+    const summary = sanitizeText(event.summary || "");
+    const details = sanitizeText(event.details || "");
+    if (!summary.trim() && !details.trim()) return;
+    flushAllProgressCoalescers("event");
+    const itemKey =
+      sanitizeText(event.stepId || event.stepLabel || "").trim() || "default";
+    const last = events[events.length - 1];
+    if (last?.payload.type === "reasoning" && itemKey === reasoningItemKey) {
+      events[events.length - 1] = {
+        ...last,
+        payload: {
+          ...last.payload,
+          ...(summary
+            ? { summary: `${last.payload.summary || ""}${summary}` }
+            : {}),
+          ...(details
+            ? { details: `${last.payload.details || ""}${details}` }
+            : {}),
+        },
+      };
+    } else {
+      reasoningItemKey = itemKey;
+      reasoningRound += 1;
+      events.push(
+        createEvent({
+          type: "reasoning",
+          round: reasoningRound,
+          ...(summary ? { summary } : {}),
+          ...(details ? { details } : {}),
+        }),
+      );
+    }
+    sync();
   };
 
   const noteMcpToolActivity = (
@@ -625,6 +715,32 @@ export function createCodexNativeActivityTraceController(
     const existingItemId = requestId
       ? mcpRequestToolItemIds.get(requestId)
       : undefined;
+    if (event.phase === "progress") {
+      // The latest progress of the call, under the key its row was kept by;
+      // only the latest is read, so it replaces the one before.
+      const callId =
+        existingItemId ||
+        correlationId ||
+        (requestId ? `mcp:${requestId}` : "");
+      if (!callId) return;
+      const progressEvent = createEvent({
+        type: "tool_progress",
+        callId,
+        ...event.progress,
+      });
+      const index = toolProgressIndexes.get(callId);
+      if (
+        index !== undefined &&
+        events[index]?.payload.type === "tool_progress"
+      )
+        events[index] = progressEvent;
+      else {
+        toolProgressIndexes.set(callId, events.length);
+        events.push(progressEvent);
+      }
+      sync();
+      return;
+    }
     const itemId =
       correlationId ||
       existingItemId ||
@@ -717,6 +833,7 @@ export function createCodexNativeActivityTraceController(
     if (!isCodexNativeAgentMessageItem(event)) return;
     const itemId = sanitizeText(event.id || "").trim();
     if (!itemId) return;
+    openAgentMessageItemIds.delete(itemId);
     flushProgressCoalescer(itemId, "event");
     const completedText = event.details || event.summary || "";
     if (completedText && !progressEventIndexes.has(itemId)) {
@@ -737,14 +854,21 @@ export function createCodexNativeActivityTraceController(
     }
   };
 
-  /** A host event the turn published: its provider events join the trace. */
+  /**
+   * A host event the turn published: its provider events join the trace, and
+   * a running call's per-paper Task progress rows join the stored run, so a
+   * reopened conversation rebuilds them.
+   */
   const appendHostEvent = (event: AgentEvent): void => {
-    if (event.type !== "provider_event") return;
+    if (event.type !== "provider_event" && event.type !== "paper_ledger_update")
+      return;
     events.push(createEvent(event));
     sync();
   };
 
   return {
+    /** The turn's run: the message's, Task progress's, and the stored trace's. */
+    runId,
     persist: async (
       conversationKey: number,
       generation: number,
@@ -785,6 +909,7 @@ export function createCodexNativeActivityTraceController(
     },
     appendAgentMessageDelta,
     appendHostEvent,
+    appendReasoning,
     /**
      * Keep Codex's own checklist as the run's one plan event. It is
      * persisted with the run for Task progress (live and reopened) and never
@@ -836,6 +961,7 @@ export function createCodexNativeActivityTraceController(
     noteMcpToolActivity,
     noteAgentMessageCompleted,
     flushBufferedProgress,
+    takeUnfinishedAnswerText,
     dispose,
   };
 }

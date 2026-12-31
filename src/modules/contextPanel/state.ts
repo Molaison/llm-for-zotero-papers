@@ -1,8 +1,8 @@
+import type { AnswerFigureIndex } from "../../agent/figures/answerFigures";
 import type {
   Message,
   ReasoningProviderKind,
   ReasoningLevelSelection,
-  CustomShortcut,
   ChatAttachment,
   SelectedTextContext,
   PaperContextRef,
@@ -10,15 +10,17 @@ import type {
   OtherContextRef,
   CollectionContextRef,
   TagContextRef,
+  AttachedConversationRef,
   ChatRuntimeMode,
   PaperContextSendMode,
   PaperContentSourceMode,
   GeneratedChatImage,
 } from "./types";
 import {
-  pdfTextCache,
-  pdfTextLoadingTasks,
-} from "../../services/paperContent/contextCache";
+  endInlineEditsForTurnStartedElsewhere,
+  releaseInlineEditsForConversation,
+} from "./inlineEditState";
+import { paperTextStore } from "../../services/paperContent/paperTextStore";
 import { TTLMap } from "../../utils/ttlMap";
 import { clearMermaidSvgCache } from "./mermaidSvgCache";
 import { clearAllTaskProgress, clearTaskProgress } from "./taskProgress/store";
@@ -26,20 +28,12 @@ import type { ConversationForkLink } from "../../shared/conversationForkLinks";
 import type { WebSourceAnchor } from "../../webAccess/types";
 export {
   areConversationWritesFrozen,
-  bumpConversationWriteGeneration,
-  freezeConversationWrites,
   getConversationWriteGeneration,
   isConversationWriteGenerationCurrent,
-  unfreezeConversationWrites,
 } from "../../shared/conversationWriteFence";
-import {
-  areConversationWritesFrozen,
-  bumpConversationWriteGeneration,
-  freezeConversationWrites,
-  getConversationWriteGeneration,
-  isConversationWriteGenerationCurrent,
-  unfreezeConversationWrites,
-} from "../../shared/conversationWriteFence";
+import { bumpConversationWriteGeneration } from "../../shared/conversationWriteFence";
+import { positiveIntOrZero } from "../../core/values";
+import { releaseConversationMemory } from "../../utils/memoryFiles";
 // =============================================================================
 // Module State
 // =============================================================================
@@ -47,25 +41,63 @@ import {
 export const chatHistory = new Map<number, Message[]>();
 export const conversationForkLinks = new Map<number, ConversationForkLink>();
 export const loadedConversationKeys = new Set<number>();
+/**
+ * Keys whose chatHistory entry was borrowed by a read-only view (the
+ * standalone side panel). The copy is display-only: it is not a real load, so
+ * ensureConversationLoaded must replace it instead of treating it as loaded.
+ */
+export const readOnlyBorrowedConversationKeys = new Set<number>();
 export const loadingConversationTasks = new Map<number, Promise<void>>();
 export const webChatIsolatedConversationKeys = new Set<number>();
+/**
+ * Paper WebChat session rows (webchat_session = 1) a panel has switched to.
+ * webChatIsolatedConversationKeys also holds ordinary chats a panel emptied
+ * for WebChat in place, so it cannot tell a paper's WebChat session apart.
+ */
+export const webChatSessionConversationKeys = new Set<number>();
 const webChatForceNewChatConversationKeys = new Set<number>();
+/**
+ * Per-surface reasoning choice for a conversation, keyed by
+ * reasoningCacheKey(): the window and a sidebar panel can show the same
+ * conversation (the same item id) and each keeps its own level.
+ */
 export const selectedReasoningCache = new Map<
-  number,
+  string,
   ReasoningLevelSelection
 >();
 export const selectedReasoningProviderCache = new Map<
-  number,
+  string,
   ReasoningProviderKind
 >();
+
+// The same values as conversationSelection's SelectionSurface, spelled out
+// here because that module imports this one.
+type ReasoningSurface = "embedded" | "standalone" | "side" | `torn:${string}`;
+
+export function reasoningCacheKey(
+  surface: ReasoningSurface | undefined,
+  itemId: number,
+): string {
+  return `${surface || "embedded"}:${itemId}`;
+}
+
+/** Forget one surface's reasoning choices; the other surfaces keep their own. */
+export function clearSelectedReasoningForSurface(
+  surface: ReasoningSurface | undefined,
+): void {
+  const prefix = `${surface || "embedded"}:`;
+  for (const cache of [
+    selectedReasoningCache,
+    selectedReasoningProviderCache,
+  ]) {
+    for (const key of Array.from(cache.keys())) {
+      if (key.startsWith(prefix)) cache.delete(key);
+    }
+  }
+}
 export const selectedRuntimeModeCache = new Map<number, ChatRuntimeMode>();
 
 export const shortcutTextCache = new Map<string, string>();
-export const shortcutMoveModeState = new WeakMap<Element, boolean>();
-export const shortcutRenderItemState = new WeakMap<
-  Element,
-  Zotero.Item | null | undefined
->();
 export const activeContextPanels = new Map<Element, () => Zotero.Item | null>();
 /** Raw Zotero item (from onRender) per body — used to recover the original
  *  paper item when clearing a global lock. */
@@ -81,7 +113,6 @@ export function unregisterContextPanel(body: Element): void {
   activeContextPanelRawItems.delete(body);
   activeContextPanelStateSync.delete(body);
 }
-export const shortcutEscapeListenerAttached = new WeakSet<Document>();
 export let readerContextPanelRegistered = false;
 export function setReaderContextPanelRegistered(value: boolean) {
   readerContextPanelRegistered = value;
@@ -115,15 +146,10 @@ function notifyRequestActivityChanged(
   for (const listener of requestActivityListeners) listener(conversationKey);
 }
 
-function normalizeConversationKey(value: unknown): number {
-  const key = Math.floor(Number(value || 0));
-  return Number.isFinite(key) && key > 0 ? key : 0;
-}
-
 export function markWebChatConversationForceNewChat(
   conversationKey: number,
 ): void {
-  const key = normalizeConversationKey(conversationKey);
+  const key = positiveIntOrZero(conversationKey);
   if (!key) return;
   webChatForceNewChatConversationKeys.add(key);
 }
@@ -131,7 +157,7 @@ export function markWebChatConversationForceNewChat(
 export function clearWebChatConversationForceNewChat(
   conversationKey: number,
 ): void {
-  const key = normalizeConversationKey(conversationKey);
+  const key = positiveIntOrZero(conversationKey);
   if (!key) return;
   webChatForceNewChatConversationKeys.delete(key);
 }
@@ -139,34 +165,33 @@ export function clearWebChatConversationForceNewChat(
 export function consumeWebChatConversationForceNewChat(
   conversationKey: number,
 ): boolean {
-  const key = normalizeConversationKey(conversationKey);
+  const key = positiveIntOrZero(conversationKey);
   if (!key) return false;
   const shouldForce = webChatForceNewChatConversationKeys.has(key);
   webChatForceNewChatConversationKeys.delete(key);
   return shouldForce;
 }
 
-export function resetWebChatConversationSessionState(
-  conversationKey: number,
-): void {
-  const key = normalizeConversationKey(conversationKey);
-  if (!key) return;
-  webChatForceNewChatConversationKeys.delete(key);
-}
-
 export function getPendingRequestId(conversationKey: number): number {
   return pendingRequestIds.get(conversationKey) || 0;
 }
 
+/**
+ * Claims the conversation for a request. A turn starting here ends every
+ * other panel's open message edit of the conversation (see
+ * inlineEditState.ts); startingBody is the panel that starts it, if any.
+ */
 export function tryBeginRequest(
   conversationKey: number,
   requestId: number,
   abortController: AbortController | null,
+  startingBody?: Element | null,
 ): boolean {
-  const key = normalizeConversationKey(conversationKey);
+  const key = positiveIntOrZero(conversationKey);
   if (!key || requestId <= 0 || pendingRequestIds.has(key)) return false;
   pendingRequestIds.set(key, requestId);
   if (abortController) abortControllers.set(key, abortController);
+  endInlineEditsForTurnStartedElsewhere(key, startingBody);
   notifyRequestActivityChanged(key, false);
   return true;
 }
@@ -175,7 +200,7 @@ export function isRequestOwner(
   conversationKey: number,
   requestId: number,
 ): boolean {
-  const key = normalizeConversationKey(conversationKey);
+  const key = positiveIntOrZero(conversationKey);
   return Boolean(
     key && requestId > 0 && pendingRequestIds.get(key) === requestId,
   );
@@ -202,7 +227,7 @@ export function finishRequest(
   conversationKey: number,
   requestId: number,
 ): boolean {
-  const key = normalizeConversationKey(conversationKey);
+  const key = positiveIntOrZero(conversationKey);
   if (!key || pendingRequestIds.get(key) !== requestId) return false;
   pendingRequestIds.delete(key);
   abortControllers.delete(key);
@@ -215,8 +240,8 @@ export function transferRequest(
   toConversationKey: number,
   requestId: number,
 ): boolean {
-  const fromKey = normalizeConversationKey(fromConversationKey);
-  const toKey = normalizeConversationKey(toConversationKey);
+  const fromKey = positiveIntOrZero(fromConversationKey);
+  const toKey = positiveIntOrZero(toConversationKey);
   if (!fromKey || !toKey || pendingRequestIds.get(fromKey) !== requestId) {
     return false;
   }
@@ -227,6 +252,9 @@ export function transferRequest(
   abortControllers.delete(fromKey);
   pendingRequestIds.set(toKey, requestId);
   if (abortController) abortControllers.set(toKey, abortController);
+  // The request's turn now runs in the target conversation. Its own panel's
+  // edit, if any, ended before the request moved.
+  endInlineEditsForTurnStartedElsewhere(toKey);
   notifyRequestActivityChanged(fromKey, true);
   notifyRequestActivityChanged(toKey, false);
   return true;
@@ -312,19 +340,24 @@ export function isAnyRequestPending(): boolean {
 export function clearConversationOwnedRuntimeState(
   conversationKey: number,
 ): void {
-  const key = normalizeConversationKey(conversationKey);
+  const key = positiveIntOrZero(conversationKey);
   if (!key) return;
 
   bumpConversationWriteGeneration(key);
 
   chatHistory.delete(key);
+  // The memory this conversation started with goes with it; a newer
+  // conversation under the same key starts from the memory as it is then.
+  releaseConversationMemory(key);
   // The Task progress record goes with the conversation; a conversation
   // shown again rebuilds it from what it persisted.
   clearTaskProgress(key);
   conversationForkLinks.delete(key);
   loadedConversationKeys.delete(key);
+  readOnlyBorrowedConversationKeys.delete(key);
   loadingConversationTasks.delete(key);
   webChatIsolatedConversationKeys.delete(key);
+  webChatSessionConversationKeys.delete(key);
   webChatForceNewChatConversationKeys.delete(key);
   selectedRuntimeModeCache.delete(key);
   draftInputCache.delete(key);
@@ -334,31 +367,39 @@ export function clearConversationOwnedRuntimeState(
   autoLockedGlobalConversationKeys.delete(key);
 
   for (const [libraryID, activeKey] of activeGlobalConversationByLibrary) {
-    if (normalizeConversationKey(activeKey) === key) {
+    if (positiveIntOrZero(activeKey) === key) {
       activeGlobalConversationByLibrary.delete(libraryID);
     }
   }
   for (const [stateKey, activeKey] of activePaperConversationByPaper) {
-    if (normalizeConversationKey(activeKey) === key) {
+    if (positiveIntOrZero(activeKey) === key) {
       activePaperConversationByPaper.delete(stateKey);
     }
   }
-
-  if (promptMenuTarget?.conversationKey === key) promptMenuTarget = null;
-  if (responseMenuTarget?.conversationKey === key) responseMenuTarget = null;
-  if (inlineEditTarget?.conversationKey === key) {
-    // The finalizer may run without a mounted panel, so do not invoke the DOM
-    // cleanup callback here.  Releasing the references is enough to prevent a
-    // stale callback from writing the deleted conversation back into the UI.
-    inlineEditCleanup = null;
-    inlineEditTarget = null;
-    inlineEditInputSectionEl = null;
-    inlineEditInputSectionParent = null;
-    inlineEditInputSectionNextSib = null;
-    inlineEditSavedDraft = "";
+  for (const [stateKey, activeKey] of standaloneGlobalConversationByLibrary) {
+    if (positiveIntOrZero(activeKey) === key) {
+      standaloneGlobalConversationByLibrary.delete(stateKey);
+    }
   }
+  for (const [stateKey, activeKey] of standalonePaperConversationByPaper) {
+    if (positiveIntOrZero(activeKey) === key) {
+      standalonePaperConversationByPaper.delete(stateKey);
+    }
+  }
+  for (const tornMap of [tornGlobalByLibrary, tornPaperByPaper]) {
+    for (const [stateKey, activeKey] of tornMap) {
+      if (positiveIntOrZero(activeKey) === key) {
+        tornMap.delete(stateKey);
+      }
+    }
+  }
+
+  clearMenuTargetsForConversation(key);
+  // The finalizer may run without a mounted panel, so the panels' DOM cleanup
+  // is not run; releasing the references is enough.
+  releaseInlineEditsForConversation(key);
 }
-export let panelFontScalePercent = 120; // FONT_SCALE_DEFAULT_PERCENT — overwritten by initFontScale()
+export let panelFontScalePercent = 130; // FONT_SCALE_DEFAULT_PERCENT — overwritten by initFontScale()
 export function setPanelFontScalePercent(value: number) {
   panelFontScalePercent = value;
   // Lazy-import to avoid circular dependency (prefHelpers imports from state).
@@ -373,7 +414,7 @@ export function setMessageLineSpacingPercent(value: number) {
     .then((m) => m.setMessageLineSpacingPref(value))
     .catch(() => {});
 }
-export let messageParagraphSpacingPx = 8; // MESSAGE_PARAGRAPH_SPACING_DEFAULT_PX
+export let messageParagraphSpacingPx = 12; // MESSAGE_PARAGRAPH_SPACING_DEFAULT_PX
 export function setMessageParagraphSpacingPx(value: number) {
   messageParagraphSpacingPx = value;
   import("./prefHelpers")
@@ -421,6 +462,8 @@ export type ResponseActionTarget = {
   generatedImages?: GeneratedChatImage[];
   webSourceAnchors?: WebSourceAnchor[];
   agentRunId?: string;
+  /** The figures the answer's `[[figure:ID]]` tokens place. */
+  answerFigures?: AnswerFigureIndex;
 };
 
 export type ResponseActionKind = "copy" | "note" | "fork" | "delete" | "expand";
@@ -429,9 +472,87 @@ export type ResponseActionRunner = (
   target: ResponseActionTarget | null,
 ) => Promise<void>;
 
-export let responseMenuTarget: ResponseActionTarget | null = null;
-export function setResponseMenuTarget(value: typeof responseMenuTarget) {
-  responseMenuTarget = value;
+/**
+ * The turn each panel's open response / prompt menu acts on, keyed by the
+ * panel body: the window's menu can stay open while a right-click in a sidebar
+ * panel opens its own, and each menu's buttons must act on their own turn.
+ */
+export type PromptMenuTarget = {
+  item: Zotero.Item;
+  conversationKey: number;
+  userTimestamp: number;
+  assistantTimestamp: number;
+  editable?: boolean;
+};
+const responseMenuTargets = new WeakMap<Element, ResponseActionTarget>();
+const promptMenuTargets = new WeakMap<Element, PromptMenuTarget>();
+/** Bodies holding a menu target, so a deleted conversation can clear them. */
+const bodiesWithMenuTarget = new Set<Element>();
+
+function trackMenuTargetBody(body: Element): void {
+  if (responseMenuTargets.has(body) || promptMenuTargets.has(body)) {
+    bodiesWithMenuTarget.add(body);
+  } else {
+    bodiesWithMenuTarget.delete(body);
+  }
+}
+
+export function getResponseMenuTarget(
+  body: Element,
+): ResponseActionTarget | null {
+  return responseMenuTargets.get(body) || null;
+}
+export function setResponseMenuTarget(
+  body: Element,
+  value: ResponseActionTarget | null,
+): void {
+  if (value) responseMenuTargets.set(body, value);
+  else responseMenuTargets.delete(body);
+  trackMenuTargetBody(body);
+}
+export function getPromptMenuTarget(body: Element): PromptMenuTarget | null {
+  return promptMenuTargets.get(body) || null;
+}
+export function setPromptMenuTarget(
+  body: Element,
+  value: PromptMenuTarget | null,
+): void {
+  if (value) promptMenuTargets.set(body, value);
+  else promptMenuTargets.delete(body);
+  trackMenuTargetBody(body);
+}
+/** The panel bodies that hold this menu, from the menu up through its ancestors. */
+function bodiesHoldingMenu(menu: Element): Element[] {
+  const holders: Element[] = [];
+  for (let node: Element | null = menu; node; node = node.parentElement) {
+    if (bodiesWithMenuTarget.has(node)) holders.push(node);
+  }
+  return holders;
+}
+/** Forget the response-menu target of the panel whose DOM holds this menu. */
+export function clearResponseMenuTargetsContaining(menu: Element): void {
+  for (const body of bodiesHoldingMenu(menu)) setResponseMenuTarget(body, null);
+}
+/** Forget the prompt-menu target of the panel whose DOM holds this menu. */
+export function clearPromptMenuTargetsContaining(menu: Element): void {
+  for (const body of bodiesHoldingMenu(menu)) setPromptMenuTarget(body, null);
+}
+/** Forget a panel's menu targets (its teardown, or its menu closing). */
+export function releaseMenuTargets(body: Element): void {
+  responseMenuTargets.delete(body);
+  promptMenuTargets.delete(body);
+  bodiesWithMenuTarget.delete(body);
+}
+function clearMenuTargetsForConversation(conversationKey: number): void {
+  for (const body of [...bodiesWithMenuTarget]) {
+    if (responseMenuTargets.get(body)?.conversationKey === conversationKey) {
+      responseMenuTargets.delete(body);
+    }
+    if (promptMenuTargets.get(body)?.conversationKey === conversationKey) {
+      promptMenuTargets.delete(body);
+    }
+    trackMenuTargetBody(body);
+  }
 }
 
 const responseActionRunners = new WeakMap<Element, ResponseActionRunner>();
@@ -475,17 +596,6 @@ export function getForkSourceNavigationRunner(
   return forkSourceNavigationRunners.get(body) || null;
 }
 
-export let promptMenuTarget: {
-  item: Zotero.Item;
-  conversationKey: number;
-  userTimestamp: number;
-  assistantTimestamp: number;
-  editable?: boolean;
-} | null = null;
-export function setPromptMenuTarget(value: typeof promptMenuTarget) {
-  promptMenuTarget = value;
-}
-
 // Screenshot selection state (per item) — capped to prevent memory growth
 // from accumulated base64 image data (24-hour TTL, max 30 items).
 export const selectedImageCache = new TTLMap<number, string[]>(
@@ -504,6 +614,21 @@ export const selectedCollectionContextCache = new Map<
   CollectionContextRef[]
 >();
 export const selectedTagContextCache = new Map<number, TagContextRef[]>();
+/** A paper taken out of the context bar, for "Undo" (scopeRemovals.ts). */
+export type RemovedPaperContext = {
+  paper: PaperContextRef;
+  /** Its place in the context bar. */
+  index: number;
+  sendMode?: PaperContextSendMode;
+};
+export const removedPaperContextCache = new Map<
+  number,
+  Map<number, RemovedPaperContext[]>
+>();
+export const attachedConversationCache = new Map<
+  number,
+  AttachedConversationRef[]
+>();
 // Conversations whose paper/collection/tag composer state has been initialized.
 // Membership is significant even when every corresponding context cache is empty.
 export const initializedConversationComposeContextKeys = new Set<number>();
@@ -540,7 +665,6 @@ export const webChatDraftInputCache = new TTLMap<number, string>(
 );
 export const selectedTextCache = new Map<number, SelectedTextContext[]>();
 export const selectedTextPreviewExpandedCache = new Map<number, number>();
-export const selectedNotePreviewExpandedCache = new Map<number, boolean>();
 export const selectedImagePreviewExpandedCache = new Map<number, boolean>();
 export const selectedImagePreviewActiveIndexCache = new Map<number, number>();
 export const pinnedSelectedTextKeys = new Map<number, Set<string>>();
@@ -555,6 +679,24 @@ export const recentReaderSelectionCache = new TTLMap<number, string>(
 
 export const activePaperConversationByPaper = new Map<string, number>();
 
+// The standalone window's own selection, kept apart from the maps above (which
+// every sidebar panel shares) so the two surfaces choose independently. Keys
+// are "<system>|<runtime state key>"; nothing here is ever persisted. Read and
+// written only through conversationSelection.ts.
+export const standaloneConversationModeByLibrary = new Map<
+  string,
+  "paper" | "global"
+>();
+export const standaloneGlobalConversationByLibrary = new Map<string, number>();
+export const standalonePaperConversationByPaper = new Map<string, number>();
+
+// Each torn-off chat window's own selection, like the standalone window's
+// above. Keys are "<torn surface>|<system>|<runtime state key>"; nothing here
+// is ever persisted. Read and written only through conversationSelection.ts.
+export const tornModeByLibrary = new Map<string, "paper" | "global">();
+export const tornGlobalByLibrary = new Map<string, number>();
+export const tornPaperByPaper = new Map<string, number>();
+
 // ── Auto-lock state (open chat locks during generation) ─────────────────────
 // Multiple conversations can be auto-locked simultaneously.
 const autoLockedGlobalConversationKeys = new Set<number>();
@@ -568,48 +710,8 @@ export function isAutoLockedGlobalConversation(key: number): boolean {
   return autoLockedGlobalConversationKeys.has(key);
 }
 
-// ── Inline edit state ───────────────────────────────────────────────────────
-
-export type InlineEditTarget = {
-  conversationKey: number;
-  userTimestamp: number;
-  assistantTimestamp: number;
-  /** Text currently typed in the inline textarea (preserved across refreshes). */
-  currentText: string;
-};
-
-export let inlineEditTarget: InlineEditTarget | null = null;
-export function setInlineEditTarget(value: InlineEditTarget | null): void {
-  inlineEditTarget = value;
-}
-
-/** Cleanup callback to restore borrowed DOM elements when the inline edit widget is dismissed. */
-export let inlineEditCleanup: (() => void) | null = null;
-export function setInlineEditCleanup(fn: (() => void) | null): void {
-  inlineEditCleanup = fn;
-}
-
-/** The .llm-input-section element borrowed into the chat widget during inline edit. */
-export let inlineEditInputSectionEl: HTMLElement | null = null;
-/** Original parent of the borrowed input section (for restoring). */
-export let inlineEditInputSectionParent: Element | null = null;
-/** Original next-sibling of the borrowed input section (for restoring). */
-export let inlineEditInputSectionNextSib: Node | null = null;
-/** Draft text that was in the inputBox when edit mode was entered. */
-export let inlineEditSavedDraft: string = "";
-
-export function setInlineEditInputSection(
-  el: HTMLElement | null,
-  parent: Element | null,
-  nextSib: Node | null,
-): void {
-  inlineEditInputSectionEl = el;
-  inlineEditInputSectionParent = parent;
-  inlineEditInputSectionNextSib = nextSib;
-}
-export function setInlineEditSavedDraft(text: string): void {
-  inlineEditSavedDraft = text;
-}
+// The message edit open in each panel lives per panel body in
+// inlineEditState.ts.
 
 /**
  * Release all module-level state.  Called on plugin shutdown to prevent
@@ -620,13 +722,13 @@ export function clearAllState(): void {
   clearAllTaskProgress();
   conversationForkLinks.clear();
   loadedConversationKeys.clear();
+  readOnlyBorrowedConversationKeys.clear();
   loadingConversationTasks.clear();
   webChatForceNewChatConversationKeys.clear();
   selectedReasoningCache.clear();
   selectedReasoningProviderCache.clear();
   selectedRuntimeModeCache.clear();
-  pdfTextCache.clear();
-  pdfTextLoadingTasks.clear();
+  paperTextStore.clear();
   shortcutTextCache.clear();
   activeContextPanels.clear();
   activeContextPanelRawItems.clear();
@@ -648,7 +750,6 @@ export function clearAllState(): void {
   webChatDraftInputCache.clear();
   selectedTextCache.clear();
   selectedTextPreviewExpandedCache.clear();
-  selectedNotePreviewExpandedCache.clear();
   selectedImagePreviewExpandedCache.clear();
   selectedImagePreviewActiveIndexCache.clear();
   pinnedSelectedTextKeys.clear();
@@ -657,6 +758,12 @@ export function clearAllState(): void {
   pinnedPaperKeys.clear();
   recentReaderSelectionCache.clear();
   activePaperConversationByPaper.clear();
+  standaloneConversationModeByLibrary.clear();
+  standaloneGlobalConversationByLibrary.clear();
+  standalonePaperConversationByPaper.clear();
+  tornModeByLibrary.clear();
+  tornGlobalByLibrary.clear();
+  tornPaperByPaper.clear();
   const pendingKeys = [...pendingRequestIds.keys()];
   pendingRequestIds.clear();
   for (const key of pendingKeys) notifyRequestActivityChanged(key, true);
@@ -665,6 +772,9 @@ export function clearAllState(): void {
   abortControllers.clear();
   autoLockedGlobalConversationKeys.clear();
   selectedTagContextCache.clear();
+  removedPaperContextCache.clear();
+  attachedConversationCache.clear();
   webChatIsolatedConversationKeys.clear();
+  webChatSessionConversationKeys.clear();
   clearMermaidSvgCache();
 }

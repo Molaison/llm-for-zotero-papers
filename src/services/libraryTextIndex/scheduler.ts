@@ -28,26 +28,21 @@ import {
   INDEX_PRIORITY,
   INDEX_RECENT_USE_PROTECT_MS,
   INDEX_RECONCILE_STAT_BATCH,
+  INDEX_REPOST_SLICE_MS,
+  INDEX_RETRY_BACKOFF_MS,
   INDEX_STOP_GRACE_MS,
   INDEX_URGENT_ADD_BATCH_MAX,
   INDEX_URGENT_MIN_PRIORITY,
-  LIBRARY_TEXT_INDEX_CHUNKER_VERSION,
+  isChunkerVersionStale,
 } from "./constants";
 import { isLibraryTextIndexClosedError } from "./db";
 import { indexAttachment } from "./indexer";
+import { runTokenizerUpgradeSlice } from "./tokenizerUpgrade";
 import {
   getLibraryTextIndexStore,
   type IndexDocumentRow,
   type LibraryTextIndexStore,
 } from "./store";
-import {
-  currentVectorNamespace,
-  embedDocumentVectors,
-  loadVectorDims,
-  pruneVectorNamespaces,
-  removeDocumentVectors,
-} from "./vectorIndexer";
-import { measureVectorBytes } from "./vectorStore";
 
 export type LibraryTextIndexStatus = {
   enabled: boolean;
@@ -62,9 +57,6 @@ export type LibraryTextIndexStatus = {
   usedBytes: number;
   budgetBytes: number;
   evictedThisSession: number;
-  vectorBytes: number;
-  vectorNamespace: string | null;
-  vectorIndexed: number;
   lastError: string | null;
 };
 
@@ -87,9 +79,6 @@ export type SchedulerEnv = {
   hasMineruCache: (attachmentId: number) => Promise<boolean>;
   /** A queued attachment is extracted only if this holds (PDF context attachments). */
   isIndexable: (item: Zotero.Item) => boolean;
-  /** The active vector namespace; null keeps the vector stage off. */
-  currentVectorNamespace: typeof currentVectorNamespace;
-  embedOne: typeof embedDocumentVectors;
 };
 
 type Reason = keyof typeof INDEX_PRIORITY;
@@ -103,8 +92,6 @@ type ReconcileResult = {
 const ENABLED_PREF = `${config.prefsPrefix}.libraryTextIndexEnabled`;
 const BUDGET_PREF = `${config.prefsPrefix}.libraryTextIndexBudgetMB`;
 const EVICTION_BATCH = 20;
-/** Consecutive vector failures that pause the vector stage for the session. */
-const VECTOR_MAX_CONSECUTIVE_FAILURES = 3;
 
 type ZoteroLike = {
   Prefs?: { get?: (key: string, global?: boolean) => unknown };
@@ -199,10 +186,12 @@ export class LibraryTextIndexScheduler {
   private sessionSummaryLogged = false;
   private budgetNoticeLogged = false;
   private idleWaiters: Array<() => void> = [];
-  /** Documents whose vectors failed or were skipped this session. */
-  private vectorSkipped = new Set<number>();
-  private vectorFailuresInARow = 0;
-  private vectorPaused = false;
+  private tokenizerUpgradeFailureLogged = false;
+  /** Re-post failures per attachment this session; see `INDEX_MAX_ATTEMPTS`. */
+  private repostFailures = new Map<number, number>();
+  /** No re-posting before this time after a failed slice (ms, env clock). */
+  private repostRetryAt = 0;
+  private repostedThisSession = 0;
 
   constructor(env: Partial<SchedulerEnv> = {}) {
     this.env = {
@@ -236,8 +225,6 @@ export class LibraryTextIndexScheduler {
       readFileState: readAttachmentFileState,
       hasMineruCache: hasCachedMineruMd,
       isIndexable: (item) => isPdfContextAttachment(item),
-      currentVectorNamespace,
-      embedOne: embedDocumentVectors,
       ...env,
     };
   }
@@ -345,20 +332,13 @@ export class LibraryTextIndexScheduler {
     if (store) await this.deleteDocuments(store, attachmentIds);
   }
 
-  /**
-   * The one way documents leave the index: rows first, then (best effort)
-   * their vector shard files and loaded-matrix rows, so a deleted or evicted
-   * paper leaks neither disk nor memory.
-   */
+  /** The one way documents leave the index. */
   private async deleteDocuments(
     store: LibraryTextIndexStore,
     attachmentIds: number[],
   ): Promise<void> {
     if (!attachmentIds.length) return;
-    const vectorRows =
-      await store.listVectorDocumentsForAttachments(attachmentIds);
     await store.deleteDocuments(attachmentIds);
-    if (vectorRows.length) await removeDocumentVectors(vectorRows);
   }
 
   private libraryFor(attachmentId: number): number {
@@ -418,7 +398,7 @@ export class LibraryTextIndexScheduler {
 
   private async hasIndexedDocuments(libraryID: number): Promise<boolean> {
     const store = await this.env.getStore();
-    return Boolean(store && (await store.listDocuments(libraryID)).length);
+    return Boolean(store && (await store.hasDocuments(libraryID)));
   }
 
   async reconcile(libraryID: number): Promise<ReconcileResult> {
@@ -426,7 +406,6 @@ export class LibraryTextIndexScheduler {
     if (!this.env.isEnabled()) return empty;
     const store = await this.env.getStore();
     if (!store) return empty;
-    await this.pruneVectorNamespaces(store);
     const snapshot = await this.env.getSnapshot(libraryID);
     const eligible = new Set<number>();
     for (const attachmentIds of snapshot.pdfAttachmentIdsByItemId.values()) {
@@ -513,32 +492,9 @@ export class LibraryTextIndexScheduler {
     };
   }
 
-  /**
-   * A provider or model switch starts a new, empty namespace; the old
-   * namespaces' rows and shard files go. Nothing is pruned while vectors are off.
-   */
-  private async pruneVectorNamespaces(
-    store: LibraryTextIndexStore,
-  ): Promise<void> {
-    try {
-      // Hydrate the recorded dimensions first: an `:auto` namespace must not
-      // be mistaken for a switch away from this provider's own namespace.
-      await loadVectorDims(store);
-      const current = this.env.currentVectorNamespace();
-      if (!current) return;
-      const removed = await pruneVectorNamespaces(store, current.namespace);
-      if (removed.length)
-        appLogger.info(
-          `LLM index: removed ${removed.length} stale vector namespace(s)`,
-        );
-    } catch (error) {
-      appLogger.debug("LLM index: vector namespace pruning failed", error);
-    }
-  }
-
   private async staleReason(row: IndexDocumentRow): Promise<Reason | null> {
-    if (row.chunkerVersion !== LIBRARY_TEXT_INDEX_CHUNKER_VERSION)
-      return "chunkerVersion";
+    // Version 2 has the current chunk boundaries: the re-posting pass handles it.
+    if (isChunkerVersionStale(row.chunkerVersion)) return "chunkerVersion";
     if (
       row.sourceType !== "mineru" &&
       (await this.env.hasMineruCache(row.attachmentId))
@@ -593,8 +549,9 @@ export class LibraryTextIndexScheduler {
     const queuedByLibrary = new Map<number, Set<number>>();
     const changed: number[] = [];
     const unseen: number[] = [];
+    const docsById = await store.getDocuments(attachmentIds);
     for (const attachmentId of attachmentIds) {
-      const row = await store.getDocument(attachmentId);
+      const row = docsById.get(attachmentId);
       if (row) {
         if (await this.staleReason(row)) changed.push(attachmentId);
         continue;
@@ -707,6 +664,20 @@ export class LibraryTextIndexScheduler {
         now,
         minPriority: INDEX_URGENT_MIN_PRIORITY,
       });
+      if (
+        !job &&
+        this.env.now() >= this.repostRetryAt &&
+        (await this.isTokenizerUpgradePending(store))
+      ) {
+        // Between the urgent and prefetch lanes: it never waits for idle,
+        // and an urgent job still goes first at every step. Once done, this
+        // drain goes on to the lanes below.
+        const step = await this.runTokenizerUpgradeStep(store);
+        if (step !== "done") {
+          next = step;
+          return;
+        }
+      }
       let lane: "urgent" | "prefetch" = "urgent";
       const prefetchAllowed =
         !job &&
@@ -720,15 +691,6 @@ export class LibraryTextIndexScheduler {
         lane = "prefetch";
       }
       if (!job) {
-        // Both text lanes are empty. The vector stage is prefetch work too.
-        if (prefetchAllowed && (await this.embedNextVector(store))) {
-          if (generation !== this.generation) return;
-          next =
-            retrievalActivity > 0
-              ? INDEX_DRAIN_GAP_BUSY_MS
-              : INDEX_DRAIN_GAP_MS;
-          return;
-        }
         next = await this.onQueueQuiet(store, now);
         return;
       }
@@ -768,66 +730,70 @@ export class LibraryTextIndexScheduler {
     } finally {
       this.draining = false;
       if (next === null && this.rekick) next = 0;
+      // A failed re-post waits for its backoff; wake then instead of parking.
+      const repostWake = this.repostRetryAt - this.env.now();
+      if (next === null && repostWake > 0) next = repostWake;
       this.rekick = false;
       if (generation === this.generation && this.running && next !== null)
         this.kick(next);
     }
   }
 
-  /**
-   * Embeds one document missing vectors in the active namespace. Returns
-   * false when there is nothing to embed (or the stage is off or paused).
-   * A failure never propagates: it is recorded and the document is skipped
-   * for the rest of the session.
-   */
-  private async embedNextVector(
+  /** The store caches a true answer, so this costs a query only until the pass ends. */
+  private async isTokenizerUpgradePending(
     store: LibraryTextIndexStore,
   ): Promise<boolean> {
-    if (this.vectorPaused) return false;
-    await loadVectorDims(store);
-    const current = this.env.currentVectorNamespace();
-    if (!current) return false;
-    let attachmentId: number | null = null;
-    for (const libraryID of this.env.listLibraryIds()) {
-      const missing = await store.listDocumentsMissingVectors(
-        libraryID,
-        current.namespace,
-      );
-      attachmentId = missing.find((id) => !this.vectorSkipped.has(id)) ?? null;
-      if (attachmentId !== null) break;
-    }
-    if (attachmentId === null) return false;
-    // The text lanes are empty: nobody else is waiting on this drain.
-    this.resolveIdle();
+    return !(await store.isTokenizerVersionCurrent());
+  }
+
+  /**
+   * One slice of the re-posting pass (tokenizerUpgrade.ts). Returns "done"
+   * once every document is re-posted, else the delay until the next drain:
+   * the usual gap while documents remain, a retry backoff after a failure.
+   */
+  private async runTokenizerUpgradeStep(
+    store: LibraryTextIndexStore,
+  ): Promise<number | "done"> {
     try {
-      const result = await this.env.embedOne({
-        store,
-        attachmentId,
-        namespace: current.namespace,
+      const slice = await runTokenizerUpgradeSlice(store, {
+        sliceMs: INDEX_REPOST_SLICE_MS,
+        now: this.env.now,
+        failures: this.repostFailures,
+        maxAttempts: INDEX_MAX_ATTEMPTS,
+        onSkipped: (attachmentId, message) =>
+          appLogger.warn(
+            `LLM index: re-posting attachment ${attachmentId} failed ${INDEX_MAX_ATTEMPTS} times; leaving it with its old postings for this session. ${message}`,
+          ),
       });
-      this.vectorFailuresInARow = 0;
-      // A skipped document would otherwise be listed as missing forever.
-      if (result.status === "skipped") this.vectorSkipped.add(attachmentId);
-      else
-        appLogger.debug(
-          `LLM index: vectors ${result.status} for ${attachmentId} (${result.chunkCount} chunks)`,
-        );
+      this.repostedThisSession += slice.reposted;
+      if (slice.failure) {
+        // A failed slice must not block the lanes below: back off, then go on.
+        this.lastError = slice.failure;
+        this.repostRetryAt = this.env.now() + INDEX_RETRY_BACKOFF_MS[0];
+        return "done";
+      }
+      if (slice.done) {
+        if (this.repostedThisSession)
+          appLogger.debug(
+            `LLM index: re-posted ${this.repostedThisSession} document(s) for the current tokenizer`,
+          );
+        return "done";
+      }
+      return retrievalActivity > 0
+        ? INDEX_DRAIN_GAP_BUSY_MS
+        : INDEX_DRAIN_GAP_MS;
     } catch (error) {
+      if (isLibraryTextIndexClosedError(error)) throw error;
       const message = error instanceof Error ? error.message : String(error);
       this.lastError = message;
-      this.vectorSkipped.add(attachmentId);
-      this.vectorFailuresInARow += 1;
-      appLogger.debug(
-        `LLM index: vectors failed for ${attachmentId}: ${message}`,
-      );
-      if (this.vectorFailuresInARow >= VECTOR_MAX_CONSECUTIVE_FAILURES) {
-        this.vectorPaused = true;
+      if (!this.tokenizerUpgradeFailureLogged) {
+        this.tokenizerUpgradeFailureLogged = true;
         appLogger.warn(
-          `LLM index: vector indexing paused for this session after ${this.vectorFailuresInARow} consecutive failures. Last error: ${message}`,
+          `LLM index: re-posting for the new tokenizer failed; retrying later. ${message}`,
         );
       }
+      return INDEX_RETRY_BACKOFF_MS[0];
     }
-    return true;
   }
 
   /**
@@ -875,9 +841,6 @@ export class LibraryTextIndexScheduler {
       usedBytes: 0,
       budgetBytes: this.env.budgetBytes(),
       evictedThisSession: this.evictedThisSession,
-      vectorBytes: 0,
-      vectorNamespace: null,
-      vectorIndexed: 0,
       lastError: this.lastError,
     };
     if (!store) return base;
@@ -886,41 +849,13 @@ export class LibraryTextIndexScheduler {
     return {
       ...base,
       indexed: documents.length,
-      stale: documents.filter(
-        (d) => d.chunkerVersion !== LIBRARY_TEXT_INDEX_CHUNKER_VERSION,
-      ).length,
+      stale: documents.filter((d) => isChunkerVersionStale(d.chunkerVersion))
+        .length,
       queued: counts.queued,
       failed: counts.failed,
       building: this.draining || counts.queued > 0,
       dbBytes: await store.getDbBytes(),
       usedBytes: await store.sumByteEstimates(),
-      ...(await this.vectorStatus(store)),
-    };
-  }
-
-  private async vectorStatus(
-    store: LibraryTextIndexStore,
-  ): Promise<
-    Pick<
-      LibraryTextIndexStatus,
-      "vectorNamespace" | "vectorIndexed" | "vectorBytes"
-    >
-  > {
-    await loadVectorDims(store);
-    const current = this.env.currentVectorNamespace();
-    if (!current)
-      return { vectorNamespace: null, vectorIndexed: 0, vectorBytes: 0 };
-    let vectorBytes = 0;
-    try {
-      vectorBytes = await measureVectorBytes(current.namespace);
-    } catch {
-      // No data directory (tests, early startup): report zero.
-    }
-    return {
-      vectorNamespace: current.namespace,
-      vectorIndexed: (await store.listVectorDocuments(current.namespace))
-        .length,
-      vectorBytes,
     };
   }
 
@@ -945,7 +880,9 @@ export class LibraryTextIndexScheduler {
         .getStore()
         .then(async (store) => {
           if (!store) return done();
-          const runnable = await store.dequeueNext({ now: this.env.now() });
+          const runnable =
+            (await store.dequeueNext({ now: this.env.now() })) ||
+            (await this.isTokenizerUpgradePending(store));
           if (!runnable && !this.draining) done();
           // Otherwise the drain resolves the waiter when it next finds nothing to do.
           else this.kick();

@@ -14,6 +14,9 @@
  */
 import type { MaterialRef } from "../documents/materialRef";
 import { BATCH_JOBS_TABLE } from "./batchJobStore";
+import { deleteIfPresent, type AgentPurgeDb } from "./inTransactionDelete";
+import { isAgentChangeJournalAvailable } from "./changeJournal";
+import { getZoteroDb } from "../../core/zoteroDb";
 
 export const BATCH_ITEMS_TABLE = "llm_for_zotero_agent_batch_items";
 
@@ -81,32 +84,6 @@ type ItemRow = {
   updated_at: number;
 };
 
-type DbLike = { queryAsync: (sql: string, params?: unknown[]) => unknown };
-
-let initializedDb: DbLike | null = null;
-
-function getDb(): DbLike | null {
-  try {
-    const db = (Zotero as unknown as { DB?: DbLike }).DB;
-    return typeof db?.queryAsync === "function" ? db : null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Whether these rows can be read or written at all.
- *
- * The table itself has to exist, not merely a database: the agent runtime
- * asks for resumable batches at the start of every turn, and a query against
- * a table that was never created would throw there and cost the user the
- * whole turn. The change journal guards its own reads the same way.
- */
-function hasDb(): boolean {
-  const db = getDb();
-  return db !== null && db === initializedDb;
-}
-
 function normalizeStatus(value: unknown): BatchItemStatus {
   return value === "saved" || value === "failed" ? value : "pending";
 }
@@ -138,8 +115,7 @@ function toRecord(row: ItemRow): BatchItemRecord {
 }
 
 export async function initAgentBatchItemStore(): Promise<void> {
-  const db = getDb();
-  initializedDb = null;
+  const db = getZoteroDb();
   if (!db) return;
   await Zotero.DB.executeTransaction(async () => {
     await Zotero.DB.queryAsync(
@@ -169,7 +145,6 @@ export async function initAgentBatchItemStore(): Promise<void> {
        ON ${BATCH_ITEMS_TABLE} (status, batch_id)`,
     );
   });
-  initializedDb = db;
 }
 
 /**
@@ -184,7 +159,7 @@ export async function createBatchItems(
   rows: readonly NewBatchItem[],
   now: number = Date.now(),
 ): Promise<void> {
-  if (!hasDb() || !rows.length) return;
+  if (!isAgentChangeJournalAvailable() || !rows.length) return;
   await Zotero.DB.executeTransaction(async () => {
     for (const row of rows) {
       await Zotero.DB.queryAsync(
@@ -221,7 +196,7 @@ export async function markBatchItemSaved(
     now?: number;
   },
 ): Promise<void> {
-  if (!hasDb()) return;
+  if (!isAgentChangeJournalAvailable()) return;
   await Zotero.DB.queryAsync(
     `UPDATE ${BATCH_ITEMS_TABLE}
      SET status = 'saved', action_id = ?, step_sequence = ?, note_id = ?,
@@ -238,6 +213,36 @@ export async function markBatchItemSaved(
   );
 }
 
+/**
+ * Points each unwritten row at the journal action the batch now writes
+ * under, replacing any earlier action, without changing the row's status.
+ *
+ * A row is otherwise linked to the action only after its note lands. A
+ * process that ends while a note is being written would then leave no row
+ * naming the action that holds the step, and a resume could not find it; it
+ * would write the note a second time. A row that still names an earlier
+ * action (after an undo, say) would send the next resume to that action. The
+ * recorded step belonged to the earlier action, so it is cleared, and the
+ * update time moves so this action is the newest one the rows name.
+ * The row stays `pending` or `failed`: naming the action says nothing about
+ * whether it was written.
+ */
+export async function linkBatchItemsToAction(
+  batchId: string,
+  itemKeys: readonly string[],
+  actionId: string,
+  now: number = Date.now(),
+): Promise<void> {
+  if (!isAgentChangeJournalAvailable() || !itemKeys.length) return;
+  await Zotero.DB.queryAsync(
+    `UPDATE ${BATCH_ITEMS_TABLE}
+     SET action_id = ?, step_sequence = NULL, updated_at = ?
+     WHERE batch_id = ? AND status <> 'saved'
+       AND item_key IN (${itemKeys.map(() => "?").join(", ")})`,
+    [actionId, now, batchId, ...itemKeys],
+  );
+}
+
 /** Records why one item did not land, leaving its material available to retry. */
 export async function markBatchItemFailed(
   batchId: string,
@@ -249,7 +254,7 @@ export async function markBatchItemFailed(
     now?: number;
   },
 ): Promise<void> {
-  if (!hasDb()) return;
+  if (!isAgentChangeJournalAvailable()) return;
   await Zotero.DB.queryAsync(
     `UPDATE ${BATCH_ITEMS_TABLE}
      SET status = 'failed', action_id = ?, step_sequence = ?, error = ?,
@@ -266,10 +271,32 @@ export async function markBatchItemFailed(
   );
 }
 
+/**
+ * Records that another batch now holds this item's note.
+ *
+ * A later batch over the same paper wrote its note, or found one already
+ * saved, so this row's work is done: left `pending`, a resume of this batch
+ * would write the paper a second time. The row's own journal action and step
+ * are kept, because they are the record of what this batch itself did.
+ */
+export async function markBatchItemSettled(
+  batchId: string,
+  itemKey: string,
+  params: { noteId: number; now?: number },
+): Promise<void> {
+  if (!isAgentChangeJournalAvailable()) return;
+  await Zotero.DB.queryAsync(
+    `UPDATE ${BATCH_ITEMS_TABLE}
+     SET status = 'saved', note_id = ?, error = NULL, updated_at = ?
+     WHERE batch_id = ? AND item_key = ?`,
+    [params.noteId, params.now ?? Date.now(), batchId, itemKey],
+  );
+}
+
 export async function listBatchItems(
   batchId: string,
 ): Promise<BatchItemRecord[]> {
-  if (!hasDb()) return [];
+  if (!isAgentChangeJournalAvailable()) return [];
   const rows = (await Zotero.DB.queryAsync(
     `SELECT * FROM ${BATCH_ITEMS_TABLE}
      WHERE batch_id = ? ORDER BY position ASC`,
@@ -309,7 +336,7 @@ export function itemSetSignature(itemKeys: string): string {
 export async function listResumableBatches(
   conversationKey: number,
 ): Promise<ResumableBatch[]> {
-  if (!hasDb()) return [];
+  if (!isAgentChangeJournalAvailable()) return [];
   const rows = (await Zotero.DB.queryAsync(
     `SELECT items.batch_id AS batchId,
             jobs.conversation_key AS conversationKey,
@@ -362,7 +389,27 @@ export async function listResumableBatches(
     );
 }
 
-export async function clearAgentBatchItems(): Promise<void> {
-  if (!hasDb()) return;
-  await Zotero.DB.queryAsync(`DELETE FROM ${BATCH_ITEMS_TABLE}`);
+/**
+ * Delete a conversation's batch jobs and their items inside the conversation's
+ * deletion transaction (the agent row purge).  Items carry no conversation
+ * column, so they go first, found through the jobs that own them.  An absent
+ * table means no rows.
+ */
+export async function deleteAgentBatchRowsInTransaction(
+  db: AgentPurgeDb,
+  conversationKey: number,
+): Promise<void> {
+  await deleteIfPresent(
+    db,
+    `DELETE FROM ${BATCH_ITEMS_TABLE}
+     WHERE batch_id IN (
+       SELECT job_id FROM ${BATCH_JOBS_TABLE} WHERE conversation_key = ?
+     )`,
+    [conversationKey],
+  );
+  await deleteIfPresent(
+    db,
+    `DELETE FROM ${BATCH_JOBS_TABLE} WHERE conversation_key = ?`,
+    [conversationKey],
+  );
 }

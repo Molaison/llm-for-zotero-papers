@@ -3,20 +3,20 @@ import {
   copyGeneratedImageToClipboard,
   copyRenderedMarkdownToClipboard,
   copyTextToClipboard,
-  resolveAssistantResponseMenuContent,
+  getConversationAnswerFiguresForKey,
 } from "../../chat";
-import { getMessageCitationPaperContexts } from "../../citationContexts";
 import {
   buildChatHistoryNotePayload,
   createAssistantResponseNote,
   createNoteFromChatHistory,
   createStandaloneNoteFromChatHistory,
+  expandMessagesAnswerFigures,
 } from "../../notes";
 import { isGlobalPortalItem } from "../../../../services/context/portalItems";
-import { isClaudeGlobalPortalItem } from "../../../../claudeCode/portal";
+import { isAnyRuntimeGlobalPortalItem } from "../../../../services/context/runtimePortalItems";
 import { positionMenuBelowButton } from "../../menuPositioning";
+import { showShortcutInMenuItem } from "../../../keyboardShortcuts";
 import { renderMermaidSourceToSvg } from "../../renderedMarkdown";
-import { getMessageQuoteDisplay } from "../../quoteRenderPlan";
 import { setStatus } from "../../textUtils";
 import type { ConversationSystem } from "../../../../shared/types";
 import type { ChatRuntimeMode, Message } from "../../types";
@@ -26,6 +26,8 @@ import {
   type ResponseActionTarget,
 } from "../../state";
 import { openStandaloneResponseDocument } from "../../standaloneResponseDocumentWindow";
+import { positiveIntOrZero } from "../../../../core/values";
+import { settleAnswerFigures } from "../../../../agent/figures/answerFigureResolver";
 
 export type ResponseMenuTarget = ResponseActionTarget | null;
 
@@ -77,11 +79,12 @@ type MenuActionControllerDeps = {
   ensureConversationLoaded: (item: Zotero.Item) => Promise<void>;
   getConversationKey: (item: Zotero.Item) => number;
   getHistory: (conversationKey: number) => Message[];
+  /** Every message of the conversation, for an export of the whole chat. */
+  getWholeHistory: (conversationKey: number) => Promise<Message[]>;
   captureOwnership?: (
     operation: string,
     targetConversationKey?: number,
   ) => (() => boolean) | null;
-  resolveActiveNoteSession: (item: Zotero.Item) => { noteKind?: string } | null;
   closeResponseMenu: () => void;
   closePromptMenu: () => void;
   closeExportMenu: () => void;
@@ -136,20 +139,12 @@ function stopFloatingMenuPropagation(menu: HTMLDivElement): void {
   });
 }
 
-function parsePositiveFiniteNumber(value: unknown): number {
-  const parsed = Number(value || 0);
-  if (!Number.isFinite(parsed) || parsed <= 0) return 0;
-  return Math.floor(parsed);
-}
-
 function normalizeResponseTurnReference(
   input: Partial<ResponseTurnReference> | null | undefined,
 ): ResponseTurnReference | null {
-  const conversationKey = parsePositiveFiniteNumber(input?.conversationKey);
-  const userTimestamp = parsePositiveFiniteNumber(input?.userTimestamp);
-  const assistantTimestamp = parsePositiveFiniteNumber(
-    input?.assistantTimestamp,
-  );
+  const conversationKey = positiveIntOrZero(input?.conversationKey);
+  const userTimestamp = positiveIntOrZero(input?.userTimestamp);
+  const assistantTimestamp = positiveIntOrZero(input?.assistantTimestamp);
   if (!conversationKey || !userTimestamp || !assistantTimestamp) return null;
   return { conversationKey, userTimestamp, assistantTimestamp };
 }
@@ -177,37 +172,6 @@ function findResponseTurnPair(
   return null;
 }
 
-export function buildResponseActionTargetFromHistory(params: {
-  item: Zotero.Item;
-  history: Message[];
-  conversationKey: number;
-  userTimestamp: number;
-  assistantTimestamp: number;
-}): ResponseMenuTarget {
-  const reference = normalizeResponseTurnReference(params);
-  if (!reference) return null;
-  const pair = findResponseTurnPair(params.history, reference);
-  if (!pair) return null;
-  const quoteDisplay = getMessageQuoteDisplay(pair.assistantMessage);
-  const menuContent = resolveAssistantResponseMenuContent({
-    text: quoteDisplay.markdown,
-    generatedImages: pair.assistantMessage.generatedImages,
-  });
-  if (!menuContent) return null;
-  return {
-    item: params.item,
-    contentText: menuContent.contentText,
-    queryText: pair.userMessage.text || "",
-    modelName: pair.assistantMessage.modelName?.trim() || "unknown",
-    conversationKey: reference.conversationKey,
-    userTimestamp: reference.userTimestamp,
-    assistantTimestamp: reference.assistantTimestamp,
-    paperContexts: getMessageCitationPaperContexts(pair.userMessage),
-    quoteCitations: quoteDisplay.quoteCitations || undefined,
-    generatedImages: menuContent.generatedImages,
-  };
-}
-
 async function copyResponseTarget(
   deps: MenuActionControllerDeps,
   target: ResponseMenuTarget,
@@ -222,6 +186,9 @@ async function copyResponseTarget(
       deps.body,
       target.contentText,
       target.quoteCitations,
+      target.answerFigures
+        ? await settleAnswerFigures(target.answerFigures)
+        : undefined,
     );
     setStatusMessage(t("Copied response"), "ready");
   } else if (target.generatedImages?.length) {
@@ -253,6 +220,7 @@ function buildNoteFigureRenderOptions(deps: MenuActionControllerDeps) {
             source,
             renderDoc,
             anchor || body || undefined,
+            "light",
           ),
       }
     : undefined;
@@ -273,6 +241,8 @@ function findRenderedMermaidSvgForSource(
     if ((preview.dataset.llmMermaidSource || "").trim() !== normalizedSource) {
       continue;
     }
+    // Notes are read on a light page; a dark chat's diagram has light text.
+    if (preview.dataset.llmMermaidTheme === "dark") continue;
     const renderedSvg = (preview.dataset.llmRenderedSvg || "").trim();
     if (renderedSvg) return renderedSvg;
   }
@@ -283,10 +253,8 @@ function buildResponseNoteSaveKey(
   target: NonNullable<ResponseMenuTarget>,
 ): string {
   const itemId = Number(target.item?.id || 0);
-  const conversationKey = parsePositiveFiniteNumber(target.conversationKey);
-  const assistantTimestamp = parsePositiveFiniteNumber(
-    target.assistantTimestamp,
-  );
+  const conversationKey = positiveIntOrZero(target.conversationKey);
+  const assistantTimestamp = positiveIntOrZero(target.assistantTimestamp);
   if (conversationKey && assistantTimestamp) {
     return `${itemId}:${conversationKey}:${assistantTimestamp}`;
   }
@@ -319,6 +287,7 @@ async function saveResponseTargetAsNoteOnce(
     paperContexts,
     quoteCitations,
     generatedImages,
+    answerFigures,
   } = target;
   if (!targetItem || (!contentText && !generatedImages?.length)) {
     deps.logError("LLM: Note save - missing item or response content", null);
@@ -326,12 +295,10 @@ async function saveResponseTargetAsNoteOnce(
   }
   try {
     const figureRender = buildNoteFigureRenderOptions(deps);
-    const targetNoteSession = deps.resolveActiveNoteSession(targetItem);
     if (
       deps.isGlobalMode() ||
       isGlobalPortalItem(targetItem) ||
-      isClaudeGlobalPortalItem(targetItem) ||
-      targetNoteSession?.noteKind === "standalone"
+      isAnyRuntimeGlobalPortalItem(targetItem)
     ) {
       const libraryID =
         Number.isFinite(targetItem.libraryID) && targetItem.libraryID > 0
@@ -346,6 +313,7 @@ async function saveResponseTargetAsNoteOnce(
         quoteCitations,
         generatedImages,
         figureRender,
+        answerFigures,
       });
       setStatusMessage(
         t(
@@ -366,6 +334,7 @@ async function saveResponseTargetAsNoteOnce(
       quoteCitations,
       generatedImages,
       figureRender,
+      answerFigures,
     });
     setStatusMessage(
       t(
@@ -458,11 +427,9 @@ function normalizeTurnTarget(
   assistantTimestamp: number;
 } | null {
   if (!target?.item) return null;
-  const conversationKey = parsePositiveFiniteNumber(target.conversationKey);
-  const userTimestamp = parsePositiveFiniteNumber(target.userTimestamp);
-  const assistantTimestamp = parsePositiveFiniteNumber(
-    target.assistantTimestamp,
-  );
+  const conversationKey = positiveIntOrZero(target.conversationKey);
+  const userTimestamp = positiveIntOrZero(target.userTimestamp);
+  const assistantTimestamp = positiveIntOrZero(target.assistantTimestamp);
   if (!conversationKey || !userTimestamp || !assistantTimestamp) return null;
   return {
     item: target.item,
@@ -482,7 +449,7 @@ export async function runResponseMenuAction(
   ) => void,
 ): Promise<void> {
   const targetConversationKey = target?.conversationKey
-    ? parsePositiveFiniteNumber(target.conversationKey)
+    ? positiveIntOrZero(target.conversationKey)
     : undefined;
   const ownership = captureMenuActionOwnership(
     deps,
@@ -523,9 +490,97 @@ export async function runResponseMenuAction(
   }
 }
 
-export function attachMenuActionController(
+/**
+ * The note each conversation was last saved to and what it held, so the save
+ * key can tell that nothing is new. Kept until Zotero closes.
+ */
+const lastChatNotes = new Map<number, { noteId: number; text: string }>();
+const inFlightChatNoteSaves = new Set<number>();
+
+function isChatAlreadySaved(conversationKey: number, text: string): boolean {
+  const last = lastChatNotes.get(conversationKey);
+  if (!last || last.text !== text) return false;
+  const note = Zotero.Items.get(last.noteId);
+  return Boolean(note && !note.deleted);
+}
+
+/**
+ * Saves the whole chat as a new note. With `skipUnchanged` (the save key,
+ * which people press out of habit) a chat with nothing new since its last
+ * note is left alone, and so is one whose save is still running.
+ */
+async function saveChatAsNote(
   deps: MenuActionControllerDeps,
-): void {
+  setStatusMessage: (
+    message: string,
+    level: "ready" | "warning" | "error",
+  ) => void,
+  options: { skipUnchanged?: boolean } = {},
+): Promise<void> {
+  const currentItem = deps.getItem();
+  const currentLibraryID = deps.getCurrentLibraryID();
+  if (!currentItem) return;
+  const ownership = captureMenuActionOwnership(deps, "export-note");
+  if (!ownership) return;
+  const conversationKey = deps.getConversationKey(currentItem);
+  if (options.skipUnchanged && inFlightChatNoteSaves.has(conversationKey)) {
+    return;
+  }
+  inFlightChatNoteSaves.add(conversationKey);
+  try {
+    await deps.ensureConversationLoaded(currentItem);
+    if (!isMenuActionOwnershipCurrent(deps, ownership, "export-note-commit")) {
+      return;
+    }
+    const history = await deps.getWholeHistory(conversationKey);
+    const payload = buildChatHistoryNotePayload(history);
+    if (!payload.noteText) {
+      setStatusMessage(t("No chat history detected."), "ready");
+      return;
+    }
+    if (
+      options.skipUnchanged &&
+      isChatAlreadySaved(conversationKey, payload.noteText)
+    ) {
+      setStatusMessage(t("Already saved as a note"), "ready");
+      return;
+    }
+    const answerFigures = getConversationAnswerFiguresForKey(conversationKey);
+    const noteOptions = {
+      figureRender: buildNoteFigureRenderOptions(deps),
+      answerFigures,
+    };
+    const result = deps.isGlobalMode()
+      ? await createStandaloneNoteFromChatHistory(
+          currentLibraryID,
+          history,
+          noteOptions,
+        )
+      : await createNoteFromChatHistory(currentItem, history, noteOptions);
+    lastChatNotes.set(conversationKey, {
+      noteId: result.noteId,
+      text: payload.noteText,
+    });
+    setStatusMessage(
+      t(
+        result.warnings?.length
+          ? "Saved chat history to new note with warnings"
+          : "Saved chat history to new note",
+      ),
+      result.warnings?.length ? "warning" : "ready",
+    );
+  } catch (err) {
+    deps.logError("Save chat history note failed:", err);
+    setStatusMessage(t("Failed to save chat history"), "error");
+  } finally {
+    inFlightChatNoteSaves.delete(conversationKey);
+  }
+}
+
+/** Attaches the menus' actions; returns what the save key runs. */
+export function attachMenuActionController(deps: MenuActionControllerDeps): {
+  saveChatAsNoteFromKey: () => void;
+} {
   const setStatusMessage = (
     message: string,
     level: "ready" | "warning" | "error",
@@ -654,7 +709,10 @@ export function attachMenuActionController(
       }
       const conversationKey = deps.getConversationKey(item);
       const payload = buildChatHistoryNotePayload(
-        deps.getHistory(conversationKey),
+        await expandMessagesAnswerFigures(
+          await deps.getWholeHistory(conversationKey),
+          getConversationAnswerFiguresForKey(conversationKey),
+        ),
       );
       if (!payload.noteText) {
         setStatusMessage(t("No chat history detected."), "ready");
@@ -665,52 +723,11 @@ export function attachMenuActionController(
       setStatusMessage(t("Copied chat as md"), "ready");
       deps.closeExportMenu();
     });
-    deps.exportMenuNoteBtn.addEventListener("click", async (e: Event) => {
+    deps.exportMenuNoteBtn.addEventListener("click", (e: Event) => {
       e.preventDefault();
       e.stopPropagation();
-      const currentItem = deps.getItem();
-      const currentLibraryID = deps.getCurrentLibraryID();
       deps.closeExportMenu();
-      if (!currentItem) return;
-      const ownership = captureMenuActionOwnership(deps, "export-note");
-      if (!ownership) return;
-      try {
-        await deps.ensureConversationLoaded(currentItem);
-        if (
-          !isMenuActionOwnershipCurrent(deps, ownership, "export-note-commit")
-        ) {
-          return;
-        }
-        const conversationKey = deps.getConversationKey(currentItem);
-        const history = deps.getHistory(conversationKey);
-        const payload = buildChatHistoryNotePayload(history);
-        if (!payload.noteText) {
-          setStatusMessage(t("No chat history detected."), "ready");
-          return;
-        }
-        const result = deps.isGlobalMode()
-          ? await createStandaloneNoteFromChatHistory(
-              currentLibraryID,
-              history,
-              {
-                figureRender: buildNoteFigureRenderOptions(deps),
-              },
-            )
-          : await createNoteFromChatHistory(currentItem, history, {
-              figureRender: buildNoteFigureRenderOptions(deps),
-            });
-        setStatusMessage(
-          t(
-            result.warnings?.length
-              ? "Saved chat history to new note with warnings"
-              : "Saved chat history to new note",
-          ),
-          result.warnings?.length ? "warning" : "ready",
-        );
-      } catch (err) {
-        deps.logError("Save chat history note failed:", err);
-        setStatusMessage(t("Failed to save chat history"), "error");
-      }
+      void saveChatAsNote(deps, setStatusMessage);
     });
   }
 
@@ -731,7 +748,17 @@ export function attachMenuActionController(
       deps.closeExportMenu();
       return;
     }
-    positionMenuBelowButton(deps.body, exportMenu, exportBtn);
+    // Collapsed, the header hides this button and the More button stands in.
+    const moreBtn = deps.body.querySelector<HTMLElement>("#llm-header-more");
+    const anchor =
+      !exportBtn.getBoundingClientRect().width &&
+      moreBtn?.getBoundingClientRect().width
+        ? moreBtn
+        : exportBtn;
+    if (deps.exportMenuNoteBtn) {
+      showShortcutInMenuItem(deps.exportMenuNoteBtn, "saveChatNote");
+    }
+    positionMenuBelowButton(deps.body, exportMenu, anchor);
   });
 
   deps.remoteHistoryBtn?.addEventListener("click", (e: Event) => {
@@ -771,25 +798,20 @@ export function attachMenuActionController(
     e.preventDefault();
     e.stopPropagation();
     try {
-      const {
-        isStandaloneWindowActive,
-        openStandaloneChat,
-      } = require("../../standaloneWindow");
+      // Opens the window on this panel's conversation, or only focuses it
+      // when it is already open; the window keeps its own conversation.
+      const { openStandaloneChat } = require("../../standaloneWindow");
       const item = deps.getItem();
-      if (isStandaloneWindowActive()) {
-        addon.data.standaloneWindow?.close();
-      } else {
-        openStandaloneChat({
-          initialItem: item,
-          initialConversationSystem: deps.getConversationSystem(),
-          initialRuntimeMode: item
-            ? deps.getCurrentRuntimeModeForItem(item)
-            : null,
-          sourceBody: deps.body,
-        });
-      }
+      openStandaloneChat({
+        initialItem: item,
+        initialConversationSystem: deps.getConversationSystem(),
+        initialRuntimeMode: item
+          ? deps.getCurrentRuntimeModeForItem(item)
+          : null,
+        sourceBody: deps.body,
+      });
     } catch (err) {
-      deps.logError("LLM: Failed to toggle standalone window", err);
+      deps.logError("LLM: Failed to open standalone window", err);
     }
   });
 
@@ -812,4 +834,9 @@ export function attachMenuActionController(
       setStatusMessage(t("Could not open plugin settings"), "error");
     }
   });
+
+  return {
+    saveChatAsNoteFromKey: () =>
+      void saveChatAsNote(deps, setStatusMessage, { skipUnchanged: true }),
+  };
 }

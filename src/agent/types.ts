@@ -1,4 +1,5 @@
 import type { ContextCachePlan } from "../contextCache/manager";
+import type { FigureCropRegion } from "../shared/answerFigureRecipes";
 import type { ZoteroTurnMetadataContext } from "../services/zoteroMetadata/types";
 import type {
   ChatMessage,
@@ -8,8 +9,10 @@ import type {
 import type {
   ActiveNoteContext,
   AdvancedModelParams,
+  AttachedConversationRef,
   ChatAttachment,
   CollectionContextRef,
+  ConversationSystem,
   LocalDocumentResource,
   NoteContextRef,
   PaperContentSourceMode,
@@ -31,6 +34,7 @@ import type {
 } from "./authorization/types";
 import type { MaterialRef } from "./documents/materialRef";
 import type {
+  TaskPaperDecisionInput,
   TaskPaperDocumentCitation,
   TaskPaperLedgerDelta,
 } from "./context/taskPaperLedger";
@@ -50,6 +54,10 @@ import type {
 } from "./contracts/types";
 import type { AgentActionVerification } from "./contracts/actionVerificationLabels";
 import type { TrustedReadObservation } from "./context/readObservationTypes";
+import type {
+  OutsidePaperLookupCache,
+  OutsidePaperRecord,
+} from "./context/outsidePaperRecords";
 import type { SkillRoutingReceipt } from "./skills/routingTypes";
 import type { LoadedSkillRecord } from "./skills/loadingTypes";
 import type {
@@ -66,7 +74,6 @@ export type {
   AgentPostImageState,
   AgentActionOperation,
   AgentActionParameters,
-  AgentActionProofDomain,
   AgentActionProposal,
   AgentActionReceipt,
   AgentToolActionDescriptor,
@@ -74,12 +81,7 @@ export type {
 
 export type {
   ExecutionCheckpoint,
-  ExecutionCheckpointDelta,
   ExecutionCheckpointTask,
-  ExecutionTaskStatus,
-  MaterialOutcomeEntry,
-  MaterialOutcomeLedger,
-  MaterialOutcomeStatus,
 } from "./execution/types";
 
 export type AgentRequest = {
@@ -107,6 +109,24 @@ export type AgentRequest = {
   pinnedPaperContexts?: PaperContextRef[];
   selectedCollectionContexts?: CollectionContextRef[];
   selectedTagContexts?: TagContextRef[];
+  /**
+   * Past chats the current user message attached (at most three). The
+   * built-in agent renders them once, into the transcript, on this turn.
+   */
+  attachedConversations?: AttachedConversationRef[];
+  /**
+   * Past chats this Claude Code turn puts in front of its text: the current
+   * message's chats plus those of the slash messages right before it (a
+   * slash message cannot carry them). Host-set by the agent engine with
+   * resolveDeliveredPastChatRefs; empty on a slash turn and for other systems.
+   */
+  deliveredConversations?: AttachedConversationRef[];
+  /**
+   * Every past chat attached anywhere in this conversation: the chats
+   * past_chat_read may open. Host-set from the stored user messages and
+   * copied into the Zotero MCP scope, never taken from tool arguments.
+   */
+  attachedConversationScope?: AttachedConversationRef[];
   availableAttachmentResources?: AgentAttachmentResource[];
   attachmentResourceSummaries?: AgentAttachmentResourceSummary[];
   attachments?: ChatAttachment[];
@@ -129,6 +149,12 @@ export type AgentPendingActionButton = {
   executionMode?: "immediate" | "edit";
   submitLabel?: string;
   backLabel?: string;
+  /**
+   * A second submit button shown in the footer beside the primary one,
+   * instead of under Alternatives. On a card with a selectionAction,
+   * `{count}` in its label is the number of rows checked.
+   */
+  footer?: boolean;
 };
 
 export type AgentPendingChoiceValue =
@@ -138,6 +164,10 @@ export type AgentPendingChoiceValue =
 type AgentPendingFieldBase = {
   id: string;
   visibleForActionIds?: string[];
+  /**
+   * The actions this field must be filled for. Absent, it is required for
+   * every action it is visible for; an empty list requires it for none.
+   */
   requiredForActionIds?: string[];
 };
 
@@ -247,6 +277,8 @@ export type AgentPendingField =
         id: string;
         label: string;
         description?: string;
+        /** Tags of this exact item when the proposal was prepared. */
+        existingTags?: string[];
         value?: string | string[];
         placeholder?: string;
       }>;
@@ -309,6 +341,8 @@ export type AgentPendingField =
     });
 
 export type AgentPendingAction = {
+  /** Review-only references to passages retrieved in this turn. */
+  sourcePassageIds?: string[];
   /** Stable identity for an expandable discovery card. */
   discovery?: { sessionId: string; revision: number };
   /**
@@ -438,6 +472,29 @@ export type ToolSpec = ToolSpecBase &
     | { interaction?: never; requiresConfirmation?: never }
   );
 
+/**
+ * What a tool doing counted work inside one call (a host digest of many
+ * papers) has done so far: sent once when the work starts, then once as each
+ * unit finishes, so the trace can say "12 of 30 papers" while the call runs.
+ *
+ * `work` names the kind of work; the trace owns the words for it.
+ */
+export type AgentToolProgress = {
+  work: "summarize_papers";
+  /** Units finished, failures included. */
+  completed: number;
+  total: number;
+  /** Of `completed`, the units that failed. */
+  failed: number;
+  /** The unit that finished last; absent before the first one. */
+  latest?: { title?: string; ok: boolean };
+  /**
+   * The Zotero item ids of the papers being read right now (Task progress
+   * marks them); empty once none is.
+   */
+  reading?: number[];
+};
+
 export type AgentEvent =
   | {
       type: "execution_checkpoint";
@@ -532,6 +589,11 @@ export type AgentEvent =
        * as a trace row.
        */
       steps?: Array<{ content: string; status?: string }>;
+      /**
+       * Which runtime kept the steps. Claude Code sends its own step list as
+       * this same event; an event without the field is Codex's.
+       */
+      runtime?: "codex" | "claude";
     }
   | {
       type: "codex_tool_activity";
@@ -549,7 +611,26 @@ export type AgentEvent =
       workCategory?: AgentWorkCategory;
       /** Whether the call could change library state, as the server saw it. */
       mutability?: "read" | "write";
+      /**
+       * The passage citations a completed Zotero MCP call returned (a
+       * paper_read passage, a paper_digest quote), which the chat's answer
+       * may cite; the Claude bridge relays them as the Codex panel reads them.
+       */
+      quoteCitations?: QuoteCitation[];
     }
+  | ({
+      /**
+       * How far one running tool call has got through its counted work,
+       * reported by the tool as each unit finishes (`AgentToolProgress`).
+       *
+       * `callId` names the call's own trace row: the model's call id in the
+       * plugin Agent, the Zotero MCP activity's item id for a connected
+       * runtime. The trace reads the latest one per call into that row and
+       * draws no row of its own for it.
+       */
+      type: "tool_progress";
+      callId: string;
+    } & AgentToolProgress)
   | {
       type: "usage";
       inputTokens: number;
@@ -564,6 +645,15 @@ export type AgentEvent =
       model?: string;
     }
   | { type: "context_compacted"; automatic?: boolean }
+  | {
+      /**
+       * A message the user sent while this turn was running, delivered into
+       * the turn rather than queued behind it. Emitted once, by the runtime
+       * that delivered it, at the moment it reached the model.
+       */
+      type: "user_steering";
+      text: string;
+    }
   | { type: "fallback"; reason: string }
   | {
       /**
@@ -789,7 +879,11 @@ export type AgentSystemMessage = {
   role: "system";
   content: string | AgentModelContentPart[];
   cachePolicy?: "stable-prefix";
-  /** Preloaded source material sent as input on the Responses API. */
+  /**
+   * Source material (preloaded paper text, a side chat's background), not
+   * instructions. A transport whose instruction field is size-limited sends
+   * it as input instead.
+   */
   sourceData?: true;
 };
 
@@ -805,6 +899,12 @@ export type AgentUserMessage = {
     category?: AgentWorkCategory;
     workingDirectory?: string;
   };
+  /**
+   * Marks the model-written summary of the older turns, stored in the
+   * transcript right after the last message it covers
+   * (context/conversationCompaction.ts). Prompts start from the newest one.
+   */
+  compaction?: { createdAt: number; model?: string };
   /**
    * Host state the model should see this turn and never again.
    *
@@ -861,6 +961,8 @@ export type AgentModelStep =
 export type ExhaustiveReadBackend =
   | "request_provider"
   | "codex_responses"
+  | "claude_bridge"
+  | "antigravity_session"
   | "unavailable";
 
 /**
@@ -954,6 +1056,12 @@ export type AgentRuntimeRequestInput = AgentRequest & {
   documentReadObservations?: readonly TrustedReadObservation[];
   /** Host-observed tool artifacts eligible for direct document embedding. */
   documentArtifactObservations?: readonly AgentToolArtifact[];
+  /** The outside papers literature_search and literature_read returned this run. */
+  outsidePaperRecords?: readonly OutsidePaperRecord[];
+  /** The outside papers the user chose to cite; unset, every recorded one. */
+  outsidePaperSelection?: readonly string[];
+  /** The run's DOI lookups for citing outside papers; shared by reference. */
+  outsidePaperLookupCache?: OutsidePaperLookupCache;
   /** Live model-context state supplied by the runtime to capacity-aware tools. */
   runtimeContextBudget?: Readonly<{
     contextWindowTokens: number;
@@ -965,7 +1073,20 @@ export type AgentRuntimeRequestInput = AgentRequest & {
   history?: ChatMessage[];
   authMode?: ModelProviderAuthMode;
   claudeEffortLevel?: "low" | "medium" | "high" | "xhigh" | "max";
+  /** Claude Code turns: run in fast mode (the Agent SDK's `fastMode`). */
+  claudeFastMode?: boolean;
+  /**
+   * Codex Direct turns: the speed choice (codexAuth/reasoningPrefs); the
+   * request names the tier it resolves to for the model.
+   */
+  codexServiceTier?: string;
+  /** The user's instructions: the memory file AGENTS.md. */
   systemPrompt?: string;
+  /**
+   * The user's and library memory (user.md, library.md) with the rules for
+   * editing the memory files; fixed for the whole conversation.
+   */
+  userMemory?: string;
   /** Optional user-defined instructions injected between persona and tool guidance */
   customInstructions?: string;
   modelProviderLabel?: string;
@@ -978,6 +1099,17 @@ export type AgentRuntimeRequestInput = AgentRequest & {
    * Missing means the request's configured provider is the completion backend.
    */
   exhaustiveReadBackend?: ExhaustiveReadBackend;
+  /**
+   * The reader model the user picked in the composer for this runtime, by
+   * entry ID or model name (never a credential). Absent means the main
+   * model reads. Host-set; never decoded from tool arguments.
+   */
+  readerSelection?: import("../shared/readerSelection").ReaderSelection;
+  /**
+   * How hard the reader thinks, picked next to the reader model; absent
+   * reads as Low. Host-set; never decoded from tool arguments.
+   */
+  readerLevel?: import("../shared/readerSelection").ReaderLevel;
 };
 
 export type LegacyPaperContextField =
@@ -1068,13 +1200,47 @@ export type AgentRuntimeOutcome =
       /** The same claim-anchored citations the `final` event published. */
       quoteCitations?: QuoteCitation[];
       usedFallback: false;
+      /**
+       * `"failed"` when the run answered but was stored as failed (a stop
+       * rule such as repeated tool errors, or an unverified delegated
+       * action): the text is the answer and the report. Absent otherwise.
+       */
+      runStatus?: "completed" | "failed";
     }
   | {
       kind: "fallback";
       runId: string;
       reason: string;
       usedFallback: true;
+    }
+  | {
+      /** The caller's Stop ended the run; it was stored as cancelled. */
+      kind: "cancelled";
+      runId: string;
+      /** The answer text the run had streamed when it stopped, if any. */
+      text?: string;
+      /**
+       * What the stopped run threw, kept in process only, so the throwing
+       * public `runTurn` rethrows it unchanged. Never sent over a bridge.
+       */
+      cause?: unknown;
+    }
+  | {
+      /** An error ended the run before it answered; it was stored as failed. */
+      kind: "failed";
+      runId: string;
+      message: string;
+      /** True when the run was stored as interrupted, resumable on "continue". */
+      interrupted: boolean;
+      /** The thrown error, in process only, as for `cancelled`. */
+      cause?: unknown;
     };
+
+/** The outcome of a turn that ended without an answer or a fallback. */
+export type AgentRuntimeUnansweredOutcome = Extract<
+  AgentRuntimeOutcome,
+  { kind: "cancelled" | "failed" }
+>;
 
 export type AgentToolArtifact =
   | {
@@ -1082,10 +1248,19 @@ export type AgentToolArtifact =
       mimeType: string;
       storedPath: string;
       contentHash?: string;
+      /**
+       * The host-minted id of an extracted paper figure crop. An answer
+       * places the crop with `[[figure:ID]]`; only figure extraction sets it.
+       */
+      figureId?: string;
       title?: string;
       pageIndex?: number;
       pageLabel?: string;
       paperContext?: PaperContextRef;
+      /** A figure crop's region of its PDF page (see ExtractedPdfFigure). */
+      crop?: FigureCropRegion;
+      /** A figure crop's source PDF, by content ("sha256:…"). */
+      sourceHash?: string;
     }
   | {
       kind: "file_ref";
@@ -1138,11 +1313,28 @@ export type AgentToolResult = {
   /** Sources the finalized document cites; announced on `material_finalized`. */
   materialCitedSources?: TaskPaperDocumentCitation[];
   /**
+   * The agent's decisions about papers this call stated, each paper already
+   * resolved in the call's library. The host's ledger recorder turns them
+   * into the call's `paper_ledger_update` (taskPaperLedgerRecorder.ts), in
+   * the built-in runtime and over MCP alike.
+   */
+  paperDecisions?: TaskPaperDecisionInput[];
+  /**
    * Per-item outcomes of a durable batch. The host announces one run event
    * each, so a batch's material is recoverable per item instead of collapsing
    * into a single turn-level `materialRef`.
    */
   batchItems?: AgentBatchItemOutcome[];
+};
+
+/**
+ * The canonical checksums of a note before and after one batch append,
+ * frozen before the first write. A resume that finds the after-checksum
+ * knows the append landed, even when its row was never marked saved.
+ */
+export type NoteAppendGuard = {
+  beforeChecksum: string;
+  afterChecksum: string;
 };
 
 /**
@@ -1164,6 +1356,8 @@ export type AgentBatchBinding = {
     material?: MaterialRef;
     /** Why this item has no material; it is recorded failed and never written. */
     failure?: string;
+    /** For an append: the note's checksums around the write. */
+    append?: NoteAppendGuard;
   }>;
 };
 
@@ -1201,6 +1395,11 @@ export type AgentToolReviewResolution =
         arguments: unknown;
         inheritedApproval?: AgentInheritedApproval;
       };
+      /**
+       * Without terminalText the run continues: the model reads the call's
+       * result, with this next step when the call succeeded.
+       */
+      nextStep?: string;
       terminalText?:
         | {
             onSuccess: string;
@@ -1221,6 +1420,8 @@ export type AgentToolExecutionOutput<TResult = unknown> =
       materialKind?: string;
       materialTitle?: string;
       materialCitedSources?: TaskPaperDocumentCitation[];
+      /** See `AgentToolResult.paperDecisions`. */
+      paperDecisions?: TaskPaperDecisionInput[];
       batchItems?: AgentBatchItemOutcome[];
     };
 
@@ -1254,6 +1455,8 @@ export type AgentJournalActionScope = {
 };
 
 export type AgentToolContext = {
+  /** Paper passages the host supplied to this run, never model arguments. */
+  readTurnCitations?: () => readonly QuoteCitation[];
   /** Reuse the running loop's completed actions when reviewing intermediate work. */
   readCurrentTurnActions?: () => import("./authorization/types").ActionReviewInput["currentTurnActions"];
   /** Announce instructions loaded during the current run through its durable trace. */
@@ -1268,6 +1471,11 @@ export type AgentToolContext = {
   reviewAction?: import("./authorization/types").ActionReviewer;
   /** Host-owned authority; never decoded from model or MCP tool arguments. */
   authorization?: { kind: "external_runtime"; standalone: boolean };
+  /**
+   * Set by the action executor: an action's code (Discover related), not the
+   * model, built this call's arguments. Never decoded from tool arguments.
+   */
+  hostAction?: true;
   /** Retain native-verified child results when a prepared workflow coordinates tools. */
   recordChildExecution?: (result: AgentToolResult) => void;
   /** Host-only execution lifetime carried into child action invocations. */
@@ -1284,6 +1492,19 @@ export type AgentToolContext = {
     prepared: PreparedToolExecution,
   ) => Promise<PreparedToolExecutionResult>;
   request: AgentRuntimeRequest;
+  /**
+   * Host-set system of the calling conversation: the MCP server sets it from
+   * the scope's runtime. Absent for the built-in agent, whose conversations
+   * are "upstream" ones.
+   */
+  conversationSystem?: ConversationSystem;
+  /**
+   * Host hook called when past_chat_attach added a chat to the turn's scope.
+   * The MCP server adds it to the scope token, so later calls of the turn can
+   * open it; the built-in runtime needs none, because its calls share
+   * context.request.
+   */
+  extendAttachedConversationScope?: (ref: AttachedConversationRef) => void;
   /** Durable identity of the execution that owns any journalled writes. */
   runId?: string;
   item: Zotero.Item | null;
@@ -1358,6 +1579,12 @@ export type AgentToolContext = {
   publishPaperLedgerDelta?: (
     delta: import("./context/taskPaperLedger").TaskPaperLedgerDelta,
   ) => Promise<void>;
+  /**
+   * Report how far this call's counted work has got, to the call's trace row:
+   * a `tool_progress` event in the plugin Agent, a `progress` MCP activity
+   * for a connected runtime. Set per call by the host.
+   */
+  reportProgress?: (progress: AgentToolProgress) => Promise<void>;
   /**
    * Store records in the conversation's tool-result handle store, through
    * the turn's writer, and offer context_read for them.
@@ -1565,10 +1792,23 @@ export type AgentToolTraceCodeBlock = {
   replacesSummary?: boolean;
 };
 
+export type AgentToolTraceIcon =
+  | "library"
+  | "web"
+  | "file"
+  | "edit"
+  | "search"
+  | "code";
+
 export type AgentToolPresentation = {
   label?: string;
-  /** Optional semantic icon for this tool's compact activity-summary row. */
-  traceIcon?: "library" | "web";
+  /**
+   * Optional icon for this tool's row, naming the kind of step it is: a
+   * Zotero or paper step, reading a file, writing or editing, searching,
+   * running code, or the web. Every mode draws the same icon for the same
+   * kind of step.
+   */
+  traceIcon?: AgentToolTraceIcon;
   /**
    * Keep this tool out of the activity trace entirely.
    *
@@ -1655,7 +1895,8 @@ export type AgentToolModelView = {
 export type AgentToolDefinition<TInput = unknown, TResult = unknown> = {
   spec: ToolSpec;
   isAvailable?: (request: AgentRuntimeRequest) => boolean;
-  guidance?: AgentToolGuidance;
+  /** One guidance, or several matched and rendered one by one. */
+  guidance?: AgentToolGuidance | ReadonlyArray<AgentToolGuidance>;
   presentation?: AgentToolPresentation;
   describeAction?: (
     input: TInput,
@@ -1710,18 +1951,29 @@ export type AgentToolDefinition<TInput = unknown, TResult = unknown> = {
   ) => Promise<AgentModelMessage | null>;
   /**
    * The view of a successful result the model reads. The UI, the paper
-   * ledger and citations keep the whole result. The host stores the view's
-   * `stored` result, with every evidence ref, under a trh_ handle that
-   * context_read pages, and sends `content` with the handle and the evidence
-   * refs of the rows it keeps; `omitted.documentEvidenceRefs` counts the
-   * rest. With no handle to hold the rest, the whole result is sent. Null
-   * sends the whole result.
+   * ledger and citations keep the whole result. The plugin Agent stores the
+   * view's `stored` result, with every evidence ref, under a trh_ handle
+   * that context_read pages, and sends `content` with the handle and the
+   * evidence refs of the rows it keeps; `omitted.documentEvidenceRefs`
+   * counts the rest. With no handle to hold the rest, the whole result is
+   * sent: the MCP server, whose clients cannot page a handle, sends the
+   * whole result. Null sends the whole result.
    */
   buildModelView?: (
     input: TInput,
     result: TResult,
     context: AgentToolContext,
   ) => AgentToolModelView | null;
+  /**
+   * The successful result the model reads, when the host keeps some of its
+   * fields to itself (a digest's citation records, whose ids the result
+   * already shows beside each quote). Unlike `buildModelView` it stores
+   * nothing: the trace event, the run's citation collector and the panel
+   * read the whole result, and the plugin Agent and the MCP server both
+   * send the model this one. A result the plugin Agent sizes with
+   * `buildModelView` does not use it.
+   */
+  modelContent?: (result: TResult, input: TInput) => unknown;
   /**
    * Allows a host-owned terminal artifact to become the application-visible
    * answer without fabricating a provider assistant message. The exact

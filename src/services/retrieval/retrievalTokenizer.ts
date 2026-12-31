@@ -1,3 +1,4 @@
+import { porterStem } from "./porterStemmer";
 import { STOPWORDS } from "./stopwords";
 
 type SegmenterSegment = {
@@ -75,6 +76,85 @@ export const LATEX_FORMATTING_COMMANDS = new Set([
   "displaystyle",
 ]);
 
+/**
+ * Plain words the stemmer leaves whole. The tokenizer's own operator names
+ * come first; the rest are LaTeX command names a paper's source text keeps as
+ * words (`\infty` segments as "infty"). They are notation, not English:
+ * stemming would truncate them ("infty" → "infti") or merge them with an
+ * unrelated word ("times" → "time", "integral" → "integr", as "integrity").
+ */
+export const RETRIEVAL_STEM_EXCLUSIONS = new Set([
+  ...Object.values(MATH_SYMBOL_TOKENS),
+  "infty",
+  "times",
+  "cdot",
+  "cdots",
+  "ldots",
+  "vdots",
+  "ddots",
+  "otimes",
+  "oplus",
+  "odot",
+  "wedge",
+  "langle",
+  "rangle",
+  "lfloor",
+  "rfloor",
+  "lceil",
+  "rceil",
+  "forall",
+  "propto",
+  "approx",
+  "equiv",
+  "simeq",
+  "subseteq",
+  "supseteq",
+  "setminus",
+  "emptyset",
+  "mapsto",
+  "rightarrow",
+  "leftarrow",
+  "leftrightarrow",
+  "argmax",
+  "argmin",
+  "limsup",
+  "liminf",
+  "sinh",
+  "cosh",
+  "tanh",
+  "arcsin",
+  "arccos",
+  "arctan",
+  "hbar",
+  "frac",
+  "sqrt",
+  "prod",
+  "coprod",
+  "oint",
+  "iint",
+  "overline",
+  "underline",
+  "widehat",
+  "widetilde",
+  "alpha",
+  "beta",
+  "gamma",
+  "epsilon",
+  "varepsilon",
+  "zeta",
+  "theta",
+  "vartheta",
+  "iota",
+  "kappa",
+  "lambda",
+  "sigma",
+  "varsigma",
+  "upsilon",
+  "varphi",
+  "varrho",
+  "omega",
+]);
+
 const MATH_SYMBOL_PATTERN = new RegExp(
   `[${Object.keys(MATH_SYMBOL_TOKENS).join("")}]`,
   "gu",
@@ -82,7 +162,7 @@ const MATH_SYMBOL_PATTERN = new RegExp(
 
 // Longest name first so `\textbf` cannot be consumed as `\text` + "bf".
 const LATEX_FORMATTING_PATTERN = new RegExp(
-  `\\\\(?:${[...LATEX_FORMATTING_COMMANDS]
+  `\\\\+(?:${[...LATEX_FORMATTING_COMMANDS]
     .sort((a, b) => b.length - a.length)
     .join("|")})\\b`,
   "g",
@@ -98,9 +178,27 @@ const LATEX_FORMATTING_PATTERN = new RegExp(
  * its compound token.
  */
 function applyMathRewrites(text: string): string {
-  return text
-    .replace(MATH_SYMBOL_PATTERN, (symbol) => ` ${MATH_SYMBOL_TOKENS[symbol]} `)
-    .replace(LATEX_FORMATTING_PATTERN, " ");
+  const hasNonAscii = NON_ASCII_PATTERN.test(text);
+  const hasBackslash = text.includes("\\");
+  if (!hasNonAscii && !hasBackslash) return text;
+  let out = hasNonAscii
+    ? text.replace(
+        MATH_SYMBOL_PATTERN,
+        (symbol) => ` ${MATH_SYMBOL_TOKENS[symbol]} `,
+      )
+    : text;
+  if (hasBackslash) {
+    // Only strip formatting commands preceded by an odd number of backslashes
+    // so LaTeX newline `\\text` leaves `text` intact.
+    out = out.replace(LATEX_FORMATTING_PATTERN, (match) => {
+      let slashes = 0;
+      while (slashes < match.length && match.charCodeAt(slashes) === 92) {
+        slashes += 1;
+      }
+      return slashes % 2 === 1 ? `${match.slice(0, slashes - 1)} ` : match;
+    });
+  }
+  return out;
 }
 
 let cachedWordSegmenter: SegmenterLike | null | undefined;
@@ -122,8 +220,17 @@ function getWordSegmenter(): SegmenterLike | null {
   return cachedWordSegmenter;
 }
 
+const NON_ASCII_PATTERN = /[^\x00-\x7f]/;
+const ASCII_WORD_SCAN_PATTERN = /[a-z0-9]+/g;
+const CJK_RUN_PATTERN = /[\p{Script=Han}]{2,}/gu;
+const KANA_RUN_PATTERN = /[\p{Script=Hiragana}\p{Script=Katakana}]{2,}/gu;
+const HANGUL_RUN_PATTERN = /[\p{Script=Hangul}]{2,}/gu;
+
 export function normalizeRetrievalText(text: string): string {
-  return (text || "").normalize("NFKC").toLowerCase();
+  if (!text) return "";
+  return NON_ASCII_PATTERN.test(text)
+    ? text.normalize("NFKC").toLowerCase()
+    : text.toLowerCase();
 }
 
 function isPlainAsciiStopword(token: string): boolean {
@@ -168,8 +275,11 @@ function collectProtectedTerms(text: string): {
   return { tokens, maskedText };
 }
 
-function segmentWordTokens(text: string): string[] {
+function segmentWordTokens(text: string, isPureAscii = false): string[] {
   if (!text) return [];
+  if (isPureAscii && !text.includes("'") && !text.includes(".")) {
+    return text.match(ASCII_WORD_SCAN_PATTERN) || [];
+  }
   const segmenter = getWordSegmenter();
   if (!segmenter) return text.match(WORD_PATTERN) || [];
 
@@ -185,23 +295,115 @@ function segmentWordTokens(text: string): string[] {
   return tokens;
 }
 
-function buildAdjacentBigrams(chars: string[]): string[] {
-  const out: string[] = [];
-  for (let i = 0; i < chars.length - 1; i++) {
-    out.push(chars[i] + chars[i + 1]);
+function pushRunBigrams(out: string[], runs: RegExpMatchArray | null): void {
+  if (!runs) return;
+  for (const run of runs) {
+    const chars = Array.from(run);
+    for (let i = 0; i < chars.length - 1; i += 1) {
+      out.push(chars[i] + chars[i + 1]);
+    }
   }
+}
+
+/** Emit adjacent bigrams strictly within contiguous script runs (never across spaces/English). */
+function collectScriptBigrams(text: string): string[] {
+  if (!NON_ASCII_PATTERN.test(text)) return [];
+  const out: string[] = [];
+  pushRunBigrams(out, text.match(CJK_RUN_PATTERN));
+  pushRunBigrams(out, text.match(KANA_RUN_PATTERN));
+  pushRunBigrams(out, text.match(HANGUL_RUN_PATTERN));
   return out;
 }
 
-function collectScriptBigrams(text: string): string[] {
-  const cjkChars = text.match(CJK_PATTERN) || [];
-  const kanaChars = text.match(KANA_PATTERN) || [];
-  const hangulChars = text.match(HANGUL_PATTERN) || [];
-  return [
-    ...buildAdjacentBigrams(cjkChars),
-    ...buildAdjacentBigrams(kanaChars),
-    ...buildAdjacentBigrams(hangulChars),
-  ];
+const STEM_CACHE_LIMIT = 50_000;
+const stemCache = new Map<string, string>();
+
+/**
+ * The BM25 / index term of one surface token: its Porter stem for a plain
+ * English word (`PLAIN_ASCII_WORD_PATTERN`), the token itself for everything
+ * else — protected compounds ("il-6"), digits, Greek, CJK bigrams, and the
+ * notation names in `RETRIEVAL_STEM_EXCLUSIONS`. A compound's plain-word
+ * parts are separate tokens and are stemmed like any word.
+ *
+ * Pass surface tokens only: the stemmer is not idempotent ("agreed" →
+ * "agre", but "agre" → "agr"), so a stem must never be stemmed again.
+ */
+export function toRetrievalIndexTerm(token: string): string {
+  if (!PLAIN_ASCII_WORD_PATTERN.test(token)) return token;
+  if (RETRIEVAL_STEM_EXCLUSIONS.has(token)) return token;
+  const cached = stemCache.get(token);
+  if (cached !== undefined) return cached;
+  const stem = porterStem(token);
+  if (stemCache.size >= STEM_CACHE_LIMIT) stemCache.clear();
+  stemCache.set(token, stem);
+  return stem;
+}
+
+/** Surface query terms → their distinct index terms, in first-seen order. */
+export function toRetrievalIndexTerms(terms: readonly string[]): string[] {
+  return Array.from(new Set(terms.map(toRetrievalIndexTerm)));
+}
+
+const SURFACE_WORD_PATTERN = /[\p{L}\p{N}]+/gu;
+
+/**
+ * The first word of `text` that shares an index term with one of `terms`
+ * ("error" in the text for the query term "errors"), as offsets into `text`.
+ * Only plain English words take part; a compound or CJK term is found by the
+ * caller's own substring search. Offsets index `text.toLowerCase()`, the
+ * same convention as the callers' `indexOf` searches.
+ */
+export function findFirstIndexTermMatch(
+  text: string,
+  terms: readonly string[],
+): { start: number; end: number } | null {
+  const wanted = new Set<string>();
+  for (const term of terms) {
+    const normalized = normalizeRetrievalText(term).trim();
+    if (PLAIN_ASCII_WORD_PATTERN.test(normalized))
+      wanted.add(toRetrievalIndexTerm(normalized));
+  }
+  if (!wanted.size || !text) return null;
+  const lower = text.toLowerCase();
+  let lowerToSource: number[] | null = null;
+  if (lower.length !== text.length) {
+    // Handle case expansions such as "\u0130".toLowerCase() -> "i\u0307" so
+    // returned offsets always stay strictly within [0, text.length].
+    lowerToSource = [];
+    for (let srcIdx = 0; srcIdx < text.length; srcIdx += 1) {
+      const code = text.charCodeAt(srcIdx);
+      const step =
+        code >= 0xd800 &&
+        code <= 0xdbff &&
+        srcIdx + 1 < text.length &&
+        text.charCodeAt(srcIdx + 1) >= 0xdc00 &&
+        text.charCodeAt(srcIdx + 1) <= 0xdfff
+          ? 2
+          : 1;
+      const piece = text.slice(srcIdx, srcIdx + step).toLowerCase();
+      for (let k = 0; k < piece.length; k += 1) {
+        lowerToSource.push(srcIdx);
+      }
+      if (step === 2) srcIdx += 1;
+    }
+    lowerToSource.push(text.length);
+  }
+  for (const match of lower.matchAll(SURFACE_WORD_PATTERN)) {
+    const word = match[0];
+    if (!PLAIN_ASCII_WORD_PATTERN.test(word)) continue;
+    if (wanted.has(toRetrievalIndexTerm(word))) {
+      const rawStart = match.index || 0;
+      const rawEnd = rawStart + word.length;
+      if (lowerToSource) {
+        return {
+          start: lowerToSource[rawStart] ?? text.length,
+          end: lowerToSource[rawEnd] ?? text.length,
+        };
+      }
+      return { start: rawStart, end: rawEnd };
+    }
+  }
+  return null;
 }
 
 export function tokenizeRetrievalText(
@@ -210,32 +412,48 @@ export function tokenizeRetrievalText(
     filterStopwords?: boolean;
     fallbackToUnfilteredIfEmpty?: boolean;
     maxTokens?: number;
+    /**
+     * Emit index terms (`toRetrievalIndexTerm`) instead of surface tokens.
+     * On for BM25 term statistics and the library text index only; every
+     * caller that shows, matches or compares surface words leaves it off.
+     * Stopwords and short tokens are filtered on the surface form first.
+     */
+    stem?: boolean;
   },
 ): string[] {
   const normalized = normalizeRetrievalText(text);
   if (!normalized) return [];
+  if (options?.maxTokens !== undefined && Number.isFinite(options.maxTokens)) {
+    if (Math.floor(options.maxTokens) <= 0) return [];
+  }
 
   const filterStopwords = options?.filterStopwords !== false;
+  const isPureAscii = !NON_ASCII_PATTERN.test(normalized);
   const { tokens: protectedTokens, maskedText } =
     collectProtectedTerms(normalized);
   // Rewrite maths only outside the protected compounds, which are already
   // masked out here: "m/h" and "δ-opioid" keep their own tokens.
-  const rawTokens = [
-    ...protectedTokens,
-    ...segmentWordTokens(applyMathRewrites(maskedText)),
-    ...collectScriptBigrams(normalized),
-  ];
+  const rewritten = applyMathRewrites(maskedText);
+  const segmented = segmentWordTokens(rewritten, isPureAscii);
+  const rawTokens = isPureAscii
+    ? protectedTokens.length
+      ? [...protectedTokens, ...segmented]
+      : segmented
+    : [...protectedTokens, ...segmented, ...collectScriptBigrams(normalized)];
   const filtered = rawTokens.filter((token) =>
     shouldKeepToken(token, { filterStopwords }),
   );
-  const tokens =
+  const surface =
     filtered.length || !options?.fallbackToUnfilteredIfEmpty
       ? filtered
       : rawTokens.filter((token) => token);
-  const maxTokens = Number.isFinite(options?.maxTokens)
-    ? Math.max(1, Math.floor(options?.maxTokens as number))
-    : 0;
-  return maxTokens > 0 ? tokens.slice(0, maxTokens) : tokens;
+  const tokens = options?.stem ? surface.map(toRetrievalIndexTerm) : surface;
+  const hasCap =
+    options?.maxTokens !== undefined && Number.isFinite(options.maxTokens);
+  const maxTokens = hasCap
+    ? Math.max(0, Math.floor(options!.maxTokens as number))
+    : -1;
+  return maxTokens >= 0 ? tokens.slice(0, maxTokens) : tokens;
 }
 
 export function tokenizeRetrievalQuery(query: string): string[] {
@@ -352,7 +570,7 @@ export function extractCjkKeywordProbes(text: string, maxProbes = 6): string[] {
     for (const bigram of collectScriptBigrams(normalized)) push(bigram);
   }
   const limit = Number.isFinite(maxProbes)
-    ? Math.max(1, Math.floor(maxProbes))
+    ? Math.max(0, Math.floor(maxProbes))
     : 6;
   return probes.slice(0, limit);
 }

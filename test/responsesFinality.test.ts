@@ -1,5 +1,5 @@
 import { assert } from "chai";
-import { parseResponsesStepStream } from "../src/agent/model/responsesShared";
+import { parseResponsesStepStream } from "../src/agent/model/strictResponses";
 import { CodexResponsesAgentAdapter } from "../src/agent/model/codexResponses";
 import { parseResponsesStream } from "../src/utils/llmClient";
 

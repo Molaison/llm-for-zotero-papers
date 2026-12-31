@@ -1,3 +1,4 @@
+import { isEphemeralConversationKey } from "../../shared/conversationKeySpace";
 import { appLogger } from "../../core/logging";
 import {
   decodeDocumentActionState,
@@ -276,6 +277,8 @@ export async function savePlanDocumentInTransaction(params: {
 }): Promise<void> {
   const document = decodePlanDocument(params.document);
   const outbox = decodePlanDocumentOutbox(params.outbox);
+  // A temporary side chat's key (reserved band) is never persisted.
+  if (isEphemeralConversationKey(document.conversationKey)) return;
   const storedDocument = { ...document, coverageItems: [] };
   const planned = getPlannedDocumentOrigin(document);
   const direct =
@@ -505,23 +508,6 @@ export async function loadPlanDocumentOutbox(
   return parse(rows?.[0], decodePlanDocumentOutbox);
 }
 
-export async function listPendingPlanDocumentOutbox(
-  conversationKey: number,
-): Promise<PlanDocumentOutboxRecord[]> {
-  const rows = (await Zotero.DB.queryAsync(
-    `SELECT payload_json AS payloadJson FROM ${PLAN_DOCUMENT_OUTBOX_TABLE}
-     WHERE conversation_key = ? AND status = 'pending'
-     ORDER BY created_at ASC`,
-    [conversationKey],
-  ).catch((error) => {
-    if (/no such table|no table/i.test(String(error))) return [];
-    throw error;
-  })) as JsonRow[] | undefined;
-  return (rows || [])
-    .map((row) => parse(row, decodePlanDocumentOutbox))
-    .filter((entry): entry is PlanDocumentOutboxRecord => Boolean(entry));
-}
-
 export async function listPlanDocumentOutboxForConversation(
   conversationKey: number,
 ): Promise<PlanDocumentOutboxRecord[]> {
@@ -624,6 +610,7 @@ export async function addPlanDocumentOwner(params: {
   conversationKey: number;
   sourceMessageTimestamp: number;
 }): Promise<void> {
+  if (isEphemeralConversationKey(params.conversationKey)) return;
   await Zotero.DB.queryAsync(
     `INSERT OR IGNORE INTO ${PLAN_DOCUMENT_OWNERS_TABLE}
      (document_id, conversation_key, source_message_timestamp)
@@ -650,6 +637,46 @@ export async function loadDocumentIdForMessageOwner(params: {
   return typeof documentId === "string" && documentId.trim()
     ? documentId.trim()
     : null;
+}
+
+/**
+ * loadDocumentIdForMessageOwner for many messages of one conversation in a
+ * single query. Each timestamp maps to the same document the single lookup
+ * returns: the greatest document ID owned at that timestamp.
+ */
+export async function loadDocumentIdsForMessageOwners(params: {
+  conversationKey: number;
+  sourceMessageTimestamps: readonly number[];
+}): Promise<Map<number, string>> {
+  const wanted = new Set(params.sourceMessageTimestamps);
+  const result = new Map<number, string>();
+  if (!wanted.size) return result;
+  const rows = (await Zotero.DB.queryAsync(
+    `SELECT document_id AS documentId,
+            source_message_timestamp AS sourceMessageTimestamp
+     FROM ${PLAN_DOCUMENT_OWNERS_TABLE}
+     WHERE conversation_key = ?
+     ORDER BY document_id DESC`,
+    [params.conversationKey],
+  ).catch((error) => {
+    if (/no such table|no table/i.test(String(error))) return [];
+    throw error;
+  })) as
+    | Array<{ documentId?: unknown; sourceMessageTimestamp?: unknown }>
+    | undefined;
+  for (const row of rows || []) {
+    const timestamp = Number(row.sourceMessageTimestamp);
+    if (!wanted.has(timestamp) || result.has(timestamp)) continue;
+    const documentId =
+      typeof row.documentId === "string" ? row.documentId.trim() : "";
+    // The single lookup reads only the first row per timestamp; a blank ID
+    // there means no document, even when an older row has one.
+    result.set(timestamp, documentId);
+  }
+  for (const [timestamp, documentId] of result) {
+    if (!documentId) result.delete(timestamp);
+  }
+  return result;
 }
 
 export async function copyPlanDocumentOwnersForFork(params: {
@@ -775,6 +802,36 @@ export async function clearPlanDocumentConversationRowsInTransaction(
     [conversationKey],
   );
   for (const documentId of documentIds) {
+    await deleteUnownedPlanDocumentInTransaction(documentId);
+  }
+}
+
+/**
+ * The turn form of `clearPlanDocumentConversationRowsInTransaction`: drops
+ * this conversation's ownership of the given plan documents only (the ones
+ * a deleted turn's rows named and no remaining row names), then deletes each
+ * document no conversation owns any more. The conversation's other plan
+ * documents belong to the turns that remain.
+ */
+export async function clearPlanDocumentTurnRowsInTransaction(
+  conversationKey: number,
+  documentIds: readonly string[],
+): Promise<void> {
+  const ids = Array.from(
+    new Set(
+      documentIds
+        .map((id) => (typeof id === "string" ? id.trim() : ""))
+        .filter(Boolean),
+    ),
+  );
+  if (!ids.length) return;
+  const placeholders = ids.map(() => "?").join(", ");
+  await Zotero.DB.queryAsync(
+    `DELETE FROM ${PLAN_DOCUMENT_OWNERS_TABLE}
+     WHERE conversation_key = ? AND document_id IN (${placeholders})`,
+    [conversationKey, ...ids],
+  );
+  for (const documentId of ids) {
     await deleteUnownedPlanDocumentInTransaction(documentId);
   }
 }

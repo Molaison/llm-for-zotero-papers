@@ -215,7 +215,7 @@ describe("annotation research drawer presentation", function() {
     assert.equal((liveState as unknown as HTMLElement).tabIndex, 0);
     assert.include(liveState.getAttribute("aria-label"), "完整答案验证后");
     assert.equal(liveState.getAttribute("aria-live"), "polite");
-    const css = readFileSync("addon/content/zoteroPane.css", "utf8");
+    const css = readFileSync("addon/content/papers.css", "utf8");
     const tooltip = /\.llm-annotation-state::after\s*\{([^}]+)\}/.exec(css)![1];
     assert.include(tooltip, "content: attr(aria-label)");
     assert.include(tooltip, "display: none");
@@ -580,7 +580,7 @@ describe("annotation research drawer presentation", function() {
     root.dispatchFakeEvent("keydown", {key:"Escape"});
     assert.isFalse(root.open); assert.isFalse(chat.hidden);
     assert.strictEqual(compose.parentElement,body);
-    const css = readFileSync("addon/content/zoteroPane.css","utf8");
+    const css = readFileSync("addon/content/papers.css","utf8");
     assert.match(css,/\.llm-annotation-header-actions[^}]+margin-inline-start: auto/);
     assert.notMatch(css,/#llm-annotation-records\s*\{[^}]+margin-inline-start/);
     assert.match(css,/\.llm-annotation-drawer \.llm-annotation-status[^}]+padding: 0 22px 8px/);

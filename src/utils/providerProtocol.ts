@@ -10,6 +10,13 @@ export type ProviderProtocol =
   | "ollama_native"
   | "web_sync"; // [webchat]
 
+export type ModelProviderAuthMode =
+  | "api_key"
+  | "codex_auth"
+  | "codex_app_server"
+  | "copilot_auth"
+  | "webchat"; // [webchat]
+
 export type ProviderProtocolSpec = {
   id: ProviderProtocol;
   label: string;
@@ -222,12 +229,6 @@ export function normalizeProviderProtocolForAuthMode(params: {
     return fallback === "codex_responses" ? inferred : fallback;
   }
   return normalized;
-}
-
-export function supportsProviderProtocolFileInputs(
-  protocol: ProviderProtocol,
-): boolean {
-  return getProviderProtocolSpec(protocol).fileInputs;
 }
 
 export function getAgentCapabilityClass(params: {

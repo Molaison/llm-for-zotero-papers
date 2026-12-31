@@ -1,4 +1,3 @@
-import { t } from "../../../../utils/i18n";
 import { normalizePaperContextRefs } from "../../../../services/context/normalizers";
 import {
   isTextLikeAttachmentSourceMode,
@@ -186,6 +185,13 @@ function buildCreatorYearBase(paperContext: PaperContextRef): string {
   return creator ? (year ? `${creator}, ${year}` : creator) : "Paper";
 }
 
+/** "Creator, Year" for the paper, or "Paper" when it has no creator. */
+export function formatPaperCreatorYearLabel(
+  paperContext: PaperContextRef,
+): string {
+  return buildCreatorYearBase(paperContext);
+}
+
 function getPaperContextChipSourceLabel(
   contentSourceMode?: PaperContentSourceMode,
 ): string | null {
@@ -199,7 +205,6 @@ export function formatPaperContextChipLabel(
   const base = buildCreatorYearBase(paperContext);
   const sourceLabel = getPaperContextChipSourceLabel(contentSourceMode);
   if (sourceLabel) {
-    if (base === "Paper" && contentSourceMode === "pdf") return `${t("Paper")}/PDF`;
     return base === "Paper" && isTextLikeAttachmentSourceMode(contentSourceMode)
       ? `Attachment - ${sourceLabel}`
       : `${base} - ${sourceLabel}`;
@@ -234,7 +239,7 @@ export function formatPaperContextChipTitle(
   const metadata = resolvePaperContextDisplayMetadata(paperContext);
   const meta = [metadata.firstCreator || "", metadata.year || ""]
     .filter(Boolean)
-    .join("，");
+    .join(" · ");
   const modeLabel = getContextSourceModeSourceTitle(contentSourceMode);
   const attachmentTitle = formatPaperContextCardAttachmentLine(
     paperContext,

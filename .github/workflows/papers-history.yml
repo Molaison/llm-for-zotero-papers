@@ -19,56 +19,24 @@ jobs:
           node-version: "24"
           cache: npm
       - run: npm ci
-      - name: Papers history and storage regressions
-        run: >-
-          node --import tsx node_modules/mocha/bin/mocha.js --require ./test/register.cjs
-          test/cprPapersConfig.test.ts test/cprPapersRegistry.test.ts test/cprPapersIdentity.test.ts
-          test/cprPaperHistoryDialog.test.ts test/cprLocalHistoryRecovery.test.ts
-          test/chatStore.cprSnapshot.test.ts
-          test/conversationStoreMechanics.test.ts test/conversationKeyLedger.test.ts
-      - name: Selected upstream compatibility regressions
-        run: >-
-          node --import tsx node_modules/mocha/bin/mocha.js --require ./test/register.cjs
-          test/codexZoteroMcpServer.test.ts test/codexAppServerProcess.test.ts
-          test/codexAppServerNativeClient.test.ts test/codexQuota.test.ts
-          test/webSourceAttribution.test.ts test/paperWarmOnIntent.test.ts
-      - name: Annotation and Responses Agent regressions
-        run: >-
-          node --import tsx node_modules/mocha/bin/mocha.js --require ./test/register.cjs
-          test/annotationAgent.test.ts test/annotationReplyNotes.test.ts
-          test/annotationReplyService.test.ts test/annotationReplyFormatting.test.ts
-          test/annotationReplyPresentation.test.ts test/agentEngineFinalRelease.test.ts
-          test/agentModelFactory.test.ts test/agentResponsesTransport.test.ts
-          test/agentPdfAccess.test.ts test/zoteroAttachmentCapability.test.ts
-          test/contextPanel.modeBehavior.test.ts test/sendFlowController.test.ts
-          test/notes.citationPages.test.ts test/providerSettingsChecks.test.ts
-          test/providerRequestContract.test.ts
-      - name: Library context regressions
-        run: >-
-          node --import tsx node_modules/mocha/bin/mocha.js --require ./test/register.cjs
-          test/contextSelectionActions.test.ts test/libraryChatAutoLock.test.ts
-          test/zoteroItemContextMenu.test.ts test/paperPickerController.test.ts
-          test/referenceSelectorArchitecture.test.ts
-      - name: Build and typecheck
-        run: npm run build
-      - name: Architecture boundaries
-        run: npm run check:architecture && npm run check:cycles
-      - name: Upload compiled Zotero add-on
-        uses: actions/upload-artifact@v4
+      - run: npm run test:papers:unit
+      - run: npm run typecheck
+      - run: npm run check:architecture && npm run check:cycles
+      - run: npm run check:pref-classification && npm run check:tool-vocabulary
+      - run: npm run build
+      - uses: actions/upload-artifact@v4
         with:
           name: papers-build
           path: .scaffold/build/
           if-no-files-found: error
-      - name: Reading UI regressions
-        run: >-
-          node --import tsx node_modules/mocha/bin/mocha.js --require ./test/register.cjs
-          test/readingSidebarDesign.test.ts test/readingSidebarDesignInventory.test.ts
-          test/paperSidebarPolishCss.test.ts test/runtimeSystemLayoutCss.test.ts
-          test/noteFocusHeaderLayout.test.ts test/footerPermissionControl.test.ts
-          test/historySearchController.test.ts test/historySearchPopupController.test.ts
-          test/standaloneTabLabel.test.ts test/standaloneWindowContextFitSource.test.ts
-          test/annotationReplyUI.test.ts test/annotationReplyLayout.test.ts
-      - name: Native reading workflows including quote expansion
-        run: node scripts/run-ui-regression.mjs
-      - name: Native annotation, Responses and PDF workflows
+      - name: Install isolated Zotero for native workflows
+        run: |
+          mkdir -p "$RUNNER_TEMP/papers-zotero"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/zotero.tar" 'https://www.zotero.org/download/client/dl?platform=linux-x86_64&channel=release'
+          tar xf "$RUNNER_TEMP/zotero.tar" -C "$RUNNER_TEMP/papers-zotero" --strip-components=1
+          echo "LLM_FOR_ZOTERO_HEADLESS_BIN=$RUNNER_TEMP/papers-zotero/zotero" >> "$GITHUB_ENV"
+          echo "ZOTERO_PLUGIN_ZOTERO_BIN_PATH=$PWD/scripts/zotero-headless.sh" >> "$GITHUB_ENV"
+          echo "MOZ_HEADLESS=1" >> "$GITHUB_ENV"
+      - name: Native annotation, Responses, PDF and history workflows
+        timeout-minutes: 10
         run: npm run test:papers

@@ -1,6 +1,7 @@
 import { config } from "../../package.json";
 
 const CODEX_DIRECT_REASONING_PREF_KEY = `${config.prefsPrefix}.codexDirectReasoningSelections`;
+const CODEX_DIRECT_SERVICE_TIER_PREF_KEY = `${config.prefsPrefix}.codexDirectServiceTier`;
 
 type ZoteroPrefsAPI = {
   get?: (key: string, global?: boolean) => unknown;
@@ -57,6 +58,11 @@ function readSelections(): Record<string, string> {
   }
 }
 
+/** Every model's Codex Direct reasoning selection, keyed by normalized model. */
+export function getCodexDirectReasoningSelections(): Record<string, string> {
+  return readSelections();
+}
+
 export function getCodexDirectReasoningSelection(model: string): string {
   return readSelections()[selectionKey(model)] || "auto";
 }
@@ -75,4 +81,18 @@ export function setCodexDirectReasoningSelection(
     JSON.stringify(selections),
     true,
   );
+}
+
+/**
+ * The speed Codex Direct requests run at: "" for the model's catalog
+ * default, "default" for standard speed, or a tier id such as "priority".
+ * A tier the selected model does not offer runs at its catalog default.
+ */
+export function getCodexDirectServiceTierPref(): string {
+  const raw = getPrefs()?.get?.(CODEX_DIRECT_SERVICE_TIER_PREF_KEY, true);
+  return typeof raw === "string" ? raw.trim() : "";
+}
+
+export function setCodexDirectServiceTierPref(tier: string): void {
+  getPrefs()?.set?.(CODEX_DIRECT_SERVICE_TIER_PREF_KEY, tier.trim(), true);
 }

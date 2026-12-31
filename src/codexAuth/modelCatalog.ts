@@ -1,9 +1,13 @@
 import {
   buildCodexReasoningConfig,
   buildCodexReasoningChoices,
+  normalizeCodexDefaultServiceTier,
+  normalizeCodexServiceTiers,
   reconcileCodexReasoningChoice,
+  resolveCodexServiceTier,
   type CodexReasoningChoice,
   type CodexReasoningEffort,
+  type CodexServiceTier,
 } from "../codex/catalogSelection";
 import type { ReasoningConfig } from "../shared/llm";
 import {
@@ -12,10 +16,11 @@ import {
 } from "../modelCapabilities";
 import {
   CODEX_DIRECT_RESPONSES_URL,
-  CODEX_DIRECT_MODELS_URL,
   fetchWithCodexAuth,
+  resolveCodexDirectModelsUrl,
   type CodexAuthDependencies,
 } from "./auth";
+import { trimmedString } from "../core/values";
 
 const CATALOG_TTL_MS = 60_000;
 const CATALOG_TIMEOUT_MS = 5_000;
@@ -35,6 +40,16 @@ export type CodexDirectCatalogModel = {
   contextWindow?: number;
   defaultReasoningEffort?: string;
   supportedReasoningEfforts: CodexReasoningEffort[];
+  /**
+   * Speeds beyond standard the model offers (`service_tiers`). Absent: the
+   * model runs at standard speed only.
+   */
+  serviceTiers?: CodexServiceTier[];
+  /**
+   * The tier Codex runs the model at by default (`default_service_tier`).
+   * The backend does not apply it on its own: a request names it.
+   */
+  defaultServiceTier?: string;
 };
 
 export type CodexDirectCatalogSnapshot = {
@@ -57,13 +72,16 @@ const EMPTY_SNAPSHOT: CodexDirectCatalogSnapshot = {
 
 let catalogSnapshot = EMPTY_SNAPSHOT;
 let catalogRequest: Promise<CodexDirectCatalogSnapshot> | null = null;
+let catalogDependenciesForTests: CodexAuthDependencies | undefined;
+
+export function setCodexDirectCatalogDependenciesForTests(
+  dependencies?: CodexAuthDependencies,
+): void {
+  catalogDependenciesForTests = dependencies;
+}
 const catalogSubscribers = new Set<
   (snapshot: CodexDirectCatalogSnapshot) => void
 >();
-
-function normalizeString(value: unknown): string {
-  return typeof value === "string" ? value.trim() : "";
-}
 
 function normalizeNumber(value: unknown): number | undefined {
   const parsed = typeof value === "number" ? value : Number(value);
@@ -82,7 +100,7 @@ function normalizeReasoningEfforts(value: unknown): CodexReasoningEffort[] {
     const effort =
       typeof item === "string"
         ? item.trim()
-        : normalizeString(
+        : trimmedString(
             record?.effort ??
               record?.reasoning_level ??
               record?.reasoningLevel ??
@@ -91,7 +109,7 @@ function normalizeReasoningEfforts(value: unknown): CodexReasoningEffort[] {
     const key = effort.toLowerCase();
     if (!effort || seen.has(key)) continue;
     seen.add(key);
-    const description = normalizeString(record?.description);
+    const description = trimmedString(record?.description);
     efforts.push({
       value: effort,
       ...(description ? { description } : {}),
@@ -106,18 +124,21 @@ function normalizeCatalogModel(
 ): (CodexDirectCatalogModel & { serverOrder: number }) | null {
   if (!value || typeof value !== "object") return null;
   const record = value as Record<string, unknown>;
-  if (normalizeString(record.visibility).toLowerCase() !== "list") return null;
-  const model = normalizeString(record.slug);
+  if (trimmedString(record.visibility).toLowerCase() !== "list") return null;
+  const model = trimmedString(record.slug);
   if (!model) return null;
   const priority = normalizeNumber(record.priority) ?? 0;
   const contextWindow = normalizeNumber(record.context_window);
-  const defaultReasoningEffort = normalizeString(
-    record.default_reasoning_level,
+  const defaultReasoningEffort = trimmedString(record.default_reasoning_level);
+  const serviceTiers = normalizeCodexServiceTiers(record.service_tiers);
+  const defaultServiceTier = normalizeCodexDefaultServiceTier(
+    record.default_service_tier,
+    serviceTiers,
   );
   return {
     model,
-    displayName: normalizeString(record.display_name) || model,
-    description: normalizeString(record.description),
+    displayName: trimmedString(record.display_name) || model,
+    description: trimmedString(record.description),
     priority,
     supportedReasoningEfforts: normalizeReasoningEfforts(
       record.supported_reasoning_levels,
@@ -129,6 +150,8 @@ function normalizeCatalogModel(
       ? { contextWindow }
       : {}),
     ...(defaultReasoningEffort ? { defaultReasoningEffort } : {}),
+    ...(serviceTiers.length ? { serviceTiers } : {}),
+    ...(defaultServiceTier ? { defaultServiceTier } : {}),
     serverOrder,
   };
 }
@@ -206,6 +229,7 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
 export async function loadCodexDirectCatalog(
   options: LoadCodexDirectCatalogOptions = {},
 ): Promise<CodexDirectCatalogSnapshot> {
+  options = { ...catalogDependenciesForTests, ...options };
   const now = options.now || Date.now;
   if (
     !options.force &&
@@ -217,11 +241,12 @@ export async function loadCodexDirectCatalog(
   }
   if (catalogRequest) return catalogRequest;
 
-  publishCatalogSnapshot({ status: "loading", models: [] });
+  // The model menu keeps the last known list while it refreshes.
+  publishCatalogSnapshot({ status: "loading", models: catalogSnapshot.models });
   catalogRequest = withTimeout(
     (async () => {
       const response = await fetchWithCodexAuth(
-        CODEX_DIRECT_MODELS_URL,
+        await resolveCodexDirectModelsUrl(options),
         { headers: { Accept: "application/json" } },
         options,
       );
@@ -260,7 +285,7 @@ export async function loadCodexDirectCatalog(
     .catch((error: unknown) => {
       const snapshot: CodexDirectCatalogSnapshot = {
         status: "error",
-        models: [],
+        models: catalogSnapshot.models,
         error: error instanceof Error ? error.message : String(error),
       };
       publishCatalogSnapshot(snapshot);
@@ -320,6 +345,35 @@ export function sanitizeCodexDirectReasoningConfig(
   return buildCodexReasoningConfig(
     reconcileCodexDirectReasoningChoice(model, reasoning.effort),
   );
+}
+
+/** The speeds beyond standard the model offers; none before the catalog loads. */
+export function getCodexDirectServiceTiers(model: string): CodexServiceTier[] {
+  return getCodexDirectCatalogModel(model)?.serviceTiers ?? [];
+}
+
+/**
+ * The tier a speed choice runs the model at: a tier id the model offers, or
+ * "" for standard speed. Before the catalog loads no tier is verified, so
+ * the request runs at standard speed.
+ */
+export function resolveCodexDirectServiceTier(
+  model: string,
+  choice: string | undefined,
+): string {
+  return resolveCodexServiceTier({
+    choice: choice ?? "",
+    model: getCodexDirectCatalogModel(model),
+  });
+}
+
+/** The request body field that runs a Codex Direct request at that tier. */
+export function buildCodexDirectServiceTierPayload(
+  model: string,
+  choice: string | undefined,
+): { service_tier?: string } {
+  const tier = resolveCodexDirectServiceTier(model, choice);
+  return tier ? { service_tier: tier } : {};
 }
 
 export function resetCodexDirectCatalogForTests(): void {

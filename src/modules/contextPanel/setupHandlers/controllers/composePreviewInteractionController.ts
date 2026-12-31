@@ -1,15 +1,11 @@
 import { t } from "../../../../utils/i18n";
 import { clearUserAddedContextForItem } from "../../contextSelectionActions";
-import { getConversationKey } from "../../conversationIdentity";
 import {
   getActiveContextAttachmentFromTabs,
   getSelectedTextContextEntries,
   getSelectedTextContexts,
   getSelectedTextExpandedIndex,
-  isNoteContextExpanded,
-  refreshActiveNoteChipPreview,
   refreshNoteChipPreview,
-  setNoteContextExpanded,
   setSelectedTextContextEntries,
   setSelectedTextExpandedIndex,
   formatSelectedTextContextPageLabel,
@@ -19,31 +15,19 @@ import {
   isManagedBlobPath,
   removeAttachmentFile,
 } from "../../../../services/attachmentStorage";
-import { buildPaperKey } from "../../../../services/paperContent/pdfContext";
 import { navigateSelectedTextContextToPage as navigateSelectedTextContextToReader } from "../../selectedTextContextNavigation";
+import {
+  ANSWER_LIGHT_SELECTOR,
+  SHOW_QUOTED_ANSWER_TEXT_EVENT,
+  type ShowQuotedAnswerTextDetail,
+} from "../../answerQuoteHighlight";
 import {
   clearSelectedPaperState,
   isPaperContextFullTextMode,
   setPaperModeOverride,
 } from "../../contexts/paperContextState";
-import {
-  paperContextModeOverrides,
-  pinnedFileKeys,
-  pinnedImageKeys,
-  pinnedSelectedTextKeys,
-  selectedCollectionContextCache,
-  selectedFileAttachmentCache,
-  selectedFilePreviewExpandedCache,
-  selectedImageCache,
-  selectedImagePreviewActiveIndexCache,
-  selectedImagePreviewExpandedCache,
-  selectedOtherRefContextCache,
-  selectedPaperContextCache,
-  selectedPaperContextListExpandedCache,
-  selectedPaperPreviewExpandedCache,
-  selectedTagContextCache,
-  initializedConversationComposeContextKeys,
-} from "../../state";
+import { composeContextStore } from "../../contexts/composeContextStore";
+import { activeContextPanels } from "../../state";
 import type {
   PaperContentSourceMode,
   PaperContextRef,
@@ -78,6 +62,8 @@ type ComposePreviewInteractionControllerDeps = {
   getItem: () => Zotero.Item | null;
   getTextContextConversationKey: () => number | null;
   resolveAutoLoadedPaperContext: () => PaperContextRef | null;
+  /** Takes the auto-loaded paper out of the chat, where it may be removed. */
+  removeAutoLoadedPaperContext: () => boolean;
   getManualPaperContextsForItem: (
     itemId: number,
     autoLoadedPaperContext: PaperContextRef | null,
@@ -141,15 +127,14 @@ export function attachComposePreviewInteractionController(
     const textContextKey = deps.getTextContextConversationKey();
     if (textContextKey) {
       setSelectedTextExpandedIndex(textContextKey, null);
-      setNoteContextExpanded(textContextKey, null);
     }
-    selectedImagePreviewExpandedCache.set(itemId, false);
-    selectedPaperPreviewExpandedCache.set(itemId, false);
-    selectedFilePreviewExpandedCache.set(itemId, false);
+    composeContextStore.imagePreviewExpanded.set(itemId, false);
+    composeContextStore.paperPreviewExpanded.set(itemId, false);
+    composeContextStore.filePreviewExpanded.set(itemId, false);
   };
 
   const removeUnmanagedSelectedFileCopies = (itemId: number): void => {
-    const selectedFiles = selectedFileAttachmentCache.get(itemId) || [];
+    const selectedFiles = composeContextStore.files.list(itemId);
     for (const entry of selectedFiles) {
       if (!entry?.storedPath) continue;
       if (entry.contentHash || isManagedBlobPath(entry.storedPath)) continue;
@@ -165,7 +150,6 @@ export function attachComposePreviewInteractionController(
     removeUnmanagedSelectedFileCopies(item.id);
     const result = clearUserAddedContextForItem({
       itemId: item.id,
-      conversationKey: getConversationKey(item),
       textContextKey: deps.getTextContextConversationKey(),
     });
     deps.closePaperChipMenu();
@@ -185,21 +169,21 @@ export function attachComposePreviewInteractionController(
       event.stopPropagation();
       const item = getItem();
       if (!item) return;
-      const selectedImages = selectedImageCache.get(item.id) || [];
+      const selectedImages = composeContextStore.images.list(item.id);
       if (!selectedImages.length) return;
-      const expanded = selectedImagePreviewExpandedCache.get(item.id) === true;
+      const expanded =
+        composeContextStore.imagePreviewExpanded.get(item.id) === true;
       const nextExpanded = !expanded;
-      selectedImagePreviewExpandedCache.set(item.id, nextExpanded);
+      composeContextStore.imagePreviewExpanded.set(item.id, nextExpanded);
       if (nextExpanded) {
-        selectedImagePreviewActiveIndexCache.set(item.id, 0);
+        composeContextStore.imagePreviewActiveIndex.set(item.id, 0);
         const textContextKey = deps.getTextContextConversationKey();
         if (textContextKey) {
           setSelectedTextExpandedIndex(textContextKey, null);
-          setNoteContextExpanded(textContextKey, null);
         }
-        selectedPaperPreviewExpandedCache.set(item.id, false);
-        selectedFilePreviewExpandedCache.set(item.id, false);
-        selectedImagePreviewExpandedCache.set(item.id, true);
+        composeContextStore.paperPreviewExpanded.set(item.id, false);
+        composeContextStore.filePreviewExpanded.set(item.id, false);
+        composeContextStore.imagePreviewExpanded.set(item.id, true);
       }
       deps.updatePaperPreviewPreservingScroll();
       deps.updateFilePreviewPreservingScroll();
@@ -226,14 +210,15 @@ export function attachComposePreviewInteractionController(
       event.stopPropagation();
       const item = getItem();
       if (!item) return;
-      const selectedFiles = selectedFileAttachmentCache.get(item.id) || [];
+      const selectedFiles = composeContextStore.files.list(item.id);
       if (!selectedFiles.length) return;
-      const expanded = selectedFilePreviewExpandedCache.get(item.id) === true;
+      const expanded =
+        composeContextStore.filePreviewExpanded.get(item.id) === true;
       const nextExpanded = !expanded;
-      selectedFilePreviewExpandedCache.set(item.id, nextExpanded);
+      composeContextStore.filePreviewExpanded.set(item.id, nextExpanded);
       if (nextExpanded) {
         collapseOtherPreviewPanels(item.id);
-        selectedFilePreviewExpandedCache.set(item.id, true);
+        composeContextStore.filePreviewExpanded.set(item.id, true);
       }
       deps.updatePaperPreviewPreservingScroll();
       deps.updateSelectedTextPreviewPreservingScroll();
@@ -267,7 +252,7 @@ export function attachComposePreviewInteractionController(
       ) as HTMLDivElement | null;
       if (!row || !filePreviewList.contains(row)) return;
       const index = Number.parseInt(row.dataset.fileContextIndex || "", 10);
-      const selectedFiles = selectedFileAttachmentCache.get(item.id) || [];
+      const selectedFiles = composeContextStore.files.list(item.id);
       if (
         !Number.isFinite(index) ||
         index < 0 ||
@@ -279,7 +264,11 @@ export function attachComposePreviewInteractionController(
       if (!targetFile) return;
       event.preventDefault();
       event.stopPropagation();
-      const nextPinned = togglePinnedFile(pinnedFileKeys, item.id, targetFile);
+      const nextPinned = togglePinnedFile(
+        composeContextStore.pinnedKeys.files,
+        item.id,
+        targetFile,
+      );
       deps.updateFilePreviewPreservingScroll();
       setStatus(
         nextPinned ? t("File pinned for next sends") : t("File unpinned"),
@@ -302,7 +291,7 @@ export function attachComposePreviewInteractionController(
         thumbItem.dataset.imageContextIndex || "",
         10,
       );
-      const selectedImages = selectedImageCache.get(item.id) || [];
+      const selectedImages = composeContextStore.images.list(item.id);
       if (
         !Number.isFinite(index) ||
         index < 0 ||
@@ -315,7 +304,7 @@ export function attachComposePreviewInteractionController(
       event.preventDefault();
       event.stopPropagation();
       const nextPinned = togglePinnedImage(
-        pinnedImageKeys,
+        composeContextStore.pinnedKeys.images,
         item.id,
         targetImage,
       );
@@ -360,7 +349,7 @@ export function attachComposePreviewInteractionController(
         togglePaperContextCollapseState({
           itemId: item.id,
           paperCount: selectedPapers.length + (autoLoadedPaperContext ? 1 : 0),
-          expandedByItem: selectedPaperContextListExpandedCache,
+          expandedByItem: composeContextStore.paperListExpanded,
         });
         deps.closePaperChipMenu();
         deps.updatePaperPreviewPreservingScroll();
@@ -377,14 +366,10 @@ export function attachComposePreviewInteractionController(
           otherClearBtn.dataset.otherRefIndex || "",
           10,
         );
-        const others = selectedOtherRefContextCache.get(item.id) || [];
+        const others = composeContextStore.otherRefs.list(item.id);
         if (Number.isFinite(index) && index >= 0 && index < others.length) {
           const next = others.filter((_, itemIndex) => itemIndex !== index);
-          if (next.length) {
-            selectedOtherRefContextCache.set(item.id, next);
-          } else {
-            selectedOtherRefContextCache.delete(item.id);
-          }
+          composeContextStore.otherRefs.replace(item.id, next);
           deps.updatePaperPreviewPreservingScroll();
           setStatus(`File context removed (${next.length})`, "ready");
         }
@@ -401,7 +386,7 @@ export function attachComposePreviewInteractionController(
           collectionClearBtn.dataset.collectionIndex || "",
           10,
         );
-        const collections = selectedCollectionContextCache.get(item.id) || [];
+        const collections = composeContextStore.collections.list(item.id);
         if (
           Number.isFinite(index) &&
           index >= 0 &&
@@ -410,14 +395,8 @@ export function attachComposePreviewInteractionController(
           const next = collections.filter(
             (_, itemIndex) => itemIndex !== index,
           );
-          if (next.length) {
-            selectedCollectionContextCache.set(item.id, next);
-          } else {
-            selectedCollectionContextCache.delete(item.id);
-          }
-          initializedConversationComposeContextKeys.add(
-            getConversationKey(item),
-          );
+          composeContextStore.collections.replace(item.id, next);
+          composeContextStore.initializedConversations.mark(item.id);
           deps.updatePaperPreviewPreservingScroll();
           setStatus(t("Collection context removed."), "ready");
         }
@@ -431,19 +410,40 @@ export function attachComposePreviewInteractionController(
         event.preventDefault();
         event.stopPropagation();
         const index = Number.parseInt(tagClearBtn.dataset.tagIndex || "", 10);
-        const tags = selectedTagContextCache.get(item.id) || [];
+        const tags = composeContextStore.tags.list(item.id);
         if (Number.isFinite(index) && index >= 0 && index < tags.length) {
           const next = tags.filter((_, itemIndex) => itemIndex !== index);
-          if (next.length) {
-            selectedTagContextCache.set(item.id, next);
-          } else {
-            selectedTagContextCache.delete(item.id);
-          }
-          initializedConversationComposeContextKeys.add(
-            getConversationKey(item),
-          );
+          composeContextStore.tags.replace(item.id, next);
+          composeContextStore.initializedConversations.mark(item.id);
           deps.updatePaperPreviewPreservingScroll();
           setStatus(t("Tag context removed."), "ready");
+        }
+        return;
+      }
+
+      const conversationClearBtn = target.closest(
+        ".llm-conversation-clear",
+      ) as HTMLButtonElement | null;
+      if (conversationClearBtn) {
+        event.preventDefault();
+        event.stopPropagation();
+        const index = Number.parseInt(
+          conversationClearBtn.dataset.conversationIndex || "",
+          10,
+        );
+        const conversations = composeContextStore.attachedConversations.list(
+          item.id,
+        );
+        if (
+          Number.isFinite(index) &&
+          index >= 0 &&
+          index < conversations.length
+        ) {
+          composeContextStore.attachedConversations.replace(
+            item.id,
+            conversations.filter((_, itemIndex) => itemIndex !== index),
+          );
+          deps.updatePaperPreviewPreservingScroll();
         }
         return;
       }
@@ -454,6 +454,18 @@ export function attachComposePreviewInteractionController(
       if (!clearBtn) return;
       event.preventDefault();
       event.stopPropagation();
+      if (
+        clearBtn
+          .closest(".llm-paper-context-chip")
+          ?.getAttribute("data-auto-loaded") === "true"
+      ) {
+        if (deps.removeAutoLoadedPaperContext()) {
+          deps.updatePaperPreviewPreservingScroll();
+          setStatus(t("Paper context removed"), "ready");
+        }
+        deps.closePaperChipMenu();
+        return;
+      }
       const index = Number.parseInt(
         clearBtn.dataset.paperContextIndex || "",
         10,
@@ -471,21 +483,17 @@ export function attachComposePreviewInteractionController(
       }
       const removedPaper = selectedPapers[index];
       if (removedPaper) {
-        paperContextModeOverrides.delete(
-          `${item.id}:${buildPaperKey(removedPaper)}`,
-        );
+        composeContextStore.paperSendModes.delete(item.id, removedPaper);
       }
       const nextPapers = selectedPapers.filter(
         (_, itemIndex) => itemIndex !== index,
       );
       if (nextPapers.length) {
-        selectedPaperContextCache.set(item.id, nextPapers);
+        composeContextStore.papers.set(item.id, nextPapers);
       } else {
         clearSelectedPaperState(item.id);
       }
-      initializedConversationComposeContextKeys.add(
-        getConversationKey(item),
-      );
+      composeContextStore.initializedConversations.mark(item.id);
       deps.updatePaperPreviewPreservingScroll();
       setStatus(`Paper context removed (${nextPapers.length})`, "ready");
       deps.closePaperChipMenu();
@@ -631,45 +639,6 @@ export function attachComposePreviewInteractionController(
       if (paperChip.dataset.paperContextMenu === "false") return;
       deps.openPaperChipMenu(paperChip, paperContext, { sticky: true });
     });
-
-    paperPreview.addEventListener("keydown", (event: KeyboardEvent) => {
-      const target = event.target as Element | null;
-      const paperChip = target?.closest(
-        ".llm-paper-context-chip",
-      ) as HTMLDivElement | null;
-      if (!paperChip || !paperPreview.contains(paperChip)) return;
-      if (
-        target?.closest(
-          "button, input, textarea, select, [contenteditable='true']",
-        )
-      ) {
-        return;
-      }
-      if (event.key !== "Enter" && event.key !== " ") return;
-      event.preventDefault();
-      event.stopPropagation();
-
-      const item = getItem();
-      const paperContext = deps.resolvePaperContextFromChipElement(paperChip);
-      if (!item || !paperContext) return;
-      const contentSource = deps.resolvePaperContentSourceMode(
-        item.id,
-        paperContext,
-      );
-      if (
-        isPaperContextReaderFocusableSourceMode(contentSource) &&
-        paperChip.dataset.paperContextMenu === "false"
-      ) {
-        void openPaperContextInReader({
-          ...paperContext,
-          contentSourceMode: contentSource,
-        });
-        return;
-      }
-      if (paperChip.dataset.paperContextMenu !== "false") {
-        deps.openPaperChipMenu(paperChip, paperContext, { sticky: true });
-      }
-    });
   }
 
   const openPaperContextInReader = async (
@@ -755,18 +724,41 @@ export function attachComposePreviewInteractionController(
     });
   };
 
+  /**
+   * Light a model-response quote in the chat it came from: this one, else
+   * another chat of this window (a side chat quotes the main chat's
+   * answers, and the main chat a side chat's). False when it is in none.
+   */
+  const showQuotedAnswerText = (context: SelectedTextContext): boolean => {
+    const doc = body.ownerDocument;
+    const EventCtor = doc?.defaultView?.CustomEvent;
+    if (!context.text || typeof EventCtor !== "function") return false;
+    const detail: ShowQuotedAnswerTextDetail = {
+      text: context.text,
+      answerWords: context.answerWords,
+    };
+    const otherChats = Array.from(activeContextPanels.keys()).filter(
+      (panel) =>
+        panel !== body && panel.ownerDocument === doc && panel.isConnected,
+    );
+    return [body, ...otherChats].some((chat) => {
+      chat.dispatchEvent(
+        new EventCtor(SHOW_QUOTED_ANSWER_TEXT_EVENT, {
+          bubbles: false,
+          detail,
+        }),
+      );
+      return Boolean(chat.querySelector(ANSWER_LIGHT_SELECTOR));
+    });
+  };
+
   if (selectedContextList) {
     selectedContextList.addEventListener("mouseover", (event: Event) => {
       const target = event.target as Element | null;
       const noteChip = target?.closest(
         "[data-note-chip='true']",
       ) as HTMLDivElement | null;
-      if (!noteChip) return;
-      if (noteChip.dataset.noteChipKind === "active") {
-        refreshActiveNoteChipPreview(body);
-      } else {
-        refreshNoteChipPreview(noteChip);
-      }
+      if (noteChip) refreshNoteChipPreview(noteChip);
     });
 
     selectedContextList.addEventListener("focusin", (event: Event) => {
@@ -774,12 +766,7 @@ export function attachComposePreviewInteractionController(
       const noteChip = target?.closest(
         "[data-note-chip='true']",
       ) as HTMLDivElement | null;
-      if (!noteChip) return;
-      if (noteChip.dataset.noteChipKind === "active") {
-        refreshActiveNoteChipPreview(body);
-      } else {
-        refreshNoteChipPreview(noteChip);
-      }
+      if (noteChip) refreshNoteChipPreview(noteChip);
     });
 
     selectedContextList.addEventListener("click", (event: Event) => {
@@ -787,34 +774,6 @@ export function attachComposePreviewInteractionController(
       if (!item) return;
       const target = event.target as Element | null;
       if (!target) return;
-      const noteChip = target.closest(
-        "[data-note-chip='true']",
-      ) as HTMLDivElement | null;
-      const noteChipKind = noteChip?.dataset.noteChipKind || "";
-      const noteMetaBtn = target.closest(
-        ".llm-note-context-meta",
-      ) as HTMLButtonElement | null;
-      if (noteMetaBtn && noteChipKind === "active") {
-        event.preventDefault();
-        event.stopPropagation();
-        const textContextKey = deps.getTextContextConversationKey();
-        if (!textContextKey) return;
-        refreshActiveNoteChipPreview(body);
-        const nextExpanded = !isNoteContextExpanded(textContextKey);
-        setNoteContextExpanded(textContextKey, nextExpanded);
-        if (nextExpanded) {
-          setSelectedTextExpandedIndex(textContextKey, null);
-          selectedImagePreviewExpandedCache.set(item.id, false);
-          selectedPaperPreviewExpandedCache.set(item.id, false);
-          selectedFilePreviewExpandedCache.set(item.id, false);
-        }
-        deps.updatePaperPreviewPreservingScroll();
-        deps.updateFilePreviewPreservingScroll();
-        deps.updateImagePreviewPreservingScroll();
-        deps.updateSelectedTextPreviewPreservingScroll();
-        return;
-      }
-      if (noteChip && noteChipKind === "active") return;
 
       const clearBtn = target.closest(
         ".llm-selected-context-clear",
@@ -834,7 +793,7 @@ export function attachComposePreviewInteractionController(
           return;
         }
         removePinnedSelectedText(
-          pinnedSelectedTextKeys,
+          composeContextStore.pinnedKeys.selectedTexts,
           textContextKey,
           selectedContexts[index],
         );
@@ -891,6 +850,14 @@ export function attachComposePreviewInteractionController(
           });
         return;
       }
+      // A quote from a model response: its words, lit in the answer.
+      if (targetContext?.source === "model") {
+        if (showQuotedAnswerText(targetContext)) {
+          setStatus(t("Showing the quoted text in the answer"), "ready");
+          return;
+        }
+        setStatus(t("Couldn't find the quoted text in the chat"), "warning");
+      }
       const expandedIndex = getSelectedTextExpandedIndex(
         textContextKey,
         selectedContexts.length,
@@ -898,10 +865,9 @@ export function attachComposePreviewInteractionController(
       const nextExpandedIndex = expandedIndex === index ? null : index;
       setSelectedTextExpandedIndex(textContextKey, nextExpandedIndex);
       if (nextExpandedIndex !== null) {
-        setNoteContextExpanded(textContextKey, null);
-        selectedImagePreviewExpandedCache.set(item.id, false);
-        selectedPaperPreviewExpandedCache.set(item.id, false);
-        selectedFilePreviewExpandedCache.set(item.id, false);
+        composeContextStore.imagePreviewExpanded.set(item.id, false);
+        composeContextStore.paperPreviewExpanded.set(item.id, false);
+        composeContextStore.filePreviewExpanded.set(item.id, false);
       }
       deps.updatePaperPreviewPreservingScroll();
       deps.updateFilePreviewPreservingScroll();
@@ -914,15 +880,6 @@ export function attachComposePreviewInteractionController(
       if (!item) return;
       const target = event.target as Element | null;
       if (!target) return;
-      const noteChip = target.closest(
-        "[data-note-chip='true']",
-      ) as HTMLDivElement | null;
-      if (noteChip?.dataset.noteChipKind === "active") {
-        event.preventDefault();
-        event.stopPropagation();
-        setStatus(t("Live note preview is pinned while editing"), "ready");
-        return;
-      }
       const selectedContext = target.closest(
         ".llm-selected-context",
       ) as HTMLDivElement | null;
@@ -952,7 +909,7 @@ export function attachComposePreviewInteractionController(
       event.preventDefault();
       event.stopPropagation();
       const nextPinned = togglePinnedSelectedText(
-        pinnedSelectedTextKeys,
+        composeContextStore.pinnedKeys.selectedTexts,
         textContextKey,
         selectedContexts[index],
       );
@@ -1010,27 +967,20 @@ export function attachComposePreviewInteractionController(
         textContextKey,
         getSelectedTextContexts(textContextKey).length,
       ) >= 0;
-    const notePinned = isNoteContextExpanded(textContextKey);
     const figurePinned =
-      selectedImagePreviewExpandedCache.get(item.id) === true;
+      composeContextStore.imagePreviewExpanded.get(item.id) === true;
     const paperPinned =
-      typeof selectedPaperPreviewExpandedCache.get(item.id) === "number";
-    const filePinned = selectedFilePreviewExpandedCache.get(item.id) === true;
-    if (
-      !textPinned &&
-      !notePinned &&
-      !figurePinned &&
-      !paperPinned &&
-      !filePinned
-    ) {
+      typeof composeContextStore.paperPreviewExpanded.get(item.id) === "number";
+    const filePinned =
+      composeContextStore.filePreviewExpanded.get(item.id) === true;
+    if (!textPinned && !figurePinned && !paperPinned && !filePinned) {
       return;
     }
 
     setSelectedTextExpandedIndex(textContextKey, null);
-    setNoteContextExpanded(textContextKey, null);
-    selectedImagePreviewExpandedCache.set(item.id, false);
-    selectedPaperPreviewExpandedCache.set(item.id, false);
-    selectedFilePreviewExpandedCache.set(item.id, false);
+    composeContextStore.imagePreviewExpanded.set(item.id, false);
+    composeContextStore.paperPreviewExpanded.set(item.id, false);
+    composeContextStore.filePreviewExpanded.set(item.id, false);
     deps.updatePaperPreviewPreservingScroll();
     deps.updateFilePreviewPreservingScroll();
     deps.updateSelectedTextPreviewPreservingScroll();

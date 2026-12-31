@@ -1,12 +1,23 @@
+import { fnv1a32 } from "../../utils/fnv1a";
+import {
+  ensureDir,
+  getIOUtils,
+  getOSFile,
+  readFileBytes,
+  removePathQuietly,
+  writeFileBytes,
+} from "../../utils/geckoFs";
 import { joinLocalPath } from "../../utils/localPath";
 import type { PaperContextRef } from "../../shared/types";
 import type {
   PdfFigureCandidateSource,
   PdfFigureRect,
 } from "./pdfFigureGeometry";
+import { positiveIntOrZero } from "../../core/values";
+import type { FigureCropRegion } from "../../shared/answerFigureRecipes";
 
 export const PDF_FIGURE_CROP_CACHE_VERSION = 2;
-export const PDF_FIGURE_CROP_ALGORITHM_VERSION = 13;
+export const PDF_FIGURE_CROP_ALGORITHM_VERSION = 15;
 export const PDF_FIGURE_CROP_DIR = "figure_crops";
 export const PDF_FIGURE_CROP_METADATA_FILE = "figure_geometry.json";
 export const PDF_FIGURE_CROP_STANDALONE_ROOT_DIR =
@@ -22,6 +33,13 @@ export type ExtractedPdfFigure = {
   captionText?: string;
   panelHint?: string;
   rect: PdfFigureRect;
+  /**
+   * The crop's final box, margin included, in the page geometry's own
+   * coordinates, with that page's size and the render resolution: enough to
+   * cut the same region from the same PDF on any computer. Missing for crops
+   * made before it was recorded.
+   */
+  crop?: FigureCropRegion;
   confidence: number;
   source: PdfFigureCandidateSource;
   warnings: string[];
@@ -40,11 +58,26 @@ export type ExpectedPdfFigure = {
   confidence?: number;
 };
 
+/**
+ * A paper's figure index, `figure_crops/figure_geometry.json` in its cache
+ * folder. The folder can be a MinerU folder that MinerU sync carries to the
+ * user's other computers, so on disk the index names its PDF by attachment
+ * key and its crops relative to the folder; in memory crop paths are
+ * absolute, as every reader expects.
+ */
 export type PdfFigureCropCache = {
   version: number;
+  /** This computer's item ID of the PDF when the index was written. */
   attachmentId: number;
+  /** The PDF's item key: the same on every computer. */
+  attachmentKey?: string;
   manifestHash: string;
   pdfFingerprint: string;
+  /**
+   * "sha256:<hex>" of the PDF the figures were cut from. An index without
+   * it, or with another PDF's, is extracted again when the PDF is here.
+   */
+  sourceHash?: string;
   renderScale: number;
   algorithmVersion: number;
   generatedAt: number;
@@ -69,11 +102,6 @@ type PdfFigureCropFingerprintInput = Pick<
   PaperContextRef,
   "itemId" | "contextItemId" | "attachmentTitle" | "title"
 >;
-
-function normalizePositiveInt(value: unknown): number {
-  const number = Math.floor(Number(value));
-  return Number.isFinite(number) && number > 0 ? number : 0;
-}
 
 function getBaseWritableDir(): string {
   const zotero = (
@@ -102,10 +130,18 @@ function getBaseWritableDir(): string {
   );
 }
 
+/**
+ * Where crops cut for answers whose figure was found on another computer
+ * are kept (agent/figures/answerFigureResolver.ts), named by content.
+ */
+export function getAnswerFigureRenderDir(): string {
+  return joinLocalPath(getBaseWritableDir(), "llm-for-zotero-answer-figures");
+}
+
 export function getStandalonePdfFigureCropCacheDirForAttachmentId(
   attachmentId: number,
 ): string {
-  const normalizedAttachmentId = normalizePositiveInt(attachmentId);
+  const normalizedAttachmentId = positiveIntOrZero(attachmentId);
   if (!normalizedAttachmentId) {
     throw new Error("Cannot resolve PDF figure cache without an attachment ID");
   }
@@ -117,12 +153,7 @@ export function getStandalonePdfFigureCropCacheDirForAttachmentId(
 }
 
 export function buildPdfFigureCropStableHash(value: string): string {
-  let hash = 2166136261;
-  for (let index = 0; index < value.length; index += 1) {
-    hash ^= value.charCodeAt(index);
-    hash = Math.imul(hash, 16777619);
-  }
-  return `fnv1a32-${(hash >>> 0).toString(16).padStart(8, "0")}`;
+  return `fnv1a32-${fnv1a32(value)}`;
 }
 
 /** The manifest fields a figure crop actually depends on. */
@@ -176,11 +207,27 @@ export function buildPdfFigureCropPdfFingerprint(
   );
 }
 
+/**
+ * Whether an index belongs to this PDF. An index another computer wrote
+ * names the PDF by key, since item IDs differ between computers; an index
+ * written before keys were recorded names it by this computer's ID.
+ */
+export function pdfFigureCropCacheIsForAttachment(
+  cache: Pick<PdfFigureCropCache, "attachmentId" | "attachmentKey">,
+  attachment: { id: number; key?: string },
+): boolean {
+  const key = `${attachment.key || ""}`.trim();
+  if (key && cache.attachmentKey) return cache.attachmentKey === key;
+  return positiveIntOrZero(cache.attachmentId) === attachment.id;
+}
+
 export function getPdfFigureCropCacheFreshness(
   cache: PdfFigureCropCache | null | undefined,
   params: {
     manifest?: unknown;
     paperContext?: PdfFigureCropFingerprintInput;
+    /** The PDF's item key, when known. */
+    attachmentKey?: string;
   } = {},
 ): PdfFigureCropFreshness {
   if (!cache) return { ok: false, reason: "missing" };
@@ -194,10 +241,14 @@ export function getPdfFigureCropCacheFreshness(
   if (cache.manifestHash !== buildPdfFigureCropManifestHash(params.manifest)) {
     return { ok: false, reason: "manifest" };
   }
-  const contextItemId = normalizePositiveInt(
-    params.paperContext?.contextItemId,
-  );
-  if (contextItemId && cache.attachmentId !== contextItemId) {
+  const contextItemId = positiveIntOrZero(params.paperContext?.contextItemId);
+  if (
+    contextItemId &&
+    !pdfFigureCropCacheIsForAttachment(cache, {
+      id: contextItemId,
+      key: params.attachmentKey,
+    })
+  ) {
     return { ok: false, reason: "attachment" };
   }
   // Do not hard-reject on pdfFingerprint mismatch here. The fingerprint
@@ -205,67 +256,6 @@ export function getPdfFigureCropCacheFreshness(
   // between extraction and later reads even when the stable attachment id and
   // MinerU manifest still match.
   return { ok: true };
-}
-
-function getIOUtils(): any {
-  return (globalThis as any).IOUtils;
-}
-
-function getOSFile(): any {
-  return (globalThis as any).OS?.File;
-}
-
-async function ensureDir(path: string): Promise<void> {
-  const io = getIOUtils();
-  if (io?.makeDirectory) {
-    await io.makeDirectory(path, {
-      createAncestors: true,
-      ignoreExisting: true,
-    });
-    return;
-  }
-  const osFile = getOSFile();
-  if (osFile?.makeDir) {
-    await osFile.makeDir(path, { ignoreExisting: true });
-  }
-}
-
-async function readFileBytes(path: string): Promise<Uint8Array | null> {
-  const io = getIOUtils();
-  if (io?.read) {
-    try {
-      const data = await io.read(path);
-      return data instanceof Uint8Array
-        ? data
-        : new Uint8Array(data as ArrayBuffer);
-    } catch {
-      return null;
-    }
-  }
-  const osFile = getOSFile();
-  if (osFile?.read) {
-    try {
-      const data = await osFile.read(path);
-      return data instanceof Uint8Array
-        ? data
-        : new Uint8Array(data as ArrayBuffer);
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
-
-async function writeFileBytes(path: string, bytes: Uint8Array): Promise<void> {
-  const io = getIOUtils();
-  if (io?.write) {
-    await io.write(path, bytes);
-    return;
-  }
-  const osFile = getOSFile();
-  if (osFile?.writeAtomic) {
-    await osFile.writeAtomic(path, bytes);
-  }
 }
 
 export function getPdfFigureCropDirForCacheDir(cacheDir: string): string {
@@ -286,51 +276,67 @@ export function getPdfFigureCropCachePathForCacheDir(cacheDir: string): string {
 export async function removePdfFigureCropCacheDir(
   cacheDir: string,
 ): Promise<void> {
-  const path = getPdfFigureCropDirForCacheDir(cacheDir);
-  const io = getIOUtils();
-  if (io?.remove) {
-    try {
-      await io.remove(path, { recursive: true, ignoreAbsent: true });
-    } catch {
-      /* best-effort cache cleanup */
-    }
-    return;
-  }
-  const osFile = getOSFile();
-  if (osFile?.removeDir) {
-    try {
-      await osFile.removeDir(path, {
-        ignoreAbsent: true,
-        ignorePermissions: false,
-      });
-    } catch {
-      /* best-effort cache cleanup */
-    }
-    return;
-  }
-  if (osFile?.remove) {
-    try {
-      await osFile.remove(path, { ignoreAbsent: true });
-    } catch {
-      /* best-effort cache cleanup */
-    }
-  }
+  await removePathQuietly(getPdfFigureCropDirForCacheDir(cacheDir));
 }
 
-export function getPdfFigureCropPathForCacheDir(
-  cacheDir: string,
-  figureId: string,
-): string {
-  const safeId =
-    figureId
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9._-]+/g, "-")
-      .replace(/^-+|-+$/g, "") || "figure";
-  return joinLocalPath(
-    getPdfFigureCropImageDirForCacheDir(cacheDir),
-    `${safeId}.png`,
-  );
+function slashed(path: string): string {
+  return path.replace(/\\/g, "/").replace(/\/+$/, "");
+}
+
+/** A crop path as the index stores it: relative when inside the folder. */
+function storedCropPath(cacheDir: string, path: string): string {
+  const root = slashed(cacheDir);
+  const file = slashed(path);
+  return root && file.startsWith(`${root}/`)
+    ? file.slice(root.length + 1)
+    : path;
+}
+
+/**
+ * A crop path from an index, as this computer uses it: absolute, and only
+ * when it lies inside the folder's own `figure_crops/` folder. An index can
+ * come from another computer (MinerU sync), so any other path, or one that
+ * climbs out with "..", is refused ("").
+ */
+export function figureCropPathInFolder(cacheDir: string, path: string): string {
+  const text = `${path || ""}`.trim();
+  if (!text) return "";
+  const root = slashed(cacheDir);
+  const file = slashed(text);
+  const relative = /^(?:[A-Za-z]:|\/)/.test(file)
+    ? file.startsWith(`${root}/`)
+      ? file.slice(root.length + 1)
+      : ""
+    : file;
+  const parts = relative.split("/").filter(Boolean);
+  if (
+    parts.length < 2 ||
+    parts[0] !== PDF_FIGURE_CROP_DIR ||
+    parts.some((part) => part === "." || part === "..")
+  ) {
+    return "";
+  }
+  return joinLocalPath(cacheDir, ...parts);
+}
+
+function mapCropPaths(
+  cache: PdfFigureCropCache,
+  map: (path: string) => string,
+): PdfFigureCropCache {
+  const figure = <T extends { cropPath?: string }>(entry: T): T =>
+    typeof entry?.cropPath === "string" && entry.cropPath
+      ? { ...entry, cropPath: map(entry.cropPath) }
+      : entry;
+  return {
+    ...cache,
+    entries: cache.entries.map(figure),
+    ...(Array.isArray(cache.expectedFigures)
+      ? { expectedFigures: cache.expectedFigures.map(figure) }
+      : {}),
+    ...(Array.isArray(cache.missingFigures)
+      ? { missingFigures: cache.missingFigures.map(figure) }
+      : {}),
+  };
 }
 
 export async function readPdfFigureCropCacheFromDir(
@@ -347,7 +353,9 @@ export async function readPdfFigureCropCacheFromDir(
     if (!parsed || typeof parsed !== "object") return null;
     const record = parsed as Partial<PdfFigureCropCache>;
     if (!Array.isArray(record.entries)) return null;
-    return record as PdfFigureCropCache;
+    return mapCropPaths(record as PdfFigureCropCache, (path) =>
+      figureCropPathInFolder(cacheDir, path),
+    );
   } catch {
     return null;
   }
@@ -380,30 +388,9 @@ export async function writePdfFigureCropCacheToDir(
   cache: PdfFigureCropCache,
 ): Promise<void> {
   await ensureDir(getPdfFigureCropDirForCacheDir(cacheDir));
+  const stored = mapCropPaths(cache, (path) => storedCropPath(cacheDir, path));
   await writeFileBytes(
     getPdfFigureCropCachePathForCacheDir(cacheDir),
-    new TextEncoder().encode(JSON.stringify(cache)),
-  );
-}
-
-export async function writePdfFigureCropBytesToDir(
-  cacheDir: string,
-  figureId: string,
-  bytes: Uint8Array,
-): Promise<string> {
-  await ensureDir(getPdfFigureCropImageDirForCacheDir(cacheDir));
-  const path = getPdfFigureCropPathForCacheDir(cacheDir, figureId);
-  await writeFileBytes(path, bytes);
-  return path;
-}
-
-export function isPdfFigureCropPath(
-  path: string | undefined,
-  cache: PdfFigureCropCache | null,
-): boolean {
-  const normalized = (path || "").replace(/\\/g, "/");
-  if (!normalized || !cache?.entries?.length) return false;
-  return cache.entries.some(
-    (entry) => entry.cropPath.replace(/\\/g, "/") === normalized,
+    new TextEncoder().encode(JSON.stringify(stored)),
   );
 }

@@ -162,6 +162,8 @@ const NOT_DONE_NAMED_TARGETS = 5;
 export type ChecklistRenderOptions = {
   /** A paper's "(creator, year)" label; a target it cannot name shows as written. */
   resolvePaperLabel?: (itemId: number) => string | null;
+  /** Inside a card already headed "Steps": the head names only the action. */
+  inStepsCard?: boolean;
 };
 
 /** How a not-done row names one target: a paper by its label, else as written. */
@@ -220,14 +222,67 @@ function outcomeDetailText(
   for (const entry of step.outcome?.excluded || []) {
     parts.push(withReason("Excluded: {reason}", targetsText(entry, options)));
   }
-  return parts.join("，");
+  return parts.join(" · ");
+}
+
+/**
+ * A step's label, with the count of its targets where it works over
+ * several: "Read each paper in Drift · 48 of 48".
+ */
+function stepLabelText(step: TaskProgressStep): string {
+  const outcome = step.outcome;
+  const targets =
+    outcome?.read || outcome?.write || outcome?.digest ? outcome.targets : 0;
+  return targets > 1
+    ? `${step.label} · ${t("{done} of {total}")
+        .replace("{done}", `${outcome!.doneTargets}`)
+        .replace("{total}", `${targets}`)}`
+    : step.label;
+}
+
+/** How many targets an outcome left undone, and each reason with its targets. */
+function notDoneText(
+  step: TaskProgressStep,
+  options: ChecklistRenderOptions,
+): { label: string; detail: string } {
+  const exceptions = step.outcome?.exceptions || [];
+  const undone = new Set(exceptions.flatMap((entry) => entry.targets));
+  return {
+    label: t("{count} not done").replace("{count}", `${undone.size}`),
+    detail: exceptions.map((entry) => targetsText(entry, options)).join(" · "),
+  };
+}
+
+/**
+ * A checklist as a to-do list reads it (the Task progress block and the
+ * "To-do" card): each step with the count of its targets and its reason, and
+ * under an outcome that left targets undone, a line that says how many and
+ * why.
+ */
+export function checklistTodoSteps(
+  checklist: TaskProgressChecklist,
+  options: ChecklistRenderOptions = {},
+): TaskProgressStep[] {
+  const outcomes = checklist.source === "outcomes";
+  return checklist.steps.flatMap((step): TaskProgressStep[] => {
+    if (!step.label) return [];
+    const detail = outcomes ? outcomeDetailText(step, options) : step.detail;
+    const row: TaskProgressStep = {
+      label: stepLabelText(step),
+      status: step.status,
+      ...(detail ? { detail } : {}),
+    };
+    return outcomes && step.outcome?.exceptions.length
+      ? [row, { ...notDoneText(step, options), status: "waiting_for_user" }]
+      : [row];
+  });
 }
 
 /**
  * A step row: badge, label, and, for an outcome, its reason and pill. A read,
  * a digest or a write over several targets counts them as evidence ticks
- * them, "Read each paper in Drift，48 of 48", "Summarize each selected
- * paper，7 of 12"; a part the answer completes ticks none. A part another
+ * them, "Read each paper in Drift · 48 of 48", "Summarize each selected
+ * paper · 7 of 12"; a part the answer completes ticks none. A part another
  * replaced reads "Replaced", not "Cancelled".
  */
 function buildChecklistRow(
@@ -253,15 +308,7 @@ function buildChecklistRow(
   content.className = "llm-plan-task-content";
   const label = doc.createElement("span");
   label.className = "llm-plan-task-label";
-  const outcome = step.outcome;
-  const targets =
-    outcome?.read || outcome?.write || outcome?.digest ? outcome.targets : 0;
-  label.textContent =
-    targets > 1
-      ? `${step.label}，${t("{done} of {total}")
-          .replace("{done}", `${outcome!.doneTargets}`)
-          .replace("{total}", `${targets}`)}`
-      : step.label;
+  label.textContent = stepLabelText(step);
   content.appendChild(label);
   const detail = outcomes ? outcomeDetailText(step, options) : "";
   if (detail) {
@@ -295,8 +342,7 @@ function buildNotDoneRow(
   index: number,
   options: ChecklistRenderOptions,
 ): HTMLElement {
-  const exceptions = step.outcome?.exceptions || [];
-  const undone = new Set(exceptions.flatMap((entry) => entry.targets));
+  const text = notDoneText(step, options);
   const row = doc.createElement("div");
   row.dataset.taskId = `step-${index + 1}-not-done`;
   row.className = "llm-plan-task llm-plan-task-waiting_for_user";
@@ -311,15 +357,10 @@ function buildNotDoneRow(
   content.className = "llm-plan-task-content";
   const label = doc.createElement("span");
   label.className = "llm-plan-task-label";
-  label.textContent = t("{count} not done").replace(
-    "{count}",
-    `${undone.size}`,
-  );
+  label.textContent = text.label;
   const detail = doc.createElement("span");
   detail.className = "llm-plan-task-original";
-  detail.textContent = exceptions
-    .map((entry) => targetsText(entry, options))
-    .join("，");
+  detail.textContent = text.detail;
   content.append(label, detail);
   line.append(badge, content);
   row.appendChild(line);
@@ -340,12 +381,16 @@ function buildChecklistContent(
   header.className = "llm-plan-header";
   const heading = doc.createElement("div");
   heading.className = "llm-plan-heading";
-  const title = doc.createElement("h4");
-  title.className = "llm-task-progress-steps-title";
-  title.textContent = checklist.title
-    ? `${t("Steps")}，${checklist.title}`
-    : t("Steps");
-  heading.appendChild(title);
+  if (!options.inStepsCard || checklist.title) {
+    const title = doc.createElement("h4");
+    title.className = "llm-task-progress-steps-title";
+    title.textContent = options.inStepsCard
+      ? checklist.title
+      : checklist.title
+        ? `${t("Steps")} · ${checklist.title}`
+        : t("Steps");
+    heading.appendChild(title);
+  }
   const status = doc.createElement("span");
   status.className = "llm-plan-status";
   status.textContent = checklistStatusLabel(checklist);

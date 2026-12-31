@@ -1,13 +1,12 @@
 import { t } from "../../utils/i18n";
-import { stripWebSourceMarkersForDisplay } from "../../webAccess/attribution";
-import { stripQuoteCitationAnchorsFromDisplayText } from "../../services/quotes/quoteCitations";
+import { projectMarkdownToPlainLines } from "./markdownPlainText";
 import { getMessageQuoteDisplay } from "./quoteRenderPlan";
 import {
   cancelChatNavigation,
   navigateChatToMessage,
   withScrollGuard,
 } from "./chatScrollSnapshots";
-import { sanitizeText } from "../../utils/textSanitization";
+import { flushPendingChatRender } from "./progressiveChatRender";
 import type { Message } from "./types";
 
 export const SIDEBAR_TURN_NAVIGATOR_MIN_WIDTH_PX = 400;
@@ -16,15 +15,14 @@ const CONVERSATION_TURN_NAVIGATOR_OVERFLOW_TOLERANCE_PX = 1;
 const RAIL_BROWSE_IDLE_MS = 750;
 const PREVIEW_TEXT_MAX_LENGTH = 600;
 
-export type ConversationTurnProjection = {
+type ConversationTurnProjection = {
   key: string;
   userKey: string;
   assistantKey?: string;
   userMessageIndex: number;
   assistantMessageIndex?: number;
   queryText: string;
-  answerText: string;
-  answerStatus?: string;
+  assistantMessage?: Message;
 };
 
 export type SyncConversationTurnNavigatorOptions = {
@@ -34,6 +32,7 @@ export type SyncConversationTurnNavigatorOptions = {
 
 type DirtyFlags = {
   reconcile: boolean;
+  preview: boolean;
   geometry: boolean;
   active: boolean;
   eligibility: boolean;
@@ -74,19 +73,7 @@ function truncatePreviewText(value: string): string {
 }
 
 function projectMarkdownToPlainText(value: unknown): string {
-  if (typeof value !== "string" || !value) return "";
-  return truncatePreviewText(
-    stripQuoteCitationAnchorsFromDisplayText(
-      stripWebSourceMarkersForDisplay(sanitizeText(value)),
-    )
-      .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
-      .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
-      .replace(/^\s{0,3}(?:#{1,6}|>|[-+*])\s+/gm, "")
-      .replace(/^\s{0,3}\d+[.)]\s+/gm, "")
-      .replace(/<[^>]+>/g, " ")
-      .replace(/```|~~~/g, " ")
-      .replace(/[*_~`]+/g, " "),
-  );
+  return truncatePreviewText(projectMarkdownToPlainLines(value));
 }
 
 function hasQueryContext(message: Message): boolean {
@@ -154,7 +141,7 @@ export function getConversationMessageAnchorKey(
   return `${message.role}:${Number.isFinite(timestamp) ? timestamp : 0}:${renderedIndex}`;
 }
 
-export function buildConversationTurnProjection(
+function buildConversationTurnProjection(
   messages: readonly Message[],
 ): ConversationTurnProjection[] {
   const turns: ConversationTurnProjection[] = [];
@@ -177,7 +164,6 @@ export function buildConversationTurnProjection(
     const assistantMessage =
       assistantIndex === undefined ? undefined : messages[assistantIndex];
     const userKey = getConversationMessageAnchorKey(userMessage, userIndex);
-    const answer = projectAnswerPreview(assistantMessage);
     turns.push({
       key: userKey,
       userKey,
@@ -188,8 +174,7 @@ export function buildConversationTurnProjection(
       userMessageIndex: userIndex,
       assistantMessageIndex: assistantIndex,
       queryText: projectQueryPreview(userMessage),
-      answerText: answer.text,
-      answerStatus: answer.status,
+      assistantMessage,
     });
   }
   return turns;
@@ -197,10 +182,10 @@ export function buildConversationTurnProjection(
 
 export function getConversationTurnDashWidth(queryText: string): number {
   const length = Array.from(queryText.trim()).length;
-  if (length <= 40) return 7;
-  if (length <= 120) return 9;
-  if (length <= 240) return 11;
-  return 13;
+  if (length <= 40) return 5;
+  if (length <= 120) return 6;
+  if (length <= 240) return 7;
+  return 8;
 }
 
 export function isConversationTurnNavigatorEligible(params: {
@@ -297,10 +282,7 @@ export function createConversationTurnNavigator(params: {
   let visible = false;
   let entries: ConversationTurnProjection[] = [];
   let geometryFrom = 0;
-  const assistantEntries = new Map<Message, ConversationTurnProjection>();
   let structureSignature = "";
-  let contentSignature = "";
-  let contentMagnitude = 0;
   let markerOrderDirty = false;
   const dirtyMarkerKeys = new Set<string>();
   let activeIndex = -1;
@@ -311,6 +293,7 @@ export function createConversationTurnNavigator(params: {
   let railBrowseUntil = 0;
   const dirty: DirtyFlags = {
     reconcile: false,
+    preview: false,
     geometry: false,
     active: false,
     eligibility: false,
@@ -427,9 +410,12 @@ export function createConversationTurnNavigator(params: {
       total: entries.length,
     });
     previewQuery.textContent = entry.queryText;
-    previewAnswer.textContent = entry.answerText;
-    previewStatus.textContent = entry.answerStatus || "";
-    previewStatus.hidden = !entry.answerStatus;
+    // Only the displayed preview needs an answer. Projecting every answer
+    // on each sync parses a long history twice during progressive rendering.
+    const answer = projectAnswerPreview(entry.assistantMessage);
+    previewAnswer.textContent = answer.text;
+    previewStatus.textContent = answer.status || "";
+    previewStatus.hidden = !answer.status;
     preview.hidden = false;
     markers.get(entry.key)?.button.setAttribute("aria-describedby", preview.id);
     positionPreview();
@@ -545,28 +531,32 @@ export function createConversationTurnNavigator(params: {
     dirtyMarkerKeys.clear();
     if (activeIndex >= entries.length) activeIndex = entries.length - 1;
     updateRovingTabIndex();
-    if (previewIndex >= 0) showPreview(previewIndex);
   };
 
   const applyEligibility = () => {
     const previousVisible = visible;
-    withScrollGuard(chatBox, conversationKey, () => {
-      chatShell.classList.remove("llm-turn-navigator-visible");
-      nav.hidden = true;
-      void chatBox.offsetWidth;
-      const shellWidth =
-        chatShell.getBoundingClientRect().width || chatShell.clientWidth || 0;
-      const eligible = isConversationTurnNavigatorEligible({
-        shellWidth,
-        scrollHeight: chatBox.scrollHeight,
-        clientHeight: chatBox.clientHeight,
-        turnCount: entries.length,
-        minimumWidthPx,
-      });
-      visible = eligible;
-      nav.hidden = !eligible;
-      chatShell.classList.toggle("llm-turn-navigator-visible", eligible);
+    // Decided from the layout as it is, with no hide-and-measure pass: that
+    // pass reflowed the chat (and could clamp the scroll position) on every
+    // run, and a run on every frame fought the reader's scrolling. Measuring
+    // the current state gives hysteresis: the bar's gutter can only keep a
+    // shown bar shown, and a hidden bar shows only when the chat overflows
+    // without it, so the result cannot alternate.
+    const shellWidth =
+      chatShell.getBoundingClientRect().width || chatShell.clientWidth || 0;
+    const eligible = isConversationTurnNavigatorEligible({
+      shellWidth,
+      scrollHeight: chatBox.scrollHeight,
+      clientHeight: chatBox.clientHeight,
+      turnCount: entries.length,
+      minimumWidthPx,
     });
+    if (eligible !== previousVisible || nav.hidden === eligible) {
+      withScrollGuard(chatBox, conversationKey, () => {
+        visible = eligible;
+        nav.hidden = !eligible;
+        chatShell.classList.toggle("llm-turn-navigator-visible", eligible);
+      });
+    }
     if (!visible) hidePreview();
     if (visible !== previousVisible) {
       dirty.geometry = true;
@@ -580,6 +570,11 @@ export function createConversationTurnNavigator(params: {
     if (dirty.reconcile) {
       dirty.reconcile = false;
       reconcileMarkers();
+    }
+    if (dirty.preview) {
+      dirty.preview = false;
+      if (previewIndex >= entries.length) hidePreview();
+      else if (previewIndex >= 0) showPreview(previewIndex);
     }
     if (dirty.eligibility) {
       dirty.eligibility = false;
@@ -669,6 +664,10 @@ export function createConversationTurnNavigator(params: {
 
   const activateMarker = (index: number) => {
     const entry = entries[index];
+    // Older turns of a long conversation may still be waiting to be drawn.
+    // Draw them all first: one landing above the target later would move
+    // it under the scroll, and drawing re-syncs this navigator.
+    if (entry) flushPendingChatRender(chatBox);
     const wrapper = entry ? wrapperByTurnKey.get(entry.key) : null;
     if (!entry || !wrapper || !conversationKey) return;
     const paddingTop = Number.parseFloat(
@@ -754,18 +753,9 @@ export function createConversationTurnNavigator(params: {
 
   const controller: ConversationTurnNavigatorController = {
     updateAssistant(message) {
-      if (disposed) return;
-      const entry = assistantEntries.get(message);
-      if (!entry) return;
-      const answer = projectAnswerPreview(message);
-      if (
-        entry.answerText === answer.text &&
-        entry.answerStatus === answer.status
-      )
-        return;
-      entry.answerText = answer.text;
-      entry.answerStatus = answer.status;
-      if (entries[previewIndex] === entry) schedule({ reconcile: true });
+      if (!disposed && entries[previewIndex]?.assistantMessage === message) {
+        schedule({ preview: true });
+      }
     },
     sync(messages, options) {
       if (disposed) return;
@@ -779,19 +769,7 @@ export function createConversationTurnNavigator(params: {
       const nextStructureSignature = nextEntries
         .map((entry) => `${entry.userKey}:${entry.assistantKey || ""}`)
         .join("|");
-      const nextContentSignature = nextEntries
-        .map(
-          (entry) =>
-            `${entry.key}:${entry.queryText}:${entry.answerText}:${entry.answerStatus || ""}`,
-        )
-        .join("|");
-      const nextMagnitude = nextEntries.reduce(
-        (sum, entry) => sum + entry.queryText.length + entry.answerText.length,
-        0,
-      );
       const structureChanged = nextStructureSignature !== structureSignature;
-      const contentChanged = nextContentSignature !== contentSignature;
-      const contentShrank = nextMagnitude < contentMagnitude;
       for (const entry of nextEntries) {
         const previousEntry = previousEntriesByKey.get(entry.key);
         if (!previousEntry || previousEntry.queryText !== entry.queryText) {
@@ -799,18 +777,8 @@ export function createConversationTurnNavigator(params: {
         }
       }
       structureSignature = nextStructureSignature;
-      contentSignature = nextContentSignature;
-      contentMagnitude = nextMagnitude;
       entries = nextEntries;
       geometryFrom = 0;
-      assistantEntries.clear();
-      for (const entry of entries) {
-        const assistant =
-          entry.assistantMessageIndex === undefined
-            ? undefined
-            : messages[entry.assistantMessageIndex];
-        if (assistant) assistantEntries.set(assistant, entry);
-      }
       markerOrderDirty = markerOrderDirty || structureChanged;
 
       const wrappers = Array.from(
@@ -847,13 +815,12 @@ export function createConversationTurnNavigator(params: {
       refreshObservedWrappers(nextObservedWrappers);
 
       schedule({
-        reconcile:
-          structureChanged ||
-          dirtyMarkerKeys.size > 0 ||
-          (contentChanged && previewIndex >= 0),
+        reconcile: structureChanged || dirtyMarkerKeys.size > 0,
+        preview: previewIndex >= 0,
         geometry: true,
         active: true,
-        eligibility: structureChanged || contentShrank || !visible,
+        // A shorter answer can remove overflow without changing the turn list.
+        eligibility: true,
       });
     },
     dispose() {

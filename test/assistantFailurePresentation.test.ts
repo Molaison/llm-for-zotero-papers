@@ -24,7 +24,7 @@ describe("historical assistant failure presentation", () => {
     const chat = readFileSync("src/modules/contextPanel/chat.ts","utf8");
     assert.include(chat,"const failureTitle = assistantFailureTitle(msg)");
     assert.include(chat,'label.setAttribute("role", "alert")');
-    const css = readFileSync("addon/content/zoteroPane.css","utf8");
+    const css = readFileSync("addon/content/papers.css","utf8");
     assert.match(css,/\.llm-answer-error > \.llm-answer-label::before[^}]+content: "!"/);
     assert.include(css,"color: var(--llm-red11)");
   });

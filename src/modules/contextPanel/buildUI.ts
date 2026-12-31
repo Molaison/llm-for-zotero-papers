@@ -1,3 +1,7 @@
+import { mountPaperControls } from "./papers/reader";
+import { setupModelPickerTrigger } from "./setupHandlers/controllers/modelPickerCard";
+import { createTaskProgressToggleButton } from "./taskProgress/toggleButton";
+import { syncSegmentedChatModeTabs } from "./segmentedChatModeTabs";
 import { createElement } from "../../utils/domHelpers";
 import { t } from "../../utils/i18n";
 import {
@@ -6,7 +10,6 @@ import {
   getScreenshotExpandedLabel,
   SCREENSHOT_COMPACT_LABEL,
   SELECT_TEXT_COMPACT_LABEL,
-  UPLOAD_FILE_EXPANDED_LABEL,
   formatFigureCountLabel,
   formatFileCountLabel,
 } from "./constants";
@@ -18,21 +21,27 @@ import {
 } from "./slashMenuBehavior";
 import {
   resolveConversationBaseItem,
-  resolveActiveNoteSession,
   resolveDisplayConversationKind,
   resolvePreferredConversationSystem,
 } from "./portalScope";
 import { getConversationKey } from "./conversationIdentity";
-import { createRuntimeSystemControls } from "./runtimeSystemControls";
 import {
   resolveSidebarChatModeToggleState,
   type SidebarChatModeTab,
 } from "./sidebarChatModeToggle";
 import { createSidebarModeSwitch } from "./sidebarModeSwitch";
+import { resolveSelectionSurfaceForBody } from "./panelHostOwnership";
 import { buildContextUsagePresentation } from "./textUtils";
+import { createShortcutEdge, createShortcutRow } from "./shortcutRow";
 import { createChatLatestButton } from "./chatLatestButton";
-import { createTaskProgressCurtain } from "./taskProgress/view";
-import { conversationScopeLabel } from "./standaloneTabLabel";
+import {
+  SIDE_CHAT_SLASH_ITEM_ID,
+  SIDE_CHAT_SLASH_SEPARATOR_ATTR,
+  SIDE_QUESTION_COMMAND,
+  SIDE_QUESTION_SLASH_ITEM_ID,
+} from "./sideChatSlashItem";
+import { MORE_BUTTON_GLYPH } from "./selectionPrompt/textSizeMenu";
+import { createTaskProgressStrip } from "./taskProgress/strip";
 
 function createActionDropdown(doc: Document, spec: ActionDropdownSpec) {
   const slot = createElement(
@@ -54,40 +63,35 @@ function createActionDropdown(doc: Document, spec: ActionDropdownSpec) {
   return { slot, button, menu };
 }
 
-/**
- * Read the identity that is useful to a person looking at the chat header.
- * Zotero item mocks used by workflow tests do not all implement getField(),
- * so keep this deliberately defensive and never make rendering depend on
- * metadata being available.
- */
-function readScopeIdentity(item: Zotero.Item | null | undefined): {
-  title: string;
-  creator: string;
-  year: string;
-} {
-  if (!item) return { title: "", creator: "", year: "" };
-  const candidate = item as Zotero.Item & {
-    getField?: (field: string, unformatted?: boolean) => unknown;
-    title?: unknown;
-  };
-  const readField = (field: string): string => {
-    try {
-      const value = candidate.getField?.(field, true);
-      return typeof value === "string" ? value.trim() : "";
-    } catch {
-      return "";
-    }
-  };
-  return {
-    title:
-      readField("title") ||
-      (typeof candidate.title === "string" ? candidate.title.trim() : ""),
-    creator: readField("firstCreator"),
-    year: readField("year"),
-  };
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+// The arc is concentric with the composer section's 16px corner, 4.5px outside
+// it, with 6px tails along both edges. The corner sits at (12, 12) in the 18px
+// view box.
+const RESIZE_ARC_PATH = "M16.5 -10V-4A20.5 20.5 0 0 1 -4 16.5H-10";
+
+/** The arc a corner handle shows on hover. */
+function createResizeArc(doc: Document): Element {
+  const arc = createElement(doc, "div", "llm-resize-arc");
+  const svg = doc.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("viewBox", "0 0 18 18");
+  svg.setAttribute("width", "18");
+  svg.setAttribute("height", "18");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "2.5");
+  svg.setAttribute("stroke-linecap", "round");
+  const path = doc.createElementNS(SVG_NS, "path");
+  path.setAttribute("d", RESIZE_ARC_PATH);
+  svg.appendChild(path);
+  arc.appendChild(svg);
+  return arc;
 }
 
 function buildUI(body: Element, item?: Zotero.Item | null) {
+  // Read before the rebuild clears the old panel root, which may carry it.
+  const selectionSurface = resolveSelectionSurfaceForBody(body);
   // Clear this section body before rebuilding.
   if (typeof (body as any).replaceChildren === "function") {
     (body as any).replaceChildren();
@@ -96,21 +100,16 @@ function buildUI(body: Element, item?: Zotero.Item | null) {
   }
   const doc = body.ownerDocument!;
   const hasItem = Boolean(item);
-  const activeNoteSession = resolveActiveNoteSession(item);
   const displayConversationKind = resolveDisplayConversationKind(item);
   const isGlobalMode = displayConversationKind === "global";
   const isPaperMode = displayConversationKind === "paper";
   const conversationItemId = hasItem && item ? getConversationKey(item) : 0;
   const basePaperItemId =
     hasItem && item
-      ? activeNoteSession
-        ? activeNoteSession.parentItemId || 0
-        : isPaperMode
-          ? Number(resolveConversationBaseItem(item)?.id || 0)
-          : 0
+      ? isPaperMode
+        ? Number(resolveConversationBaseItem(item)?.id || 0)
+        : 0
       : 0;
-  const hasPaperContext = basePaperItemId > 0;
-  const scopeIdentity = readScopeIdentity(item);
 
   // Disable CSS scroll anchoring on the Zotero-provided panel body so that
   // Gecko doesn't fight with our programmatic scroll management.
@@ -126,6 +125,9 @@ function buildUI(body: Element, item?: Zotero.Item | null) {
     // `auto`, making the host a scroll container that can paint a second
     // scrollbar beside the .llm-messages one.
     hostBody.style.overflowX = "clip";
+    // Room for the composer's corner arc, which reaches past the panel edge
+    // into the item pane's padding. The margin does not affect layout.
+    hostBody.style.overflowClipMargin = "8px";
     hostBody.style.boxSizing = "border-box";
   }
 
@@ -134,31 +136,29 @@ function buildUI(body: Element, item?: Zotero.Item | null) {
   container.dataset.itemId =
     conversationItemId > 0 ? `${conversationItemId}` : "";
   container.dataset.libraryId = hasItem && item ? `${item.libraryID}` : "";
-  container.dataset.conversationKind = activeNoteSession
-    ? activeNoteSession.conversationKind
-    : hasItem
-      ? isGlobalMode
-        ? "global"
-        : "paper"
-      : "";
+  container.dataset.conversationKind = hasItem
+    ? isGlobalMode
+      ? "global"
+      : "paper"
+    : "";
   container.dataset.conversationSystem = resolvePreferredConversationSystem({
     item,
+    surface: selectionSurface,
   });
   container.dataset.basePaperItemId =
     basePaperItemId > 0 ? `${basePaperItemId}` : "";
-  container.dataset.noteKind = activeNoteSession?.noteKind || "";
-  container.dataset.noteId = activeNoteSession?.noteId
-    ? `${activeNoteSession.noteId}`
-    : "";
-  container.dataset.noteTitle = activeNoteSession?.title || "";
-  container.dataset.noteParentItemId = activeNoteSession?.parentItemId
-    ? `${activeNoteSession.parentItemId}`
-    : "";
 
   // Header section
   const header = createElement(doc, "div", "llm-header");
   const headerTop = createElement(doc, "div", "llm-header-top");
   const headerInfo = createElement(doc, "div", "llm-header-info");
+  // const headerIcon = createElement(doc, "img", "llm-header-icon", {
+  //   alt: "LLM",
+  //   src: iconUrl,
+  // });
+  // const title = createElement(doc, "div", "llm-title", {
+  //   textContent: "LLM Assistant",
+  // });
   const title = createElement(doc, "div", "llm-title", {
     id: "llm-title-static",
     textContent: t("LLM-for-Zotero"),
@@ -188,8 +188,6 @@ function buildUI(body: Element, item?: Zotero.Item | null) {
   historyToggle.setAttribute("aria-label", t("Conversation history"));
   historyToggle.setAttribute("aria-haspopup", "menu");
   historyToggle.setAttribute("aria-expanded", "false");
-  historyToggle.dataset.location = "scope-bar";
-  historyToggle.setAttribute("data-visible-label", t("History"));
   historyToggle.style.display = "";
 
   const isStandaloneBody = (body as HTMLElement).dataset?.standalone === "true";
@@ -197,12 +195,11 @@ function buildUI(body: Element, item?: Zotero.Item | null) {
   // chip show the same state.
   const chatModeToggle = resolveSidebarChatModeToggleState({
     isGlobalMode: hasItem && isGlobalMode,
-    isNoteSession: Boolean(activeNoteSession),
     isWebChat: false,
   });
-  // Runtime systems follow the history button, after a thin divider
-  // (Independent) or the mode chip in its place (Stacked). Both are built;
-  // CSS picks one from the root layout attribute.
+  // In the Stacked layout the mode chip follows the history button; CSS shows
+  // it from the root layout attribute. Runtimes are picked from the composer's
+  // runtime menu, not the header.
   const headerRuntimeControls = createElement(
     doc,
     "div",
@@ -215,25 +212,17 @@ function buildUI(body: Element, item?: Zotero.Item | null) {
     doc,
     {
       activeTab: chatModeToggle.activeTab,
-      paperLabel: t(conversationScopeLabel(chatModeToggle.paperTabLabel)),
-      libraryLabel: t("Library"),
+      paperLabel: t(chatModeToggle.paperTabLabel),
+      libraryLabel: t(chatModeToggle.libraryTabLabel),
       disabled: chatModeToggle.disabled,
     },
     {
       ariaLabel: t("Chat mode"),
-      fitLabels: [t("Paper"), t("Library"), t("Note"), t("Web chat")],
+      fitLabels: [t("Paper chat"), t("Library chat")],
     },
   );
 
-  const runtimeSystemControls = createRuntimeSystemControls(doc, {
-    groupId: "llm-runtime-system-controls",
-    groupClassName: "llm-panel-runtime-system-controls",
-    buttonClassName: "llm-panel-runtime-system-toggle",
-    buttonIds: {
-      codex: "llm-codex-system-toggle",
-      claude_code: "llm-claude-system-toggle",
-    },
-  });
+  headerRuntimeControls.append(modeSwitch);
 
   // Paper chat | Library chat, sharing the standalone window's segmented tabs.
   const chatModeTabs = createElement(
@@ -243,48 +232,44 @@ function buildUI(body: Element, item?: Zotero.Item | null) {
     { id: "llm-chat-mode-tabs" },
   );
   chatModeTabs.dataset.mode = chatModeToggle.activeTab;
-  const createChatModeTab = (
-    tab: SidebarChatModeTab,
-    id: string,
-    label: string,
-  ): HTMLButtonElement => {
+  chatModeTabs.setAttribute("role", "group");
+  chatModeTabs.setAttribute("aria-label", t("Chat mode"));
+  const createChatModeTab = (tab: SidebarChatModeTab): HTMLButtonElement => {
     const button = createElement(
       doc,
       "button",
       "llm-standalone-tab llm-header-mode-tab",
-      { id, type: "button", title: label },
+      {
+        id: `llm-${tab}-chat-tab`,
+        type: "button",
+      },
     );
     button.dataset.tab = tab;
-    const labelEl = createElement(doc, "span", "llm-header-mode-tab-label", {
-      textContent: label,
-    });
-    button.appendChild(labelEl);
-    const active = chatModeToggle.activeTab === tab;
-    button.classList.toggle("active", active);
-    button.setAttribute("aria-pressed", active ? "true" : "false");
     button.disabled = chatModeToggle.disabled;
-    if (chatModeToggle.disabled) button.setAttribute("aria-disabled", "true");
     return button;
   };
-  chatModeTabs.append(
-    createChatModeTab("library", "llm-library-chat-tab", t("Library")),
-    createChatModeTab(
-      "paper",
-      "llm-paper-chat-tab",
-      t(conversationScopeLabel(chatModeToggle.paperTabLabel)),
-    ),
+  const paper = createChatModeTab("paper");
+  const library = createChatModeTab("library");
+  chatModeTabs.append(paper, library);
+  syncSegmentedChatModeTabs(
+    paper,
+    library,
+    chatModeToggle.activeTab === "paper",
+    false,
   );
 
-  // Independent tabs and the stacked mode switch share one left header slot.
+  // Row 1 (Independent): the mode toggle, centered. It is laid out whenever
+  // the history bar is, which CSS keeps always: no code path writes its
+  // display. The Stacked layout drops it for the chip in row 2.
   const toggleRow = createElement(doc, "div", "llm-header-toggle-row", {
     id: "llm-header-toggle-row",
   });
   toggleRow.append(chatModeTabs);
-  headerRuntimeControls.append(toggleRow, modeSwitch);
-  historyBar.append(historyNewBtn, historyToggle);
+  historyBar.append(historyNewBtn, historyToggle, headerRuntimeControls);
 
-  headerInfo.append(title, headerRuntimeControls);
-  // Conversation actions share the right header slot.
+  headerInfo.append(title, historyBar);
+  // Row 2: new chat, history, and runtime systems on the left, panel actions
+  // on the right.
   const headerNavRow = createElement(doc, "div", "llm-header-nav-row");
   headerNavRow.appendChild(headerInfo);
 
@@ -324,175 +309,49 @@ function buildUI(body: Element, item?: Zotero.Item | null) {
     },
   );
   exportBtn.setAttribute("aria-label", t("Export"));
-  exportBtn.setAttribute("aria-haspopup", "menu");
   const clearBtn = createElement(doc, "button", "llm-btn-icon llm-clear-btn", {
     id: "llm-clear",
     type: "button",
     title: t("Delete conversation"),
   });
   clearBtn.setAttribute("aria-label", t("Delete conversation"));
-  const remoteHistoryBtn = createElement(
+  // Stacked only: when the row runs out of room, Settings, Export and Delete
+  // fold into this menu button. It stays hidden until the row is collapsed.
+  const moreBtn = createElement(
     doc,
     "button",
-    "llm-btn-icon llm-remote-history-btn",
+    "llm-btn-icon llm-header-more-btn",
     {
-      id: "llm-remote-history",
+      id: "llm-header-more",
       type: "button",
-      title: t("Sync remote conversation"),
+      title: t("More actions"),
     },
   );
-  remoteHistoryBtn.setAttribute("aria-label", t("Sync remote conversation"));
-  remoteHistoryBtn.style.display = "none";
-  const restoreHistoryBtn = createElement(
+  moreBtn.setAttribute("aria-label", t("More actions"));
+  moreBtn.setAttribute("aria-haspopup", "menu");
+  moreBtn.setAttribute("aria-expanded", "false");
+  // Hides the Task progress chip and block, or brings them back; setupHandlers
+  // binds it, except in the standalone window, which hides this header and
+  // has its own button.
+  const taskProgressBtn = createTaskProgressToggleButton(
     doc,
-    "button",
-    "llm-btn-icon llm-restore-history-btn",
-    {
-      id: "llm-restore-history",
-      type: "button",
-      title: t("Restore local history"),
-      textContent: "↶",
-    },
+    "llm-btn-icon llm-task-progress-btn",
   );
-  restoreHistoryBtn.setAttribute("aria-label", t("Restore local history"));
-  restoreHistoryBtn.style.display = "none";
-  // Less frequent conversation tools share one native disclosure; their IDs
-  // and handlers remain the same, including settings, pop-out and runtime systems.
-  const conversationTools = createElement(
-    doc,
-    "details",
-    "llm-conversation-tools",
-    {
-      id: "llm-conversation-tools",
-    },
-  );
-  const toolsSummary = createElement(doc, "summary", undefined, {
-    textContent: "…",
-    title: t("More actions"),
-  });
-  toolsSummary.setAttribute("aria-label", t("More actions"));
-  toolsSummary.setAttribute("aria-controls", "llm-conversation-tools-body");
-  toolsSummary.setAttribute("aria-expanded", "false");
-  const toolsBody = createElement(doc, "div", "llm-conversation-tools-body");
-  toolsBody.id = "llm-conversation-tools-body";
-  toolsBody.setAttribute("role", "group");
-  toolsBody.setAttribute("aria-label", t("Conversation controls"));
-  for (const tool of [
+  taskProgressBtn.id = "llm-task-progress-toggle";
+  headerActions.append(
+    taskProgressBtn,
     popoutBtn,
     settingsBtn,
-    remoteHistoryBtn,
-    restoreHistoryBtn,
     exportBtn,
     clearBtn,
-  ]) {
-    tool.textContent = tool.getAttribute("aria-label") || tool.title;
-  }
-  toolsBody.append(
-    popoutBtn,
-    settingsBtn,
-    remoteHistoryBtn,
-    restoreHistoryBtn,
-    exportBtn,
-    clearBtn,
-    runtimeSystemControls.group,
+    moreBtn,
   );
-  conversationTools.append(toolsSummary, toolsBody);
-  conversationTools.addEventListener("toggle", () => {
-    toolsSummary.setAttribute("aria-expanded", String(conversationTools.open));
-  });
-  container.addEventListener("mousedown", (event: MouseEvent) => {
-    if (
-      conversationTools.open &&
-      !conversationTools.contains(event.target as Node)
-    ) {
-      conversationTools.open = false;
-    }
-  });
-  toolsBody.addEventListener("click", (event: MouseEvent) => {
-    const target = event.target as Element | null;
-    // Controls with their own menus keep the disclosure open while picking.
-    const button = target?.closest("button");
-    if (
-      !button ||
-      button.getAttribute("aria-haspopup") ||
-      button.closest(".llm-shortcuts-disclosure, .llm-permission-control")
-    )
-      return;
-    conversationTools.open = false;
-    toolsSummary.focus({ preventScroll: true });
-  });
-  conversationTools.addEventListener("keydown", (event: KeyboardEvent) => {
-    if (event.key !== "Escape" || !conversationTools.open) return;
-    event.preventDefault();
-    event.stopPropagation();
-    conversationTools.open = false;
-    toolsSummary.focus({ preventScroll: true });
-  });
-  headerActions.append(historyBar, conversationTools);
   headerNavRow.appendChild(headerActions);
-  headerTop.append(headerNavRow);
+  headerTop.append(toggleRow, headerNavRow);
   if (body.closest(".llm-dedicated-chat-pane")) {
     title.style.display = "none";
   }
   header.appendChild(headerTop);
-
-  // Keep the conversation scope visible without competing with history and
-  // action controls. The existing data attributes/IDs remain the source of
-  // truth for handlers; this is a read-only presentation layer.
-  const scopeBar = createElement(doc, "div", "llm-scope-bar", {
-    id: "llm-scope-bar",
-  });
-  scopeBar.dataset.scope = activeNoteSession
-    ? "note"
-    : isGlobalMode
-      ? "library"
-      : hasItem
-        ? "paper"
-        : "empty";
-  scopeBar.dataset.itemId =
-    conversationItemId > 0 ? `${conversationItemId}` : "";
-  scopeBar.dataset.basePaperItemId =
-    basePaperItemId > 0 ? `${basePaperItemId}` : "";
-  scopeBar.setAttribute("role", "group");
-  scopeBar.setAttribute("aria-label", t("Conversation scope"));
-  const scopeIcon = createElement(doc, "span", "llm-scope-icon");
-  scopeIcon.setAttribute("aria-hidden", "true");
-  const scopeCopy = createElement(doc, "span", "llm-scope-copy");
-  const scopeKind = createElement(doc, "span", "llm-scope-kind", {
-    textContent: activeNoteSession
-      ? t("Note")
-      : isGlobalMode
-        ? t("Library")
-        : hasItem
-          ? t("Paper")
-          : t("Ready to chat"),
-  });
-  const scopeTitleText =
-    activeNoteSession?.title ||
-    (isGlobalMode ? t("Your Zotero library") : scopeIdentity.title) ||
-    (hasItem ? t("Selected paper") : t("Select a paper or open a PDF"));
-  const scopeTitle = createElement(doc, "span", "llm-scope-title", {
-    id: "llm-scope-title",
-    textContent: scopeTitleText,
-  });
-  scopeTitle.title = scopeTitleText;
-  const scopeMetaText = [scopeIdentity.creator, scopeIdentity.year]
-    .filter(Boolean)
-    .join(", ");
-  const scopeMeta = createElement(doc, "span", "llm-scope-meta", {
-    id: "llm-scope-meta",
-    textContent: scopeMetaText,
-  });
-  scopeMeta.hidden = !scopeMetaText;
-  scopeCopy.append(scopeKind, scopeTitle, scopeMeta);
-  scopeBar.append(scopeIcon, scopeCopy);
-  header.appendChild(scopeBar);
-  const scopeAvailability = createElement(doc, "p", "llm-scope-availability", {
-    id: "llm-scope-availability",
-    textContent: t("Library scope is unavailable in this conversation."),
-  });
-  scopeAvailability.hidden = !chatModeToggle.disabled;
-  header.appendChild(scopeAvailability);
   const historyMenu = createElement(doc, "div", "llm-history-menu", {
     id: "llm-history-menu",
   });
@@ -546,8 +405,6 @@ function buildUI(body: Element, item?: Zotero.Item | null) {
 
   container.appendChild(header);
 
-  header.setAttribute("aria-label", t("Conversation controls"));
-
   // Chat display area
   const chatShell = createElement(doc, "div", "llm-chat-shell", {
     id: "llm-chat-shell",
@@ -555,52 +412,15 @@ function buildUI(body: Element, item?: Zotero.Item | null) {
   const chatBox = createElement(doc, "div", "llm-messages", {
     id: "llm-chat-box",
   });
-  chatBox.setAttribute("role", "region");
-  chatBox.setAttribute("aria-label", t("Conversation history"));
-  // The Task progress card sits at the top of the shell: its header row, and
-  // the drawer that unrolls inside the same card. It lowers from under the
-  // header in its curtain once it has something to show, and rises back.
-  chatShell.append(
-    createTaskProgressCurtain(doc),
-    chatBox,
-    createChatLatestButton(doc),
-  );
-  if (isStandaloneBody) {
-    const chatResizeHandle = createElement(
-      doc,
-      "div",
-      "llm-standalone-resize-handle",
-    );
-    chatResizeHandle.dataset.resizeTarget = "chat";
-    chatResizeHandle.setAttribute("aria-hidden", "true");
-    chatShell.appendChild(chatResizeHandle);
-  }
-  const workspace = createElement(doc, "div", "llm-reading-workspace", {
-    id: "llm-reading-workspace",
-  });
-  workspace.dataset.view = "reading";
-  workspace.append(chatShell);
+  chatShell.append(chatBox, createChatLatestButton(doc));
+  const workspace = createElement(doc, "div", "llm-reading-workspace", {id:"llm-reading-workspace"});
+  workspace.appendChild(chatShell);
   container.appendChild(workspace);
 
   // Shortcuts row
-  const shortcutsRow = createElement(doc, "div", "llm-shortcuts", {
-    id: "llm-shortcuts",
-  });
-  const shortcutsDisclosure = createElement(
-    doc,
-    "details",
-    "llm-shortcuts-disclosure",
-    {
-      id: "llm-shortcuts-disclosure",
-    },
+  container.appendChild(
+    createShortcutRow(doc, isGlobalMode ? "library" : "paper"),
   );
-  shortcutsDisclosure.append(
-    createElement(doc, "summary", undefined, {
-      textContent: t("Quick questions"),
-    }),
-    shortcutsRow,
-  );
-  toolsBody.appendChild(shortcutsDisclosure);
 
   // Shortcut context menu
   const shortcutMenu = createElement(doc, "div", "llm-shortcut-menu", {
@@ -754,6 +574,68 @@ function buildUI(body: Element, item?: Zotero.Item | null) {
   exportMenu.append(exportMenuCopyBtn, exportMenuNoteBtn);
   container.appendChild(exportMenu);
 
+  // More menu: the actions the collapsed Stacked header folds away. It looks
+  // like the standalone window's More menu and sits in the panel, outside the
+  // header, whose size containment would anchor a fixed menu to the header.
+  const headerMoreMenu = createElement(doc, "div", "llm-header-more-menu", {
+    id: "llm-header-more-menu",
+  });
+  headerMoreMenu.setAttribute("role", "menu");
+  headerMoreMenu.style.display = "none";
+  // Icon buttons only; the glyph comes from the item's own id (CSS) and the
+  // controller copies the real button's title and aria-label when it opens.
+  const createHeaderMoreItem = (
+    id: string,
+    label: string,
+    glyph: string,
+    extraClass = "",
+  ) => {
+    const item = createElement(
+      doc,
+      "button",
+      `llm-header-more-item llm-header-more-item-${glyph}${extraClass ? ` ${extraClass}` : ""}`,
+      { id, type: "button", title: label },
+    );
+    item.setAttribute("aria-label", label);
+    item.setAttribute("role", "menuitem");
+    return item;
+  };
+  // Task progress and Open in window join the strip in the tight stage only;
+  // the controller shows these two items and their separator then.
+  const headerMoreTopSeparator = createElement(
+    doc,
+    "div",
+    "llm-header-more-separator",
+    { id: "llm-header-more-top-separator" },
+  );
+  headerMoreTopSeparator.setAttribute("role", "separator");
+  headerMoreTopSeparator.style.display = "none";
+  const headerMoreTaskItem = createHeaderMoreItem(
+    "llm-header-more-task-progress",
+    t("Show task progress"),
+    "task-progress",
+  );
+  headerMoreTaskItem.style.display = "none";
+  const headerMorePopoutItem = createHeaderMoreItem(
+    "llm-header-more-popout",
+    t("Open in Window"),
+    "popout",
+  );
+  headerMorePopoutItem.style.display = "none";
+  headerMoreMenu.append(
+    headerMoreTaskItem,
+    headerMorePopoutItem,
+    headerMoreTopSeparator,
+    createHeaderMoreItem("llm-header-more-settings", t("Settings"), "settings"),
+    createHeaderMoreItem("llm-header-more-export", t("Export"), "export"),
+    createHeaderMoreItem(
+      "llm-header-more-delete",
+      t("Delete conversation"),
+      "delete",
+    ),
+  );
+  container.appendChild(headerMoreMenu);
+
   const slashMenu = createElement(
     doc,
     "div",
@@ -787,6 +669,11 @@ function buildUI(body: Element, item?: Zotero.Item | null) {
     t("Select references"),
     t("Add papers from your library"),
   );
+  const slashPastConversationBtn = makeSlashItem(
+    "llm-slash-past-conversation-option",
+    t("Add past conversation"),
+    t("Use an earlier chat as context"),
+  );
   const slashPdfPageBtn = makeSlashItem(
     "llm-slash-pdf-page-option",
     t("Send current PDF page"),
@@ -800,6 +687,7 @@ function buildUI(body: Element, item?: Zotero.Item | null) {
   const slashBaseButtons: Record<SlashBaseMenuItem, HTMLButtonElement> = {
     upload: slashUploadBtn,
     reference: slashReferenceBtn,
+    pastConversation: slashPastConversationBtn,
     pdfPage: slashPdfPageBtn,
     pdfMultiplePages: slashPdfMultiplePagesBtn,
   };
@@ -807,6 +695,52 @@ function buildUI(body: Element, item?: Zotero.Item | null) {
     ...getBaseSlashMenuItems(
       resolveSlashActionChatMode(displayConversationKind),
     ).map((entry) => slashBaseButtons[entry]),
+  );
+  // "Add side chat" sits after the base items. It stays hidden until the
+  // panel registers a side-chat provider; syncSideChatSlashItem sets its
+  // visibility, disabled state, and hint each time the menu opens.
+  const slashSideChatSeparator = createElement(
+    doc,
+    "div",
+    "llm-slash-menu-separator",
+    {},
+  );
+  slashSideChatSeparator.setAttribute("data-slash-base-item", "true");
+  slashSideChatSeparator.setAttribute(SIDE_CHAT_SLASH_SEPARATOR_ATTR, "true");
+  slashSideChatSeparator.setAttribute("aria-hidden", "true");
+  slashSideChatSeparator.style.display = "none";
+  const slashSideChatBtn = makeSlashItem(
+    SIDE_CHAT_SLASH_ITEM_ID,
+    t("Add side chat"),
+    t("Start a side chat first"),
+  );
+  slashSideChatBtn.classList.add("llm-action-picker-item-stacked");
+  slashSideChatBtn.append(
+    createElement(doc, "span", "llm-action-picker-hint", {
+      textContent: t("Start a side chat first"),
+    }),
+  );
+  slashSideChatBtn.disabled = true;
+  slashSideChatBtn.setAttribute("aria-disabled", "true");
+  slashSideChatBtn.style.display = "none";
+  // "/btw" opens a new side chat to ask in; shown with "Add side chat"
+  // (syncSideChatSlashItem).
+  const slashSideQuestionBtn = makeSlashItem(
+    SIDE_QUESTION_SLASH_ITEM_ID,
+    SIDE_QUESTION_COMMAND,
+    t("Ask a side question in a new side chat"),
+  );
+  slashSideQuestionBtn.classList.add("llm-action-picker-item-stacked");
+  slashSideQuestionBtn.append(
+    createElement(doc, "span", "llm-action-picker-hint", {
+      textContent: t("Ask a side question in a new side chat"),
+    }),
+  );
+  slashSideQuestionBtn.style.display = "none";
+  slashList.append(
+    slashSideChatSeparator,
+    slashSideQuestionBtn,
+    slashSideChatBtn,
   );
   slashMenu.append(slashList);
   // slashMenu is appended to composeArea below (after composeArea is created)
@@ -818,13 +752,21 @@ function buildUI(body: Element, item?: Zotero.Item | null) {
   retryModelMenu.style.display = "none";
   container.appendChild(retryModelMenu);
 
+  // Runtime menu (opened from the runtime badge). It reuses the permission
+  // menu look, so it carries the permission menu classes and no CSS of its own.
+  const runtimeMenu = createElement(doc, "div", "llm-permission-menu", {
+    id: "llm-runtime-menu",
+  });
+  runtimeMenu.setAttribute("role", "menu");
+  runtimeMenu.style.display = "none";
+  container.appendChild(runtimeMenu);
+
   // Input section
   const inputSection = createElement(doc, "div", "llm-input-section");
+  inputSection.appendChild(createShortcutEdge(doc));
   const contextPreviews = createElement(doc, "div", "llm-context-previews", {
     id: "llm-context-previews",
   });
-  contextPreviews.setAttribute("role", "group");
-  contextPreviews.setAttribute("aria-label", t("Context actions"));
   const runtimeModeBtn = createElement(
     doc,
     "button",
@@ -832,29 +774,26 @@ function buildUI(body: Element, item?: Zotero.Item | null) {
     {
       id: "llm-runtime-mode-toggle",
       type: "button",
-      title: t("Switch to Agent mode"),
+      title: t("Agent"),
       disabled: !hasItem,
     },
   );
-  runtimeModeBtn.dataset.contextGroup = "current";
-  runtimeModeBtn.setAttribute("aria-label", t("Switch to Agent mode"));
-  runtimeModeBtn.setAttribute("aria-pressed", "false");
-  runtimeModeBtn.dataset.location = "composer-context-tray";
-  const runtimeModeIndicator = createElement(
-    doc,
-    "span",
-    "llm-agent-toggle-indicator",
-  );
-  runtimeModeIndicator.setAttribute("aria-hidden", "true");
+  runtimeModeBtn.setAttribute("aria-label", t("Agent"));
+  runtimeModeBtn.setAttribute("aria-haspopup", "menu");
+  runtimeModeBtn.setAttribute("aria-expanded", "false");
   const runtimeModeLabel = createElement(
     doc,
     "span",
     "llm-agent-toggle-label llm-agent-process-summary-label",
     {
-      textContent: t("Agent mode"),
+      textContent: t("Agent"),
     },
   );
-  runtimeModeBtn.append(runtimeModeIndicator, runtimeModeLabel);
+  const runtimeModeIcon = createElement(doc, "span", "llm-runtime-icon", {});
+  runtimeModeIcon.dataset.system = "upstream";
+  runtimeModeIcon.setAttribute("aria-hidden", "true");
+  runtimeModeBtn.append(runtimeModeIcon, runtimeModeLabel);
+  contextPreviews.appendChild(runtimeModeBtn);
   const selectedContextList = createElement(
     doc,
     "div",
@@ -864,20 +803,7 @@ function buildUI(body: Element, item?: Zotero.Item | null) {
     },
   );
   selectedContextList.style.display = "none";
-  selectedContextList.dataset.contextGroup = "added";
-  contextPreviews.dataset.scope = isGlobalMode
-    ? "library"
-    : hasItem
-      ? "paper"
-      : "empty";
-  contextPreviews.dataset.hasPaperContext = hasPaperContext ? "true" : "false";
-  contextPreviews.setAttribute(
-    "aria-label",
-    t("Current context and context actions"),
-  );
-  // Agent mode is a composer concern: keep the same node and ID, but make it
-  // visible beside the context chips instead of hiding it in the header menu.
-  contextPreviews.append(runtimeModeBtn, selectedContextList);
+  contextPreviews.appendChild(selectedContextList);
 
   const paperPreview = createElement(doc, "div", "llm-paper-context-inline", {
     id: "llm-paper-context-preview",
@@ -892,83 +818,12 @@ function buildUI(body: Element, item?: Zotero.Item | null) {
     },
   );
   paperPreview.append(paperPreviewList);
-  const sourceControl = createElement(doc, "details", "llm-source-control", {
-    id: "llm-source-control",
-  });
-  sourceControl.hidden = true;
-  const sourceToggle = createElement(
-    doc,
-    "summary",
-    "llm-toolbar-icon llm-source-toggle",
-    {
-      title: t("Paper sources"),
-      id: "llm-source-toggle",
-    },
-  );
-  sourceToggle.setAttribute("aria-label", t("Paper sources"));
-  sourceToggle.setAttribute("aria-controls", "llm-paper-context-preview");
-  sourceToggle.setAttribute("aria-expanded", "false");
-  const sourceBody = createElement(doc, "div", "llm-source-body");
-  sourceBody.append(paperPreview);
-  const paperHeading = createElement(doc, "span", "llm-paper-heading", {
-    id: "llm-paper-heading",
-    textContent: t("Paper sources"),
-  });
-  const paperMode = createElement(doc, "span", "llm-paper-mode", {
-    id: "llm-paper-mode",
-  });
-  sourceToggle.append(paperHeading, paperMode);
-  sourceControl.append(sourceToggle, sourceBody);
-  const paperBar = createElement(doc, "div", "llm-paper-bar", {
-    id: "llm-paper-bar",
-  });
-  paperBar.hidden = true;
-  const pdfModes = createElement(doc, "div", "llm-pdf-modes", {
-    id: "llm-pdf-modes",
-  });
-  pdfModes.hidden = true;
-  pdfModes.setAttribute("role", "group");
-  pdfModes.setAttribute("aria-label", t("Paper sources"));
-  paperBar.append(sourceControl, pdfModes);
-  contextPreviews.prepend(paperBar);
-  const sourceShortcut = createElement(
-    doc,
-    "button",
-    "llm-toolbar-icon llm-source-shortcut",
-    {
-      id: "llm-source-shortcut",
-      type: "button",
-      title: t("Paper sources"),
-    },
-  );
-  sourceShortcut.setAttribute("aria-label", t("Paper sources"));
-  sourceShortcut.setAttribute("aria-hidden", "true");
-  sourceShortcut.tabIndex = -1;
-  sourceShortcut.setAttribute("aria-controls", "llm-source-control");
-  sourceShortcut.setAttribute("aria-expanded", "false");
-  sourceShortcut.hidden = true;
-  sourceShortcut.addEventListener("click", () => {
-    sourceControl.open = !sourceControl.open;
-    if (sourceControl.open) sourceToggle.focus({ preventScroll: true });
-  });
-  sourceControl.addEventListener("toggle", () => {
-    sourceShortcut.setAttribute("aria-expanded", String(sourceControl.open));
-    sourceToggle.setAttribute("aria-expanded", String(sourceControl.open));
-  });
-  sourceControl.addEventListener("keydown", (event: KeyboardEvent) => {
-    if (event.key === "Escape" && sourceControl.open) {
-      event.preventDefault();
-      event.stopPropagation();
-      sourceControl.open = false;
-      sourceToggle.focus();
-    }
-  });
+  mountPaperControls(doc, historyBar, contextPreviews, paperPreview);
 
   // Image preview area (shows selected screenshot)
   const imagePreview = createElement(doc, "div", "llm-image-preview", {
     id: "llm-image-preview",
   });
-  imagePreview.dataset.contextGroup = "added";
   imagePreview.style.display = "none";
 
   const imagePreviewMeta = createElement(
@@ -982,7 +837,6 @@ function buildUI(body: Element, item?: Zotero.Item | null) {
       title: t("Expand figures"),
     },
   );
-  imagePreviewMeta.setAttribute("aria-label", t("Expand figures"));
   const imagePreviewHeader = createElement(
     doc,
     "div",
@@ -1037,7 +891,6 @@ function buildUI(body: Element, item?: Zotero.Item | null) {
   const filePreview = createElement(doc, "div", "llm-image-preview", {
     id: "llm-file-context-preview",
   });
-  filePreview.dataset.contextGroup = "added";
   filePreview.style.display = "none";
   const filePreviewMeta = createElement(
     doc,
@@ -1050,7 +903,6 @@ function buildUI(body: Element, item?: Zotero.Item | null) {
       title: t("Expand files"),
     },
   );
-  filePreviewMeta.setAttribute("aria-label", t("Expand files"));
   const filePreviewHeader = createElement(
     doc,
     "div",
@@ -1065,7 +917,6 @@ function buildUI(body: Element, item?: Zotero.Item | null) {
     textContent: "×",
     title: t("Clear uploaded files"),
   });
-  filePreviewClear.setAttribute("aria-label", t("Clear uploaded files"));
   filePreviewHeader.append(filePreviewMeta, filePreviewClear);
   const filePreviewExpanded = createElement(
     doc,
@@ -1093,11 +944,12 @@ function buildUI(body: Element, item?: Zotero.Item | null) {
   paperPicker.appendChild(paperPickerList);
   inputSection.appendChild(paperPicker);
 
+  inputSection.appendChild(contextPreviews);
+
   const composeArea = createElement(doc, "div", "llm-compose-area", {
     id: "llm-compose-area",
   });
   inputSection.appendChild(composeArea);
-  composeArea.appendChild(contextPreviews);
 
   const actionPicker = createElement(doc, "div", "llm-action-picker", {
     id: "llm-action-picker",
@@ -1146,8 +998,6 @@ function buildUI(body: Element, item?: Zotero.Item | null) {
       title: t("Clear"),
     },
   );
-  // The glyph is the only text, so name the control for assistive tech.
-  commandRowClear.setAttribute("aria-label", t("Clear"));
   commandRowHeader.appendChild(commandRowLabel);
   commandRowHeader.appendChild(commandRowClear);
   commandRow.appendChild(commandRowHeader);
@@ -1163,37 +1013,29 @@ function buildUI(body: Element, item?: Zotero.Item | null) {
     id: "llm-input",
     placeholder: hasItem
       ? isGlobalMode
-        ? t("Ask a research question…")
-        : t("Ask about this paper…")
+        ? t("Ask anything... Type / for actions, @ to add papers")
+        : t("Ask about this paper... Type / for actions, @ to add papers")
       : t("Open a PDF first"),
     disabled: !hasItem,
   });
-  inputBox.setAttribute("aria-label", t("Ask a research question…"));
-  if (isStandaloneBody) {
-    const inputResizeWrap = createElement(
+  inputBox.rows = 1;
+  composeArea.appendChild(inputBox);
+
+  // The sidebar's corner handle wraps the composer section's outer
+  // bottom-right corner and resizes the chat area. The standalone window has
+  // none: users resize the window itself.
+  if (!isStandaloneBody) {
+    const shellResizeHandle = createElement(
       doc,
       "div",
-      "llm-standalone-input-resize-wrap",
+      "llm-chat-shell-resize-handle",
     );
-    const inputResizeHandle = createElement(
-      doc,
-      "div",
-      "llm-standalone-resize-handle",
-    );
-    inputResizeHandle.dataset.resizeTarget = "input";
-    inputResizeHandle.setAttribute("aria-hidden", "true");
-    inputResizeWrap.append(inputBox, inputResizeHandle);
-    composeArea.appendChild(inputResizeWrap);
-  } else {
-    composeArea.appendChild(inputBox);
+    shellResizeHandle.dataset.resizeTarget = "shell";
+    shellResizeHandle.setAttribute("aria-hidden", "true");
+    shellResizeHandle.appendChild(createResizeArc(doc));
+    inputSection.appendChild(shellResizeHandle);
   }
 
-  // One toolbar: model may ellipsize, reasoning and usage stay together.
-  const modelControls = createElement(doc, "div", "llm-model-controls", {
-    id: "llm-model-controls",
-  });
-  modelControls.setAttribute("role", "group");
-  modelControls.setAttribute("aria-label", t("Model and reasoning"));
   // Actions row
   const actionsRow = createElement(doc, "div", "llm-actions");
   const actionsLeft = createElement(doc, "div", "llm-actions-left");
@@ -1202,29 +1044,33 @@ function buildUI(body: Element, item?: Zotero.Item | null) {
   const selectTextBtn = createElement(
     doc,
     "button",
-    "llm-action-picker-item llm-select-text-btn",
+    "llm-shortcut-btn llm-action-btn llm-action-btn-secondary llm-select-text-btn llm-action-icon-only",
     {
       id: "llm-select-text",
-      textContent: getSelectTextExpandedLabel(),
+      textContent: SELECT_TEXT_COMPACT_LABEL,
       title: t("Include selected reader text"),
       disabled: !hasItem,
     },
   );
   selectTextBtn.setAttribute("aria-label", getSelectTextExpandedLabel());
+  const selectTextSlot = createElement(doc, "div", "llm-action-slot");
+  selectTextSlot.appendChild(selectTextBtn);
 
   // Screenshot button
   const screenshotBtn = createElement(
     doc,
     "button",
-    "llm-action-picker-item llm-screenshot-btn",
+    "llm-shortcut-btn llm-action-btn llm-action-btn-secondary llm-screenshot-btn llm-action-icon-only",
     {
       id: "llm-screenshot",
-      textContent: getScreenshotExpandedLabel(),
+      textContent: SCREENSHOT_COMPACT_LABEL,
       title: t("Select figure screenshot"),
       disabled: !hasItem,
     },
   );
   screenshotBtn.setAttribute("aria-label", getScreenshotExpandedLabel());
+  const screenshotSlot = createElement(doc, "div", "llm-action-slot");
+  screenshotSlot.appendChild(screenshotBtn);
 
   const uploadBtn = createElement(
     doc,
@@ -1233,14 +1079,14 @@ function buildUI(body: Element, item?: Zotero.Item | null) {
     {
       id: "llm-upload-file",
       type: "button",
-      textContent: t("Add"),
-      title: t("Add context"),
+      textContent: "/",
+      title: t("Slash commands"),
       disabled: !hasItem,
     },
   );
   uploadBtn.setAttribute("aria-haspopup", "menu");
   uploadBtn.setAttribute("aria-expanded", "false");
-  uploadBtn.setAttribute("aria-label", t("Add context"));
+  uploadBtn.setAttribute("aria-label", t("Slash commands"));
   const uploadInput = createElement(doc, "input", "", {
     id: "llm-upload-input",
     type: "file",
@@ -1248,46 +1094,30 @@ function buildUI(body: Element, item?: Zotero.Item | null) {
   uploadInput.multiple = true;
   uploadInput.style.display = "none";
   const uploadSlot = createElement(doc, "div", "llm-action-slot");
-  uploadSlot.classList.add("llm-context-add-slot");
-  uploadSlot.dataset.location = "composer-context-tray";
   uploadSlot.append(uploadBtn, uploadInput);
 
-  const {
-    slot: modelDropdown,
-    button: modelBtn,
-    menu: modelMenu,
-  } = createActionDropdown(doc, {
-    slotId: "llm-model-dropdown",
-    slotClassName: "llm-model-dropdown",
-    buttonId: "llm-model-toggle",
-    buttonClassName:
-      "llm-shortcut-btn llm-action-btn llm-action-btn-secondary llm-model-btn",
-    buttonText: t("Select model"),
-    menuId: "llm-model-menu",
-    menuClassName: "llm-model-menu",
-    disabled: !hasItem,
-  });
-
-  const {
-    slot: reasoningDropdown,
-    button: reasoningBtn,
-    menu: reasoningMenu,
-  } = createActionDropdown(doc, {
-    slotId: "llm-reasoning-dropdown",
-    slotClassName: "llm-reasoning-dropdown",
-    buttonId: "llm-reasoning-toggle",
-    buttonClassName:
-      "llm-shortcut-btn llm-action-btn llm-action-btn-secondary llm-reasoning-btn",
-    buttonText: t("Reasoning"),
-    menuId: "llm-reasoning-menu",
-    menuClassName: "llm-reasoning-menu",
-    disabled: !hasItem,
-  });
+  // One button for the model and its effort; it opens the model picker
+  // card (setupHandlers/controllers/modelPickerCard.ts).
+  const { slot: modelDropdown, button: modelButton } = createActionDropdown(
+    doc,
+    {
+      slotId: "llm-model-dropdown",
+      slotClassName: "llm-model-dropdown",
+      buttonId: "llm-model-toggle",
+      buttonClassName:
+        "llm-shortcut-btn llm-action-btn llm-action-btn-secondary llm-model-btn",
+      buttonText: "",
+      menuId: "llm-model-menu",
+      menuClassName: "llm-model-menu",
+      disabled: !hasItem,
+    },
+  );
+  setupModelPickerTrigger(modelButton);
 
   const sendBtn = createElement(
     doc,
     "button",
-    "llm-shortcut-btn llm-action-btn llm-action-btn-primary llm-send-btn llm-action-icon-only",
+    "llm-shortcut-btn llm-action-btn llm-send-btn llm-action-icon-only",
     {
       id: "llm-send",
       title: t("Send"),
@@ -1309,42 +1139,45 @@ function buildUI(body: Element, item?: Zotero.Item | null) {
   const sendSlot = createElement(doc, "div", "llm-action-slot");
   sendSlot.append(sendBtn, cancelBtn);
 
-  const statusBar = createElement(
+  // More: opens the Text size menu, as on the Inline Ask card. The action
+  // row's layout hides it first when the row runs out of room.
+  const textSizeBtn = createElement(
+    doc,
+    "button",
+    "llm-shortcut-btn llm-action-btn llm-text-size-btn",
+    {
+      id: "llm-text-size",
+      type: "button",
+      textContent: MORE_BUTTON_GLYPH,
+      title: t("More"),
+    },
+  );
+  textSizeBtn.setAttribute("aria-label", t("More"));
+  textSizeBtn.setAttribute("aria-haspopup", "menu");
+  textSizeBtn.setAttribute("aria-expanded", "false");
+  const textSizeSlot = createElement(
     doc,
     "div",
-    "llm-status-control llm-run-status-strip",
+    "llm-action-slot llm-text-size-slot",
   );
-  statusBar.setAttribute("aria-label", t("Run status"));
+  textSizeSlot.appendChild(textSizeBtn);
+
+  const statusBar = createElement(doc, "div", "llm-status-bar");
   const statusLine = createElement(doc, "div", "llm-status", {
     id: "llm-status",
-    textContent: hasItem ? "" : t("Select an item or open a PDF"),
+    textContent: hasItem
+      ? isGlobalMode
+        ? t("No active paper context. Type / to add papers.")
+        : t("Ready")
+      : t("Select an item or open a PDF"),
   });
-  // Keep idle status out of the composer footprint. Existing handlers update
-  // this node outside the builder, so observe it instead of using :has(),
-  // which the stylesheet avoids for older Gecko versions.
-  const syncStatusVisibility = () => {
-    const visible = hasItem && Boolean(statusLine.textContent?.trim());
-    statusBar.classList.toggle("llm-run-status-empty", !visible);
-    statusBar.dataset.state = visible ? "visible" : "empty";
-    if (visible) statusBar.removeAttribute("aria-hidden");
-    else statusBar.setAttribute("aria-hidden", "true");
-  };
-  syncStatusVisibility();
-  const mutationObserverConstructor =
-    doc.defaultView?.MutationObserver ||
-    (typeof MutationObserver === "function" ? MutationObserver : undefined);
-  if (mutationObserverConstructor) {
-    const statusObserver = new mutationObserverConstructor(
-      syncStatusVisibility,
-    );
-    statusObserver.observe(statusLine, {
-      attributes: true,
-      attributeFilter: ["class", "style"],
-      characterData: true,
-      childList: true,
-      subtree: true,
-    });
-  }
+  // A line cut short while an answer runs shows in full on hover.
+  statusLine.addEventListener("mouseenter", () => {
+    statusLine.title =
+      statusLine.scrollWidth > statusLine.clientWidth
+        ? statusLine.textContent || ""
+        : "";
+  });
   const footerControls = createElement(doc, "div", "llm-footer-controls");
   const permissionControl = createElement(
     doc,
@@ -1396,49 +1229,28 @@ function buildUI(body: Element, item?: Zotero.Item | null) {
   tokenUsage.dataset.summary = contextUsagePresentation.summary;
   tokenUsage.dataset.detail = contextUsagePresentation.detail;
   contextUsageControl.append(contextGauge, tokenUsage);
-  footerControls.append(permissionControl);
+  footerControls.append(permissionControl, contextUsageControl);
   const providerQuota = createElement(doc, "button", "llm-provider-quota", {
     id: "llm-provider-quota",
     type: "button",
   });
   providerQuota.style.display = "none";
   footerControls.append(providerQuota);
-  statusLine.setAttribute("role", "status");
-  statusLine.setAttribute("aria-live", "polite");
-  const statusToggle = createElement(doc, "button", "llm-status-toggle", {
-    id: "llm-status-toggle",
-    type: "button",
-    title: t("Status"),
-  });
-  statusToggle.setAttribute("aria-label", t("Status"));
-  statusToggle.setAttribute("aria-describedby", "llm-status");
-  statusToggle.addEventListener("keydown", (event: KeyboardEvent) => {
-    if (event.key === "Escape") statusToggle.blur();
-  });
-  statusBar.append(statusLine, statusToggle);
-  toolsBody.append(footerControls);
+  statusBar.append(statusLine, footerControls);
 
-  modelControls.append(modelDropdown, reasoningDropdown, contextUsageControl);
-  // Keep Add context in the same visible tray as Agent mode and selected
-  // context. Moving the existing node preserves its event-handler contract.
-  uploadSlot.dataset.contextGroup = "add";
-  contextPreviews.insertBefore(uploadSlot, selectedContextList);
-  actionsLeft.append(sourceShortcut);
-  for (const button of [selectTextBtn, screenshotBtn])
-    button.setAttribute("data-slash-base-item", "true");
-  slashList.append(selectTextBtn, screenshotBtn);
+  actionsLeft.append(uploadSlot, selectTextSlot, screenshotSlot, modelDropdown);
   // Hide PDF-reader-specific buttons in standalone library chat
   if (isStandaloneBody && isGlobalMode) {
-    selectTextBtn.style.display = "none";
-    screenshotBtn.style.display = "none";
+    selectTextSlot.style.display = "none";
+    screenshotSlot.style.display = "none";
   }
-  actionsRight.append(sendSlot);
-  actionsRow.append(actionsLeft, modelControls, actionsRight);
-  // Status needs the composer's width for useful error and recovery text;
-  // it must not compete with the model picker or the send/stop target.
-  composeArea.append(statusBar, actionsRow);
+  actionsRight.append(textSizeSlot, sendSlot);
+  actionsRow.append(actionsLeft, actionsRight);
+  composeArea.appendChild(actionsRow);
+  // The to-do list and the paper map, right above the chat box.
+  container.appendChild(createTaskProgressStrip(doc));
   container.appendChild(inputSection);
-
+  container.appendChild(statusBar);
   body.appendChild(container);
 }
 

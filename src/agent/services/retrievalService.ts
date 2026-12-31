@@ -1,15 +1,13 @@
-import { buildPaperRetrievalCandidates } from "../../services/paperContent/pdfContext";
+import {
+  buildPaperRetrievalCandidates,
+  sectionIdForIndex,
+} from "../../services/paperContent/pdfContext";
 import type { RetrievalExplanation } from "../../services/paperContent/types";
 import {
   resolveRetrievalQueryPlan,
   type RetrievalQueryPlan,
 } from "../../services/retrieval/retrievalQueryPlan";
-import {
-  callEmbeddings,
-  getResolvedEmbeddingConfig,
-  resolveSemanticSearchState,
-  type ChatParams,
-} from "../../utils/llmClient";
+import type { ChatParams } from "../../utils/llmClient";
 import { fnv1a32 } from "../../utils/fnv1a";
 import type { ProviderProtocol } from "../../utils/providerProtocol";
 import {
@@ -19,6 +17,7 @@ import {
 import type { PaperContextRef } from "../../shared/types";
 import { renderSectionLabel } from "../../shared/libraryChatEvidencePolicy";
 import { PdfService } from "./pdfService";
+import { retrievePerPaper } from "../../services/retrieval/paperRetriever";
 import type { ModelProfileOverride } from "../../modelCapabilities";
 
 type RetrievalResult = {
@@ -26,6 +25,8 @@ type RetrievalResult = {
   chunkIndex: number;
   sectionLabel?: string;
   sectionPath?: string;
+  /** The outline id of the chunk's section (`s<n>`), to open it next. */
+  sectionId?: string;
   chunkKind?: string;
   citationLabel: string;
   sourceLabel: string;
@@ -70,8 +71,8 @@ export function buildEvidenceCacheKey(params: {
   queryKey: string;
   perPaperTopK: number;
   sectionIds: readonly string[];
+  chunkIndexes?: readonly number[];
   source: Awaited<ReturnType<PdfService["ensurePaperContext"]>>;
-  embeddingKey: string;
   quotePolicy?: string;
 }): EvidenceCacheKey {
   const fingerprints = [
@@ -93,7 +94,9 @@ export function buildEvidenceCacheKey(params: {
     params.queryKey,
     params.perPaperTopK,
     [...params.sectionIds].sort(),
-    params.embeddingKey,
+    ...(params.chunkIndexes?.length
+      ? [[...params.chunkIndexes].sort((a, b) => a - b)]
+      : []),
     params.quotePolicy,
     fingerprints.length
       ? fingerprints
@@ -103,6 +106,47 @@ export function buildEvidenceCacheKey(params: {
           )}`
         : undefined,
   ]);
+}
+
+/**
+ * The call's passages from every paper's ranked candidates. Each paper keeps
+ * its best chunk first, so a paper with candidates is never cut by the call
+ * budget, which is therefore never smaller than the number of such papers;
+ * the remaining slots go to the best of the rest by score.
+ *
+ * Evidence mode gives every paper's rank-1 chunk the same score, so the fused
+ * score decides which paper's best chunk leads; the chunk index is only the
+ * last resort.
+ */
+function allocateEvidenceBudget(
+  results: RetrievalResult[],
+  topK: number,
+): RetrievalResult[] {
+  const ranked = results
+    .slice()
+    .sort(
+      (a, b) =>
+        b.score - a.score ||
+        b.hybridScore - a.hybridScore ||
+        a.chunkIndex - b.chunkIndex,
+    );
+  const paperKey = (result: RetrievalResult) =>
+    `${result.paperContext.libraryID || 0}:${result.paperContext.itemId}:${result.paperContext.contextItemId}`;
+  const seenPapers = new Set<string>();
+  const best = new Set<RetrievalResult>();
+  for (const result of ranked) {
+    const key = paperKey(result);
+    if (seenPapers.has(key)) continue;
+    seenPapers.add(key);
+    best.add(result);
+  }
+  const cap = Math.max(topK, best.size);
+  const kept = new Set(best);
+  for (const result of ranked) {
+    if (kept.size >= cap) break;
+    kept.add(result);
+  }
+  return ranked.filter((result) => kept.has(result));
 }
 
 export class RetrievalService {
@@ -133,6 +177,8 @@ export class RetrievalService {
     /** Restrict candidates to these section ids (`s<n>`) before ranking. */
     sectionIds?: string[];
     sectionIdsByPaper?: ReadonlyMap<number, readonly string[]>;
+    /** Also in scope per paper: these chunks (text with no section ids). */
+    chunkIndexesByPaper?: ReadonlyMap<number, readonly number[]>;
   }): Promise<RetrievalResult[]> {
     const papers = dedupePaperContexts(params.papers);
     if (!papers.length) return [];
@@ -177,114 +223,85 @@ export class RetrievalService {
     const queryCacheKey = JSON.stringify([
       queryPlan.originalQuery,
       queryPlan.variants,
-      queryPlan.semanticQuery,
       queryPlan.lexicalTerms,
       queryPlan.references,
     ]);
-    let embeddingsAvailable = false;
-    try {
-      // Honour an explicit "off": never spend a query-embedding call on a user
-      // who turned semantic search off.
-      embeddingsAvailable = resolveSemanticSearchState().enabled;
-    } catch {
-      embeddingsAvailable = false;
-    }
-    let embeddingKey = "off";
-    if (embeddingsAvailable) {
-      try {
-        embeddingKey = getResolvedEmbeddingConfig().cacheKey;
-      } catch {
-        embeddingsAvailable = false;
-      }
-    }
-    let queryEmbedding: Promise<number[] | undefined> | undefined;
-    const results: RetrievalResult[] = [];
-    for (const paperContext of papers) {
-      const sectionIds = [
+    const targets = papers.map((paperContext) => ({
+      paperContext,
+      pdfContext: pdfContexts.get(paperContext.contextItemId),
+      sectionIds: [
         ...(params.sectionIdsByPaper?.get(paperContext.contextItemId) ??
           params.sectionIds ??
           []),
-      ].filter(Boolean);
-      const pdfContext = pdfContexts.get(paperContext.contextItemId);
-      const cacheKey = buildEvidenceCacheKey({
-        paper: paperContext,
-        queryKey: queryCacheKey,
-        perPaperTopK,
-        sectionIds,
-        source: pdfContext,
-        embeddingKey,
-        quotePolicy: queryPlan.quoteAnchorPolicy,
-      });
-      const cached = this.evidenceCache.get(cacheKey);
-      if (cached) {
-        results.push(...cached);
-        continue;
-      }
-      // Shared across this read's papers, and never spent for a cache hit.
-      if (
-        !queryEmbedding &&
-        queryPlan.semanticQuery.trim() &&
-        embeddingsAvailable
-      ) {
-        queryEmbedding = callEmbeddings([queryPlan.semanticQuery])
-          .then((values) => values[0])
-          .catch(() => undefined);
-      }
-      const precomputedQueryEmbedding = await queryEmbedding;
-      const candidates = await this.candidateBuilder(
-        paperContext,
-        pdfContext,
-        params.question,
-        {
+      ].filter(Boolean),
+      chunkIndexes: [
+        ...(params.chunkIndexesByPaper?.get(paperContext.contextItemId) ?? []),
+      ],
+    }));
+    const results = await retrievePerPaper({
+      targets,
+      question: params.question,
+      cache: {
+        keyFor: (target) =>
+          buildEvidenceCacheKey({
+            paper: target.paperContext,
+            queryKey: queryCacheKey,
+            perPaperTopK,
+            sectionIds: target.sectionIds,
+            chunkIndexes: target.chunkIndexes,
+            source: target.pdfContext,
+            quotePolicy: queryPlan.quoteAnchorPolicy,
+          }),
+        get: (key) => this.evidenceCache.get(key),
+        set: (key, entries) => {
+          this.evidenceCache.set(key, entries);
+        },
+      },
+      builderArguments: ({ sectionIds, chunkIndexes }) => ({
+        apiOverrides: {
           apiBase: params.apiBase,
           apiKey: params.apiKey,
-          precomputedQueryEmbedding,
           queryPlan,
           ...(sectionIds.length ? { sectionIds } : {}),
+          ...(chunkIndexes.length ? { chunkIndexes } : {}),
         },
-        {
+        options: {
           topK: perPaperTopK,
           mode: "evidence",
-          precomputedQueryEmbedding,
           queryPlan,
           ...(sectionIds.length ? { sectionIds } : {}),
+          ...(chunkIndexes.length ? { chunkIndexes } : {}),
         },
-      );
-      const paperResults: RetrievalResult[] = candidates.map((candidate) => ({
-        paperContext,
-        chunkIndex: candidate.chunkIndex,
-        sectionLabel: renderSectionLabel(
-          candidate.sectionLabel,
-          candidate.enclosingSection,
-          candidate.title,
-        ),
-        sectionPath: candidate.sectionPath,
-        chunkKind: candidate.chunkKind,
-        citationLabel: formatPaperCitationLabel(paperContext),
-        sourceLabel: formatPaperSourceLabel(paperContext),
-        text: candidate.chunkText,
-        score: candidate.evidenceScore,
-        hybridScore: candidate.hybridScore,
-        sourceStart: candidate.sourceStart,
-        sourceEnd: candidate.sourceEnd,
-        sourceFingerprint: candidate.sourceFingerprint,
-        pageStart: candidate.pageStart,
-        pageEnd: candidate.pageEnd,
-        why: candidate.why,
-      }));
-      this.evidenceCache.set(cacheKey, paperResults);
-      results.push(...paperResults);
-    }
-    // Evidence mode gives every paper's rank-1 chunk the same score, so the
-    // fused score decides which paper's best chunk leads; the chunk index is
-    // only the last resort.
-    results.sort(
-      (a, b) =>
-        b.score - a.score ||
-        b.hybridScore - a.hybridScore ||
-        a.chunkIndex - b.chunkIndex,
-    );
-    return results.slice(0, topK);
+      }),
+      project: ({ paperContext }, candidates): RetrievalResult[] =>
+        candidates.map((candidate) => ({
+          paperContext,
+          chunkIndex: candidate.chunkIndex,
+          sectionLabel: renderSectionLabel(
+            candidate.sectionLabel,
+            candidate.enclosingSection,
+            candidate.title,
+          ),
+          sectionPath: candidate.sectionPath,
+          ...(candidate.sectionIndex !== undefined
+            ? { sectionId: sectionIdForIndex(candidate.sectionIndex) }
+            : {}),
+          chunkKind: candidate.chunkKind,
+          citationLabel: formatPaperCitationLabel(paperContext),
+          sourceLabel: formatPaperSourceLabel(paperContext),
+          text: candidate.chunkText,
+          score: candidate.evidenceScore,
+          hybridScore: candidate.hybridScore,
+          sourceStart: candidate.sourceStart,
+          sourceEnd: candidate.sourceEnd,
+          sourceFingerprint: candidate.sourceFingerprint,
+          pageStart: candidate.pageStart,
+          pageEnd: candidate.pageEnd,
+          why: candidate.why,
+        })),
+      candidateBuilder: this.candidateBuilder,
+    });
+    return allocateEvidenceBudget(results, topK);
   }
 
   clearEvidenceCache(): void {

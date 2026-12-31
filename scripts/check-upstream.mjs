@@ -1,9 +1,6 @@
-// Selective sync deliberately has no merge commit. Compare against the last
-// inspected upstream tip, not a merge base that includes already ported fixes.
 import { execFileSync } from "node:child_process";
 
 const upstream = "https://github.com/yilewang/llm-for-zotero.git";
-const checkpoint = "6a124469495c67b44759cdc14da7572588e2d59c";
 const git = (...args) =>
   execFileSync("git", args, {
     encoding: "utf8",
@@ -41,27 +38,15 @@ function checkUpstream() {
     throw new Error(
       "No upstream cache yet. Run npm run check:upstream once with network access.",
     );
-  if (git("merge-base", checkpoint, tip) !== checkpoint)
-    throw new Error(
-      "The upstream checkpoint is no longer an ancestor. Review upstream history before syncing.",
-    );
-
-  const range = checkpoint + ".." + tip;
+  const base = git("merge-base", "HEAD", tip);
+  const range = "HEAD.." + tip;
   const count = git("rev-list", "--count", range);
   console.log(
-    `Upstream main ${tip} · ${count} new commit(s) since selective review at ${checkpoint.slice(0, 8)}`,
+    `Upstream main ${tip} · ${count} unmerged commit(s) since ${base.slice(0, 8)}`,
   );
-  if (tip === checkpoint) {
-    console.log(
-      "Only new changes are counted. See docs/upstream-sync-20261227.md for the reviewed ports.",
-    );
-    return;
-  }
-  const base = git("merge-base", "HEAD", tip);
+  if (base === tip) return;
   const forkFiles = new Set(changedPaths(base, "HEAD"));
-  const overlap = changedPaths(checkpoint, tip).filter((path) =>
-    forkFiles.has(path),
-  );
+  const overlap = changedPaths(base, tip).filter((path) => forkFiles.has(path));
   console.log(git("log", "--oneline", "--reverse", range));
   console.log(`Changed on both sides (${overlap.length} files to review)`);
   for (const path of overlap) console.log("  " + path);

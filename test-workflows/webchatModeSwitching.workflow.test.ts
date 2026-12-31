@@ -127,7 +127,7 @@ describe("workflow: webchat mode switching", function () {
         "the model menu must stay usable inside webchat",
       );
       assert.isTrue(
-        entered.runtimeSystemToggles.some(
+        entered.runtimeMenuEntries.some(
           (toggle) => toggle.system === "codex" && toggle.visible,
         ),
         "the Codex toggle must stay visible inside webchat",
@@ -137,6 +137,28 @@ describe("workflow: webchat mode switching", function () {
         apiConversationKey,
         "webchat must anchor on its own hidden session row",
       );
+      const root = Zotero.getMainWindow().document.querySelector<HTMLElement>(
+        `[data-workflow-panel-id="${panel.panelId}"]`,
+      )!;
+      const button = root.querySelector<HTMLElement>("#llm-model-toggle")!;
+      const width = root.style.width;
+      try {
+        root.style.width = "220px";
+        for (let i = 0; i < 100 && button.dataset.labelMode !== "icon"; i++)
+          await Zotero.Promise.delay(25);
+        assert.equal(button.dataset.labelMode, "icon");
+        const gauge = button.querySelector<HTMLElement>(
+          ".llm-model-btn-gauge",
+        )!;
+        assert.isOk(gauge, "WebChat keeps the model gauge");
+        assert.include(
+          root.ownerDocument.defaultView!.getComputedStyle(gauge)!.maskImage,
+          "action-effort-gauge-auto.svg",
+        );
+        assert.equal(button.dataset.effortLabel, "");
+      } finally {
+        root.style.width = width;
+      }
       const webChatSessionKey = entered.conversationKey;
 
       let left = await api.selectPanelModelEntry(
@@ -272,7 +294,7 @@ describe("workflow: webchat mode switching", function () {
       assert.isTrue(entered.webChatMode);
       const webChatSessionKey = entered.conversationKey;
 
-      const codex = await api.clickPanelSystemToggle(panel.panelId, "codex");
+      const codex = await api.togglePanelRuntime(panel.panelId, "codex");
       assert.equal(codex.conversationSystem, "codex");
       assert.isFalse(codex.webChatMode);
       assert.equal(
@@ -281,7 +303,7 @@ describe("workflow: webchat mode switching", function () {
         "switching runtimes must restore an API entry so upstream cannot re-enter webchat",
       );
 
-      const upstream = await api.clickPanelSystemToggle(panel.panelId, "codex");
+      const upstream = await api.togglePanelRuntime(panel.panelId, "codex");
       assert.equal(upstream.conversationSystem, "upstream");
       assert.isFalse(
         upstream.webChatMode,

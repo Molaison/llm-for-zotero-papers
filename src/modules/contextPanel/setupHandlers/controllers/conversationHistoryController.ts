@@ -1,4 +1,8 @@
 import type { ConversationSystem } from "../../../../shared/types";
+import {
+  getRuntimeConversationSystemDescriptor,
+  isRuntimeConversationSystem,
+} from "../../../../core/conversations/conversationSystems";
 import { resolveContextAttachmentSupportFromMetadata } from "../../../../services/paperContent/contextAttachmentSupport";
 import { sanitizeText } from "../../../../utils/textSanitization";
 
@@ -6,6 +10,8 @@ export const GLOBAL_HISTORY_TITLE_MAX_LENGTH = 64;
 export const HISTORY_ROW_TITLE_MAX_LENGTH = 42;
 
 export type ConversationHistoryEntry = {
+  /** The runtime the chat belongs to; row actions use it, not the panel's. */
+  system: ConversationSystem;
   kind: "paper" | "global";
   sourceState: HistoryEntrySourceState;
   section: "paper" | "open";
@@ -28,6 +34,16 @@ export type ConversationHistoryEntry = {
 };
 
 export type HistoryEntrySourceState = "active" | "orphan";
+
+/**
+ * The small runtime name on a history row: "Codex" or "Claude".
+ * Rows of the built-in runtime (Agent) have no name.
+ */
+export function getHistoryRowRuntimeLabel(system: ConversationSystem): string {
+  return isRuntimeConversationSystem(system)
+    ? getRuntimeConversationSystemDescriptor(system).shortLabel
+    : "";
+}
 export type HistoryEntryLabelType = "paper" | "library" | "orphan";
 
 export type HistorySwitchTarget =
@@ -132,17 +148,27 @@ export function groupHistoryEntriesByDay<T extends { lastActivityAt: number }>(
   return groups;
 }
 
+// One formatter per synchronous batch of rows. A later batch still picks
+// up a change of system locale or time zone.
+let historyTimestampFormatter: Intl.DateTimeFormat | undefined;
+
 export function formatGlobalHistoryTimestamp(timestamp: number): string {
   try {
     const parsed = Number(timestamp);
     if (!Number.isFinite(parsed) || parsed <= 0) return "";
-    return new Intl.DateTimeFormat(undefined, {
-      year: "2-digit",
-      month: "numeric",
-      day: "numeric",
-      hour: "numeric",
-      minute: "2-digit",
-    }).format(new Date(parsed));
+    if (!historyTimestampFormatter) {
+      historyTimestampFormatter = new Intl.DateTimeFormat(undefined, {
+        year: "2-digit",
+        month: "numeric",
+        day: "numeric",
+        hour: "numeric",
+        minute: "2-digit",
+      });
+      void Promise.resolve().then(() => {
+        historyTimestampFormatter = undefined;
+      });
+    }
+    return historyTimestampFormatter.format(parsed);
   } catch (_err) {
     return "";
   }
@@ -165,8 +191,10 @@ export function normalizeConversationTitleSeed(
     : normalized;
 }
 
+/** A chat's title as history shows it: whole, with its spacing tidied. Each
+ * surface ends it with an ellipsis only where it runs out of room. */
 export function normalizeHistoryTitle(raw: unknown): string {
-  return normalizeConversationTitleSeed(raw, GLOBAL_HISTORY_TITLE_MAX_LENGTH);
+  return normalizeConversationTitleSeed(raw, Number.POSITIVE_INFINITY);
 }
 
 export function formatHistoryRowDisplayTitle(title: string): string {

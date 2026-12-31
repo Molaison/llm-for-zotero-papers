@@ -67,16 +67,6 @@ export function getReaderContextPanelForTab(
   return null;
 }
 
-export function isPanelInReaderContextForTab(
-  root: Element,
-  tabID: ReaderTabID,
-): boolean {
-  const readerPanel = getReaderContextPanelForTab(root.ownerDocument, tabID);
-  return Boolean(
-    readerPanel && (readerPanel === root || readerPanel.contains(root)),
-  );
-}
-
 function getPanelTarget(
   doc: Document,
   tabID: ReaderTabID,
@@ -93,35 +83,6 @@ function getPanelTarget(
     body: root.parentElement || root,
     root,
   };
-}
-
-function getStandalonePanelTarget(
-  body: Element,
-): ReaderPopupPanelTarget | null {
-  if (!body.isConnected) return null;
-  const root = (
-    body.matches?.("#llm-main") ? body : body.querySelector?.("#llm-main")
-  ) as HTMLDivElement | null;
-  if (!root || root.getAttribute("data-standalone") !== "true") return null;
-  return {
-    body: root.parentElement || root,
-    root,
-  };
-}
-
-/**
- * Resolve the one live chat panel owned by the standalone window.
- * Embedded reader placeholders remain panel-tracked while standalone chat is
- * open, so the explicit standalone marker is required for disambiguation.
- */
-export function resolveStandalonePopupPanelTarget(
-  panelBodies: Iterable<Element>,
-): ReaderPopupPanelTarget | null {
-  const matches = Array.from(panelBodies)
-    .map((body) => getStandalonePanelTarget(body))
-    .filter((target): target is ReaderPopupPanelTarget => Boolean(target));
-  const uniqueRoots = new Set(matches.map((target) => target.root));
-  return uniqueRoots.size === 1 ? matches[0] : null;
 }
 
 function dedupeDocuments(
@@ -142,7 +103,8 @@ function dedupeDocuments(
 
 /**
  * Resolve the exact LLM panel owned by the reader that raised a popup.
- * Known tab IDs never fall back to a merely visible or selected panel.
+ * Known tab IDs never fall back to a merely visible or selected panel, and
+ * the standalone chat window, which has no reader deck, is never a target.
  */
 export function resolveReaderPopupPanelTarget(
   input: ResolveReaderPopupPanelTargetInput,

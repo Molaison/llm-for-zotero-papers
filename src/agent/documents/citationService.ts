@@ -1,16 +1,47 @@
-import type { ZoteroGateway } from "../services/zoteroGateway";
+import type {
+  StructuredCitationItem,
+  ZoteroGateway,
+} from "../services/zoteroGateway";
 import type { ResearchEvidenceRecord } from "./coverageTypes";
 import type { ResearchScopeSnapshotItem } from "./coverageTypes";
-import type {
-  DocumentSpec,
-  FormattedCitationBundle,
-  PlanCitationCluster,
-  PlanCitationSource,
+import {
+  citationSourceKey,
+  isOutsideBibliographyEntry,
+  isOutsideCitationSource,
+  type BibliographyEntry,
+  type DocumentSpec,
+  type FormattedCitationBundle,
+  type OutsideCitationSource,
+  type OutsidePaperSnapshot,
+  type PlanCitationCluster,
+  type PlanCitationSource,
+  type ZoteroCitationSource,
 } from "./types";
 import { stripHandwrittenReferences } from "./draftValidation";
+import { outsidePaperUri } from "./outsidePaperCitations";
 import { ToolInputRejection } from "../tools/execution/failure";
+import {
+  isQuoteTokenId,
+  quoteTokenPattern,
+  quoteTokenSource,
+} from "../../services/quotes/quoteTokenIds";
+import { collapseWhitespace } from "../../core/values";
 
-const CITATION_TOKEN = /\[\[cite:([A-Za-z0-9._:-]+)\]\]/g;
+const CITATION_TOKEN = quoteTokenPattern("cite");
+/** One `[[cite:ID]]` token, without a capture group. */
+const CITATION_TOKEN_SOURCE = quoteTokenSource("cite", { capture: false });
+const WHOLE_CITATION_TOKEN = new RegExp(`^${CITATION_TOKEN_SOURCE}$`);
+const PARENTHETICAL_CITATION = new RegExp(
+  `\\(([^()\\r\\n]*${CITATION_TOKEN_SOURCE}[^()\\r\\n]*)\\)`,
+  "g",
+);
+const PARENTHETICAL_CITATION_SLOT = new RegExp(
+  `^(.*?)\\s*${quoteTokenSource("cite")}$`,
+);
+const CITATION_TOKEN_RUN = new RegExp(
+  `(\\([^()\\r\\n]*\\)[\\t ]*)?(${CITATION_TOKEN_SOURCE}(?:[\\t ]*${CITATION_TOKEN_SOURCE})*)`,
+  "g",
+);
 
 export type DocumentCitationEvidence = Pick<
   ResearchEvidenceRecord,
@@ -31,14 +62,10 @@ export type DocumentCitationEvidence = Pick<
       }>;
 };
 
-export type DocumentCitationCorpusItem = Pick<
-  ResearchScopeSnapshotItem,
-  "libraryID" | "itemKey"
->;
-
-function sourceKey(source: Pick<PlanCitationSource, "libraryID" | "itemKey">) {
-  return `${source.libraryID}:${source.itemKey}`;
-}
+/** A citable source: a Zotero item, or an outside paper the run recorded. */
+export type DocumentCitationCorpusItem =
+  | Pick<ResearchScopeSnapshotItem, "libraryID" | "itemKey">
+  | Pick<OutsideCitationSource, "kind" | "paperId">;
 
 function itemByLibraryAndKey(
   libraryID: number,
@@ -65,7 +92,24 @@ export function buildZoteroItemUri(libraryID: number, itemKey: string): string {
   return `zotero://select/${libraryPath(libraryID)}/items/${itemKey}`;
 }
 
-export function buildPlanCitationSourceUri(source: PlanCitationSource): string {
+/**
+ * The link a cited source opens: a Zotero item or PDF page, or an outside
+ * paper's DOI or page, read from the document's outside-paper snapshots.
+ */
+export function buildPlanCitationSourceUri(
+  source: PlanCitationSource,
+  outsidePapers: readonly OutsidePaperSnapshot[] = [],
+): string {
+  if (isOutsideCitationSource(source)) {
+    const paper = outsidePapers.find(
+      (entry) => entry.paperId === source.paperId,
+    );
+    const uri = paper && outsidePaperUri(paper);
+    if (!uri) {
+      throw new Error(`Outside paper ${source.paperId} has no citation link`);
+    }
+    return uri;
+  }
   if (source.locator) {
     return `zotero://open-pdf/${libraryPath(source.libraryID)}/items/${source.locator.attachmentItemKey}?page=${source.locator.pageIndex + 1}`;
   }
@@ -76,17 +120,14 @@ function escapeMarkdownLabel(value: string): string {
   return value.replace(/\\/g, "\\\\").replace(/(\[|\])/g, "\\$1");
 }
 
-function normalizeOutput(value: string): string {
-  return value.replace(/\s+/g, " ").trim();
-}
-
 function numberedCitationSources(
   cluster: FormattedCitationBundle["clusters"][number],
+  outsidePapers: readonly OutsidePaperSnapshot[] = [],
 ): string {
   return cluster.sources
     .map(
       (source, index) =>
-        `[${index + 1}](${buildPlanCitationSourceUri(source)})`,
+        `[${index + 1}](${buildPlanCitationSourceUri(source, outsidePapers)})`,
     )
     .join(" ");
 }
@@ -94,7 +135,10 @@ function numberedCitationSources(
 /** Bind author-year group labels by CSL identity, never by input/source order. */
 function linkedCitationGroups(
   gateway: ZoteroGateway,
-  bundle: Pick<FormattedCitationBundle, "clusters" | "style" | "locale">,
+  bundle: Pick<
+    FormattedCitationBundle,
+    "clusters" | "style" | "locale" | "outsidePapers"
+  >,
 ): Map<string, string> {
   const groups = bundle.clusters.filter(
     (cluster) =>
@@ -102,33 +146,59 @@ function linkedCitationGroups(
   );
   const result = new Map<string, string>();
   if (!groups.length) return result;
+  const outsidePapers = bundle.outsidePapers || [];
   const inputs = groups.flatMap((cluster, groupIndex) =>
-    cluster.sources.map((source, sourceIndex) => ({
-      citationId: `source-${groupIndex}-${sourceIndex}`,
-      source,
-      group: cluster.citationId,
-      item: itemByLibraryAndKey(source.libraryID, source.itemKey),
-    })),
+    cluster.sources.map((source, sourceIndex) => {
+      let item: StructuredCitationItem | null = null;
+      if (isOutsideCitationSource(source)) {
+        const paper = outsidePapers.find(
+          (entry) => entry.paperId === source.paperId,
+        );
+        if (paper) item = { outsideId: paper.csl.id };
+      } else {
+        const zoteroItem = itemByLibraryAndKey(
+          source.libraryID,
+          source.itemKey,
+        );
+        if (zoteroItem)
+          item = {
+            itemId: Number(zoteroItem.id),
+            pageIndex: source.locator?.pageIndex,
+          };
+      }
+      return {
+        citationId: `source-${groupIndex}-${sourceIndex}`,
+        source,
+        group: cluster.citationId,
+        item,
+      };
+    }),
   );
   // Missing sources or unavailable styles leave the original exact links intact.
   if (inputs.some((input) => !input.item)) return result;
+  const outsideItems = outsidePapers
+    .filter((paper) =>
+      inputs.some(
+        (input) =>
+          input.item &&
+          "outsideId" in input.item &&
+          input.item.outsideId === paper.csl.id,
+      ),
+    )
+    .map((paper) => paper.csl);
   const formatted = gateway.formatStructuredCitations({
     clusters: inputs.map((input) => ({
       citationId: input.citationId,
-      items: [
-        {
-          itemId: Number(input.item!.id),
-          pageIndex: input.source.locator?.pageIndex,
-        },
-      ],
+      items: [input.item!],
     })),
+    ...(outsideItems.length ? { outsideItems } : {}),
     styleId: bundle.style.id,
     locale: bundle.locale,
   });
   const labels = new Map(
     formatted.clusters.map((cluster) => [
       cluster.citationId,
-      normalizeOutput(cluster.text).replace(/^\(|\)$/g, ""),
+      collapseWhitespace(cluster.text).replace(/^\(|\)$/g, ""),
     ]),
   );
   for (const cluster of groups) {
@@ -148,7 +218,7 @@ function linkedCitationGroups(
       continue;
     result.set(
       cluster.citationId,
-      `(${parts.map((part) => `[${escapeMarkdownLabel(part)}](${buildPlanCitationSourceUri(byLabel.get(part)!)})`).join("; ")})`,
+      `(${parts.map((part) => `[${escapeMarkdownLabel(part)}](${buildPlanCitationSourceUri(byLabel.get(part)!, outsidePapers)})`).join("; ")})`,
     );
   }
   return result;
@@ -160,13 +230,21 @@ export function bindDocumentCitationGroupsForDisplay(params: {
   bundle: FormattedCitationBundle;
   gateway: ZoteroGateway;
 }): string {
-  const candidates = params.bundle.clusters.filter(
-    (cluster) =>
-      cluster.sources.length > 1 &&
-      params.markdown.includes(
-        `${cluster.text} ${numberedCitationSources(cluster)}`,
-      ),
-  );
+  const outsidePapers = params.bundle.outsidePapers || [];
+  const numbered = (cluster: FormattedCitationBundle["clusters"][number]) => {
+    try {
+      return numberedCitationSources(cluster, outsidePapers);
+    } catch {
+      // A source without a link was never written as numbered links.
+      return null;
+    }
+  };
+  const candidates = params.bundle.clusters.filter((cluster) => {
+    const links = cluster.sources.length > 1 && numbered(cluster);
+    return (
+      Boolean(links) && params.markdown.includes(`${cluster.text} ${links}`)
+    );
+  });
   if (!candidates.length) return params.markdown;
   const links = linkedCitationGroups(params.gateway, {
     ...params.bundle,
@@ -177,14 +255,14 @@ export function bindDocumentCitationGroupsForDisplay(params: {
     const linked = links.get(cluster.citationId);
     if (linked)
       markdown = markdown
-        .split(`${cluster.text} ${numberedCitationSources(cluster)}`)
+        .split(`${cluster.text} ${numbered(cluster)}`)
         .join(linked);
   }
   return markdown;
 }
 
 function validateLocator(params: {
-  source: PlanCitationSource;
+  source: ZoteroCitationSource;
   evidence: readonly DocumentCitationEvidence[];
 }): void {
   if (!params.source.locator) return;
@@ -221,7 +299,9 @@ export function bindCitationEvidenceRefs(
   return clusters.map((cluster) => ({
     ...cluster,
     sources: cluster.sources.map((source) => {
-      if (source.evidenceRefs.length) return source;
+      // An outside paper has no Zotero evidence records to bind.
+      if (isOutsideCitationSource(source) || source.evidenceRefs.length)
+        return source;
       const evidenceRefs = evidence
         .filter(
           (record) =>
@@ -246,8 +326,6 @@ export function bindCitationEvidenceRefs(
   }));
 }
 
-const CITATION_ID = /^[A-Za-z0-9._:-]+$/;
-
 /**
  * Split each `[[cite:A,B,C]]` token into adjacent single tokens
  * `[[cite:A]][[cite:B]][[cite:C]]`, the form consecutive citations take: the
@@ -261,11 +339,32 @@ function splitCommaJoinedTokens(markdown: string, repairs: string[]): string {
     const ids = String(body)
       .split(",")
       .map((id) => id.trim());
-    if (!ids.every((id) => CITATION_ID.test(id))) return token;
+    if (!ids.every(isQuoteTokenId)) return token;
     repairs.push(`split comma-joined citation token ${token}`);
     return ids.map((id) => `[[cite:${id}]]`).join("");
   });
 }
+
+/** A Zotero source's whole identity: its item, evidence and locator. */
+function carriedSourceIdentity(source: ZoteroCitationSource): string {
+  return JSON.stringify([
+    source.libraryID,
+    source.itemKey,
+    [...source.evidenceRefs],
+    source.locator
+      ? [
+          source.locator.attachmentItemKey,
+          source.locator.pageIndex,
+          source.locator.sourceFingerprint,
+        ]
+      : null,
+  ]);
+}
+
+/** A cluster's cited work before outside papers have CSL ids. */
+type ResolvedCitationItem =
+  | { itemId: number; pageIndex?: number }
+  | { paperId: string };
 
 export async function formatDocumentCitations(params: {
   gateway: ZoteroGateway;
@@ -275,6 +374,18 @@ export async function formatDocumentCitations(params: {
   evidence: readonly DocumentCitationEvidence[];
   spec: DocumentSpec;
   requireEvidence?: boolean;
+  /**
+   * The outside papers the clusters may cite, by paperId. Each one a used
+   * cluster cites is formatted from its CSL item and kept in the bundle.
+   */
+  outsidePapers?: readonly OutsidePaperSnapshot[];
+  /**
+   * Zotero sources a stored document cited, carried unchanged into a new
+   * version of it. Their evidence references and page locators were checked
+   * when that document was published, against evidence the current run no
+   * longer holds, so an identical source is not checked again.
+   */
+  carriedSources?: readonly ZoteroCitationSource[];
 }): Promise<{
   visibleMarkdown: string;
   citationBundle: FormattedCitationBundle;
@@ -286,7 +397,10 @@ export async function formatDocumentCitations(params: {
     stripHandwrittenReferences(params.draftMarkdown),
     repairs,
   );
-  const corpusKeys = new Set(params.corpus.map(sourceKey));
+  const corpusKeys = new Set(params.corpus.map(citationSourceKey));
+  const carriedSources = new Set(
+    (params.carriedSources || []).map(carriedSourceIdentity),
+  );
   const evidenceByRef = new Map(
     params.evidence.map((record) => [record.evidenceRef, record]),
   );
@@ -306,25 +420,33 @@ export async function formatDocumentCitations(params: {
         `Citation ${cluster.citationId} has no sources`,
       );
     }
-    const sourceKeys = cluster.sources.map(sourceKey);
+    const sourceKeys = cluster.sources.map(citationSourceKey);
     if (new Set(sourceKeys).size !== sourceKeys.length) {
       throw new ToolInputRejection(
         `Citation ${cluster.citationId} contains duplicate sources`,
       );
     }
     clustersById.set(cluster.citationId, cluster);
-    const items = cluster.sources.map((source) => {
-      if (!corpusKeys.has(sourceKey(source))) {
+    const items = cluster.sources.flatMap((source): ResolvedCitationItem[] => {
+      if (!corpusKeys.has(citationSourceKey(source))) {
         throw new ToolInputRejection(
           `Citation ${cluster.citationId} references an item outside the approved corpus`,
         );
       }
-      if (params.requireEvidence !== false && !source.evidenceRefs.length) {
+      // An outside paper is in the corpus because the run recorded it; it has
+      // no Zotero evidence records, locator or item to check.
+      if (isOutsideCitationSource(source)) return [{ paperId: source.paperId }];
+      const carried = carriedSources.has(carriedSourceIdentity(source));
+      if (
+        !carried &&
+        params.requireEvidence !== false &&
+        !source.evidenceRefs.length
+      ) {
         throw new ToolInputRejection(
           `Citation ${cluster.citationId} requires at least one evidence reference`,
         );
       }
-      for (const evidenceRef of source.evidenceRefs) {
+      for (const evidenceRef of carried ? [] : source.evidenceRefs) {
         const evidence = evidenceByRef.get(evidenceRef);
         if (
           !evidence ||
@@ -338,7 +460,7 @@ export async function formatDocumentCitations(params: {
           );
         }
       }
-      if (params.requireEvidence !== false || source.locator) {
+      if (!carried && (params.requireEvidence !== false || source.locator)) {
         validateLocator({ source, evidence: params.evidence });
       }
       const item = itemByLibraryAndKey(source.libraryID, source.itemKey);
@@ -347,10 +469,12 @@ export async function formatDocumentCitations(params: {
           `Citation ${cluster.citationId} does not resolve to a citable Zotero item`,
         );
       }
-      return {
-        itemId: Number(item.id),
-        pageIndex: source.locator?.pageIndex,
-      };
+      return [
+        {
+          itemId: Number(item.id),
+          pageIndex: source.locator?.pageIndex,
+        },
+      ];
     });
     return { citationId: cluster.citationId, items };
   });
@@ -369,7 +493,7 @@ export async function formatDocumentCitations(params: {
   // A token the strict form does not match would otherwise ship as literal
   // text while its clusters are dropped as unused.
   for (const [token] of draftMarkdown.matchAll(/\[\[cite:[^\]]*\]\]/g)) {
-    if (!/^\[\[cite:[A-Za-z0-9._:-]+\]\]$/.test(token)) {
+    if (!WHOLE_CITATION_TOKEN.test(token)) {
       throw new ToolInputRejection(
         `Document contains malformed citation token ${token}; use one [[cite:ID]] token per citation`,
       );
@@ -392,6 +516,36 @@ export async function formatDocumentCitations(params: {
   );
   const resolved = allResolved.filter((cluster) =>
     clustersById.has(cluster.citationId),
+  );
+  // The outside papers the used clusters cite, numbered ext-1, ext-2, ... in
+  // the order the clusters first cite them.
+  const outsidePapers: OutsidePaperSnapshot[] = [];
+  for (const cluster of clusters) {
+    for (const source of cluster.sources) {
+      if (
+        !isOutsideCitationSource(source) ||
+        outsidePapers.some((paper) => paper.paperId === source.paperId)
+      )
+        continue;
+      const paper = params.outsidePapers?.find(
+        (entry) => entry.paperId === source.paperId,
+      );
+      if (!paper) {
+        throw new ToolInputRejection(
+          `Citation ${cluster.citationId} cites outside paper ${source.paperId}, which has no record to format it from`,
+        );
+      }
+      if (!outsidePaperUri(paper)) {
+        throw new ToolInputRejection(
+          `Citation ${cluster.citationId} cites outside paper ${source.paperId}, which has no DOI or page to link to`,
+        );
+      }
+      const csl = { ...paper.csl, id: `ext-${outsidePapers.length + 1}` };
+      outsidePapers.push({ ...paper, csl });
+    }
+  }
+  const cslIdByPaperId = new Map(
+    outsidePapers.map((paper) => [paper.paperId, paper.csl.id]),
   );
   if (!clusters.length) {
     if (params.spec.requiresReferences) {
@@ -418,20 +572,32 @@ export async function formatDocumentCitations(params: {
   // existing initialization promise, including any bundled style update.
   await Zotero.Styles?.init?.();
   const formatted = params.gateway.formatStructuredCitations({
-    clusters: resolved,
+    clusters: resolved.map((cluster) => ({
+      citationId: cluster.citationId,
+      items: cluster.items.map(
+        (item): StructuredCitationItem =>
+          "paperId" in item
+            ? { outsideId: cslIdByPaperId.get(item.paperId)! }
+            : item,
+      ),
+    })),
+    ...(outsidePapers.length
+      ? { outsideItems: outsidePapers.map((paper) => paper.csl) }
+      : {}),
     styleId: params.spec.citationStyle.styleId,
     locale: params.spec.citationStyle.locale,
   });
-  const sourceByItemId = new Map<number, PlanCitationSource>();
+  const sourceByItemId = new Map<number, ZoteroCitationSource>();
   for (const cluster of clusters) {
     for (const source of cluster.sources) {
+      if (isOutsideCitationSource(source)) continue;
       const item = itemByLibraryAndKey(source.libraryID, source.itemKey);
       if (item) sourceByItemId.set(Number(item.id), source);
     }
   }
   const formattedClusters = formatted.clusters.map((cluster) => ({
     citationId: cluster.citationId,
-    text: normalizeOutput(cluster.text),
+    text: collapseWhitespace(cluster.text),
     html: cluster.html,
     sources: clustersById.get(cluster.citationId)!.sources,
   }));
@@ -445,6 +611,7 @@ export async function formatDocumentCitations(params: {
       title: params.spec.citationStyle.styleTitle,
     },
     locale: params.spec.citationStyle.locale,
+    outsidePapers,
   });
   const renderCluster = (
     cluster: FormattedCitationBundle["clusters"][number],
@@ -453,22 +620,20 @@ export async function formatDocumentCitations(params: {
     if (cluster.sources.length !== 1) {
       const linked = groupLinks.get(cluster.citationId);
       if (linked) return label === cluster.text ? linked : linked.slice(1, -1);
-      return `${label} ${numberedCitationSources(cluster)}`;
+      return `${label} ${numberedCitationSources(cluster, outsidePapers)}`;
     }
-    return `[${escapeMarkdownLabel(label)}](${buildPlanCitationSourceUri(cluster.sources[0])})`;
+    return `[${escapeMarkdownLabel(label)}](${buildPlanCitationSourceUri(cluster.sources[0], outsidePapers)})`;
   };
   // Tokens inside a parenthetical reference can stand in for the year in
   // model-authored text, e.g. (Alpha [[cite:a]]; Beta [[cite:b]]). Bind the
   // whole reference only when every literal label exactly matches its CSL
   // author or full label. Unrelated parenthetical prose is left untouched.
   const boundParentheses = draftMarkdown.replace(
-    /\(([^()\r\n]*\[\[cite:[A-Za-z0-9._:-]+\]\][^()\r\n]*)\)/g,
+    PARENTHETICAL_CITATION,
     (original, body: string) => {
       const rendered: string[] = [];
       for (const part of body.split(/;\s*/)) {
-        const slot = part
-          .trim()
-          .match(/^(.*?)\s*\[\[cite:([A-Za-z0-9._:-]+)\]\]$/);
+        const slot = part.trim().match(PARENTHETICAL_CITATION_SLOT);
         const cluster = slot && clusterById.get(slot[2]);
         if (!slot || !cluster || !/^\([^()]+\)$/.test(cluster.text))
           return original;
@@ -481,7 +646,7 @@ export async function formatDocumentCitations(params: {
     },
   );
   let visibleMarkdown = boundParentheses.replace(
-    /(\([^()\r\n]*\)[\t ]*)?(\[\[cite:[A-Za-z0-9._:-]+\]\](?:[\t ]*\[\[cite:[A-Za-z0-9._:-]+\]\])*)/g,
+    CITATION_TOKEN_RUN,
     (_token, literalLabel: string | undefined, tokens: string) => {
       const group = [...tokens.matchAll(CITATION_TOKEN)].map((match) => {
         const cluster = clusterById.get(match[1]);
@@ -520,25 +685,51 @@ export async function formatDocumentCitations(params: {
     throw new Error("Internal citation tokens remain after serialization");
   }
   CITATION_TOKEN.lastIndex = 0;
-  const bibliographyEntries = formatted.bibliographyEntries.map((entry) => {
-    const source = sourceByItemId.get(entry.itemId);
-    if (!source) {
-      throw new Error(
-        "A bibliography entry could not be paired with its Zotero item",
-      );
-    }
-    return {
-      libraryID: source.libraryID,
-      itemKey: source.itemKey,
-      text: normalizeOutput(entry.text),
-      html: entry.html,
-    };
-  });
+  const bibliographyEntries = formatted.bibliographyEntries.map(
+    (entry): BibliographyEntry => {
+      if ("outsideId" in entry) {
+        const paper = outsidePapers.find(
+          (candidate) => candidate.csl.id === entry.outsideId,
+        );
+        if (!paper) {
+          throw new Error(
+            "A bibliography entry could not be paired with its outside paper",
+          );
+        }
+        return {
+          paperId: paper.paperId,
+          text: collapseWhitespace(entry.text),
+          html: entry.html,
+        };
+      }
+      const source = sourceByItemId.get(entry.itemId);
+      if (!source) {
+        throw new Error(
+          "A bibliography entry could not be paired with its Zotero item",
+        );
+      }
+      return {
+        libraryID: source.libraryID,
+        itemKey: source.itemKey,
+        text: collapseWhitespace(entry.text),
+        html: entry.html,
+      };
+    },
+  );
   if (params.spec.requiresReferences) {
+    // One list in the style's order: a Zotero entry selects its item, an
+    // outside entry opens its DOI or page.
     const references = bibliographyEntries
       .map(
         (entry) =>
-          `- [${escapeMarkdownLabel(entry.text)}](${buildZoteroItemUri(entry.libraryID, entry.itemKey)})`,
+          `- [${escapeMarkdownLabel(entry.text)}](${
+            isOutsideBibliographyEntry(entry)
+              ? buildPlanCitationSourceUri(
+                  { kind: "outside", paperId: entry.paperId, evidenceRefs: [] },
+                  outsidePapers,
+                )
+              : buildZoteroItemUri(entry.libraryID, entry.itemKey)
+          })`,
       )
       .join("\n");
     visibleMarkdown = `${visibleMarkdown.trimEnd()}\n\n## References\n\n${references}\n`;
@@ -550,10 +741,8 @@ export async function formatDocumentCitations(params: {
       bibliographyEntries,
       style: { id: formatted.styleId, title: formatted.styleTitle },
       locale: formatted.locale,
+      ...(outsidePapers.length ? { outsidePapers } : {}),
     },
     repairs,
   };
 }
-
-/** Compatibility alias for the original Plan-only API. */
-export const formatPlanDocumentCitations = formatDocumentCitations;

@@ -15,7 +15,7 @@ import {
   worstAgentActionVerification,
   type AgentActionVerification,
 } from "../../../agent/contracts/actionVerificationLabels";
-import { operationLabel } from "../../../agent/contracts/operationCatalog";
+import { receiptOperationLabel } from "../../../agent/contracts/operationCatalog";
 import { operationVerb } from "./actionCardVocabulary";
 import { noteChangeCardHeader } from "./noteChangeCard";
 
@@ -25,7 +25,6 @@ import { noteChangeCardHeader } from "./noteChangeCard";
 export type {
   ActionCardTarget,
   ActionCardObject,
-  ActionCardEffect,
   ActionCardEntry,
 } from "../../../agent/types";
 
@@ -305,11 +304,18 @@ function objectsOf(
     op === "file_write" ||
     op === "rename_attachment" ||
     op === "relink_attachment" ||
-    op === "import_local_files"
+    op === "import_local_files" ||
+    op === "attach_file"
   ) {
-    const path = p.newPath || p.newName;
+    const path = p.newPath || p.newName || p.filePath;
     return path ? [{ kind: "file", label: path, path }] : [];
   }
+  // The page a web-page attach fetched, and the lookup Find Available PDF
+  // ran: both reach the network.
+  if (op === "attach_url")
+    return p.url ? [{ kind: "field", label: p.url }] : [];
+  if (op === "find_pdf")
+    return [{ kind: "field", label: "Find Available PDF (online)" }];
   if (op === "command_execute" || op === "zotero_script_execute")
     return p.expectedText ? [{ kind: "command", label: p.expectedText }] : [];
   if (op === "update_metadata")
@@ -409,7 +415,7 @@ export function buildAgentActionSummaryCard(
       receiptId: receipt.id,
       operation: receipt.operation,
       verb: operationVerb(receipt.operation),
-      label: operationLabel(receipt.operation),
+      label: receiptOperationLabel(receipt),
       objects: objectsOf(receipt, resolvers, targets),
       ...(commands.has(receipt.id)
         ? { command: commands.get(receipt.id) }

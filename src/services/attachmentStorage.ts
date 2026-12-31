@@ -1,61 +1,22 @@
 import { appLogger } from "../core/logging";
 import {
+  ensureDirFromParent,
+  getIOUtils,
+  getOSFile,
+  pathExists,
+} from "../utils/geckoFs";
+import {
   fileUrlToPath,
   getLocalParentPath,
   joinLocalPath,
   toFileUrl,
 } from "../utils/localPath";
-import { isConversationKeyRetiredInMemory } from "../shared/conversationKeyLedger";
-import {
-  areConversationWritesFrozen,
-  withConversationWriteLock,
-} from "../shared/conversationWriteFence";
+import { CONVERSATION_CATALOG_TABLES } from "../shared/conversationStore/storeTables";
+import { withConversationWriteLock } from "../shared/conversationWriteFence";
 
 export const CHAT_ATTACHMENTS_DIR_NAME = "chat-attachments";
 
 export const ATTACHMENT_BLOBS_TABLE = "llm_for_zotero_attachment_blobs";
-
-type IOUtilsLike = {
-  exists?: (path: string) => Promise<boolean>;
-  read?: (path: string) => Promise<Uint8Array | ArrayBuffer>;
-  makeDirectory?: (
-    path: string,
-    options?: { createAncestors?: boolean; ignoreExisting?: boolean },
-  ) => Promise<void>;
-  write?: (path: string, data: Uint8Array) => Promise<unknown>;
-  copy?: (sourcePath: string, destPath: string) => Promise<void>;
-  remove?: (
-    path: string,
-    options?: { recursive?: boolean; ignoreAbsent?: boolean },
-  ) => Promise<void>;
-};
-
-type OSFileLike = {
-  exists?: (path: string) => Promise<boolean>;
-  read?: (path: string) => Promise<Uint8Array | ArrayBuffer>;
-  makeDir?: (
-    path: string,
-    options?: { from?: string; ignoreExisting?: boolean },
-  ) => Promise<void>;
-  writeAtomic?: (path: string, data: Uint8Array) => Promise<void>;
-  copy?: (sourcePath: string, destPath: string) => Promise<void>;
-  remove?: (
-    path: string,
-    options?: { ignoreAbsent?: boolean },
-  ) => Promise<void>;
-  removeDir?: (
-    path: string,
-    options?: { ignoreAbsent?: boolean; ignorePermissions?: boolean },
-  ) => Promise<void>;
-};
-
-function getIOUtils(): IOUtilsLike | undefined {
-  return (globalThis as unknown as { IOUtils?: IOUtilsLike }).IOUtils;
-}
-
-function getOSFile(): OSFileLike | undefined {
-  return (globalThis as { OS?: { File?: OSFileLike } }).OS?.File;
-}
 
 function sanitizeFileName(name: string): string {
   const trimmed = (name || "").trim() || "attachment";
@@ -66,18 +27,6 @@ function sanitizeFileName(name: string): string {
   }).join("");
   const sanitized = withoutControlChars.replace(/\s+/g, " ").trim();
   return sanitized || "attachment";
-}
-
-function splitFileName(name: string): { stem: string; ext: string } {
-  const safe = sanitizeFileName(name);
-  const index = safe.lastIndexOf(".");
-  if (index <= 0 || index === safe.length - 1) {
-    return { stem: safe, ext: "" };
-  }
-  return {
-    stem: safe.slice(0, index),
-    ext: safe.slice(index),
-  };
 }
 
 function getBaseWritableDir(): string {
@@ -108,43 +57,9 @@ export function getChatAttachmentsRootDir(): string {
 }
 
 async function ensureDir(path: string): Promise<void> {
-  const io = getIOUtils();
-  if (io?.makeDirectory) {
-    await io.makeDirectory(path, {
-      createAncestors: true,
-      ignoreExisting: true,
-    });
-    return;
+  if (!(await ensureDirFromParent(path))) {
+    throw new Error("No directory creation API available");
   }
-  const osFile = getOSFile();
-  if (osFile?.makeDir) {
-    await osFile.makeDir(path, {
-      from: getLocalParentPath(path),
-      ignoreExisting: true,
-    });
-    return;
-  }
-  throw new Error("No directory creation API available");
-}
-
-async function pathExists(path: string): Promise<boolean> {
-  const io = getIOUtils();
-  if (io?.exists) {
-    try {
-      return Boolean(await io.exists(path));
-    } catch (_err) {
-      return false;
-    }
-  }
-  const osFile = getOSFile();
-  if (osFile?.exists) {
-    try {
-      return Boolean(await osFile.exists(path));
-    } catch (_err) {
-      return false;
-    }
-  }
-  return false;
 }
 
 /**
@@ -234,14 +149,14 @@ function bytesToHex(bytes: Uint8Array): string {
     .join("");
 }
 
-function bytesToArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+export function bytesToArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   return bytes.buffer.slice(
     bytes.byteOffset,
     bytes.byteOffset + bytes.byteLength,
   ) as ArrayBuffer;
 }
 
-async function computeSHA256Hex(bytes: Uint8Array): Promise<string> {
+export async function computeSHA256Hex(bytes: Uint8Array): Promise<string> {
   const subtle = globalThis.crypto?.subtle;
   if (!subtle?.digest) {
     throw new Error("WebCrypto subtle.digest unavailable");
@@ -298,26 +213,6 @@ async function removePath(path: string, recursive: boolean): Promise<void> {
   }
 }
 
-async function reserveUniquePath(
-  dirPath: string,
-  fileName: string,
-): Promise<string> {
-  const { stem, ext } = splitFileName(fileName);
-  const safeStem = stem.slice(0, 120) || "attachment";
-  let attempt = 0;
-  while (attempt < 500) {
-    const suffix = attempt === 0 ? "" : `-${attempt + 1}`;
-    const candidate = `${safeStem}${suffix}${ext}`;
-    const candidatePath = joinLocalPath(dirPath, candidate);
-    if (!(await pathExists(candidatePath))) {
-      return candidatePath;
-    }
-    attempt += 1;
-  }
-  const fallback = `${safeStem}-${Date.now()}${ext}`;
-  return joinLocalPath(dirPath, fallback);
-}
-
 let blobTableInitTask: Promise<void> | null = null;
 async function ensureBlobTable(): Promise<void> {
   if (!blobTableInitTask) {
@@ -344,20 +239,6 @@ function normalizeHash(value: unknown): string | null {
 function getConversationDir(conversationKey: number): string {
   const root = getChatAttachmentsRootDir();
   return joinLocalPath(root, "chats", String(conversationKey));
-}
-
-function getConversationAttachmentPath(
-  conversationKey: number,
-  fileName: string,
-): string {
-  const dirPath = getConversationDir(conversationKey);
-  const safeName = sanitizeFileName(fileName);
-  return joinLocalPath(dirPath, safeName);
-}
-
-function getNoteDir(noteId: number): string {
-  const root = getChatAttachmentsRootDir();
-  return joinLocalPath(root, "notes", String(noteId));
 }
 
 function getBlobDir(contentHash: string): string {
@@ -433,6 +314,145 @@ export async function persistAttachmentBlob(
   };
 }
 
+/** Where this computer keeps the file with this content hash, or "". */
+export async function findAttachmentBlobPath(
+  contentHash: string,
+): Promise<string> {
+  const hash = normalizeHash(contentHash);
+  if (!hash) return "";
+  await ensureBlobTable();
+  const rows = (await Zotero.DB.queryAsync(
+    `SELECT path FROM ${ATTACHMENT_BLOBS_TABLE} WHERE hash = ? LIMIT 1`,
+    [hash],
+  )) as Array<{ path?: unknown }> | undefined;
+  const path = typeof rows?.[0]?.path === "string" ? rows[0].path.trim() : "";
+  return path && (await pathExists(path)) ? path : "";
+}
+
+/**
+ * Files larger than this are not copied into the store and do not travel
+ * to other computers: one such file would take a large share of a free
+ * Zotero storage plan (gate-decisions.md, "Files that live on one computer").
+ */
+export const MAX_CHAT_FILE_BYTES = 50 * 1024 * 1024;
+
+/** A file a chat names by path, as the store keeps it. */
+export type AdoptedFile =
+  | {
+      contentHash: string;
+      storedPath: string;
+      sizeBytes: number;
+      mimeType: string;
+    }
+  | { tooLarge: true; sizeBytes: number; mimeType: string }
+  | null;
+
+const MIME_BY_EXTENSION: Record<string, string> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+  svg: "image/svg+xml",
+  pdf: "application/pdf",
+  md: "text/markdown",
+  txt: "text/plain",
+  csv: "text/csv",
+  json: "application/json",
+  html: "text/html",
+};
+
+/** The type of a file from its name; "application/octet-stream" if unknown. */
+export function mimeTypeForName(name: string): string {
+  const ext = (name.split(".").pop() || "").toLowerCase();
+  return MIME_BY_EXTENSION[ext] || "application/octet-stream";
+}
+
+/**
+ * Puts a file a chat names by path into the store, so the chat names it by
+ * content: the copy outlives the original, the chat's references keep it,
+ * and sync can send it. A file already in the store is not copied again.
+ * Null when the file is not here; a file over MAX_CHAT_FILE_BYTES is only
+ * measured, not read.
+ */
+export async function adoptLocalFile(
+  path: string,
+  name: string,
+): Promise<AdoptedFile> {
+  const io = getIOUtils();
+  let size: number;
+  try {
+    const info = await io?.stat?.(path);
+    if (!info || info.type === "directory") return null;
+    size = Number(info.size) || 0;
+  } catch {
+    return null;
+  }
+  const mimeType = mimeTypeForName(name || path);
+  if (size > MAX_CHAT_FILE_BYTES) {
+    return { tooLarge: true, sizeBytes: size, mimeType };
+  }
+  try {
+    const kept = await ensureAttachmentBlobFromPath(
+      path,
+      name || PathUtils.filename(path),
+    );
+    return { ...kept, sizeBytes: size, mimeType };
+  } catch (err) {
+    appLogger.warn(`LLM: could not keep ${path} in the file store`, err);
+    return null;
+  }
+}
+
+/** The parts of a chat message that can name a file in the store. */
+export type MessageWithStoredFiles = {
+  attachments?: Array<
+    | {
+        category?: string;
+        contentHash?: string;
+        storedPath?: string;
+      }
+    | null
+    | undefined
+  >;
+  generatedImages?: Array<
+    { contentHash?: string; path?: string } | null | undefined
+  >;
+};
+
+/**
+ * The store files the messages name: their uploaded files (pictures pasted
+ * into the question stay inside the message) and the images an agent
+ * generated. The one answer to "which files does this chat keep", so a
+ * file a chat still shows is never cleaned up.
+ */
+export function messageFileHashes(
+  messages: readonly MessageWithStoredFiles[],
+): string[] {
+  const hashes = new Set<string>();
+  const add = (contentHash: unknown, path: unknown) => {
+    const hash =
+      normalizeHash(contentHash) ||
+      extractManagedBlobHash(typeof path === "string" ? path : undefined);
+    if (hash) hashes.add(hash);
+  };
+  for (const message of messages) {
+    if (!message) continue;
+    if (Array.isArray(message.attachments)) {
+      for (const attachment of message.attachments) {
+        if (!attachment || attachment.category === "image") continue;
+        add(attachment.contentHash, attachment.storedPath);
+      }
+    }
+    if (Array.isArray(message.generatedImages)) {
+      for (const image of message.generatedImages) {
+        if (image) add(image.contentHash, image.path);
+      }
+    }
+  }
+  return [...hashes];
+}
+
 export async function ensureAttachmentBlobFromPath(
   sourcePath: string,
   fileName: string,
@@ -466,46 +486,6 @@ export async function ensureAttachmentBlobFromPath(
   };
 }
 
-export async function persistConversationAttachmentFile(
-  conversationKey: number,
-  fileName: string,
-  bytes: Uint8Array,
-): Promise<string> {
-  return withConversationWriteLock(conversationKey, async () => {
-    if (
-      isConversationKeyRetiredInMemory(conversationKey) ||
-      areConversationWritesFrozen(conversationKey)
-    ) {
-      throw new Error("Conversation key is permanently retired");
-    }
-    const dirPath = getConversationDir(conversationKey);
-    await ensureDir(dirPath);
-    // Conversation uploads use stable path by filename so re-uploading the same
-    // file name in the same chat overwrites instead of creating duplicates.
-    const targetPath = getConversationAttachmentPath(conversationKey, fileName);
-    if (
-      isConversationKeyRetiredInMemory(conversationKey) ||
-      areConversationWritesFrozen(conversationKey)
-    ) {
-      throw new Error("Conversation key is permanently retired");
-    }
-    await writeBytes(targetPath, bytes);
-    return targetPath;
-  });
-}
-
-export async function copyAttachmentFileToNoteDir(
-  noteId: number,
-  sourcePath: string,
-  fileName: string,
-): Promise<string> {
-  const dirPath = getNoteDir(noteId);
-  await ensureDir(dirPath);
-  const targetPath = await reserveUniquePath(dirPath, fileName);
-  await copyFile(sourcePath, targetPath);
-  return targetPath;
-}
-
 async function removeConversationAttachmentFilesUnlocked(
   conversationKey: number,
   expectedInstanceID?: string,
@@ -525,26 +505,11 @@ async function removeConversationAttachmentFilesUnlocked(
       instanceColumn: "instance_id",
       keyColumn: "legacy_conversation_key",
     },
-    {
-      name: "llm_for_zotero_global_conversations",
+    ...CONVERSATION_CATALOG_TABLES.map((catalog) => ({
+      name: catalog.catalogTable,
       instanceColumn: "conversation_instance_id",
       keyColumn: "conversation_key",
-    },
-    {
-      name: "llm_for_zotero_paper_conversations",
-      instanceColumn: "conversation_instance_id",
-      keyColumn: "conversation_key",
-    },
-    {
-      name: "llm_for_zotero_claude_conversations",
-      instanceColumn: "conversation_instance_id",
-      keyColumn: "conversation_key",
-    },
-    {
-      name: "llm_for_zotero_codex_conversations",
-      instanceColumn: "conversation_instance_id",
-      keyColumn: "conversation_key",
-    },
+    })),
   ];
   let sawCurrentInstance = false;
   let sawCatalogRow = false;

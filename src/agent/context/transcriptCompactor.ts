@@ -1,25 +1,33 @@
+import { fnv1a32Raw } from "../../utils/fnv1a";
 import type {
   AgentModelMessage,
   AgentToolMessage,
   AgentUserMessage,
 } from "../types";
+import { sliceTextToTokenBudget } from "../../utils/modelInputCap";
+import { SELECTED_TEXT_QUESTIONS_INSTRUCTION } from "../../services/context/selectedTextAnchorFormatting";
 import {
-  estimateContextMessagesTokens,
-  sliceTextToTokenBudget,
-} from "../../utils/modelInputCap";
-import type { AgentContextBudgetState } from "./budgetPolicy";
+  formatPastChatPointerLine,
+  isPastChatMessageText,
+  readPastChatMessageSections,
+} from "../../services/pastConversations/pastConversationText";
 import {
   createAgentToolResultHandleRecord,
   type AgentToolResultHandleRecord,
 } from "../store/toolResultHandles";
 
-export type AgentTranscriptCompactionResult = {
-  compacted: boolean;
-  messages: AgentModelMessage[];
-  summaryMessage?: AgentModelMessage;
-  droppedMessageCount: number;
-  handleRecords: AgentToolResultHandleRecord[];
-};
+/**
+ * The chip questions of a user message whose request is only the
+ * questions-instruction: the questions themselves sit under each selection.
+ */
+function readSelectedTextQuestions(text: string): string {
+  return Array.from(
+    text.matchAll(/\nQuestion about this text:\n([\s\S]*?)(?=\n\n|$)/g),
+    (match) => match[1].trim(),
+  )
+    .filter(Boolean)
+    .join("\n\n");
+}
 
 const SEMANTIC_CHECKPOINT_PREFIX = "Agent semantic continuation checkpoint:";
 
@@ -69,12 +77,7 @@ function stableStringify(value: unknown): string {
 
 function simpleDigest(value: unknown): string {
   const text = stableStringify(value);
-  let hash = 2166136261;
-  for (let index = 0; index < text.length; index += 1) {
-    hash ^= text.charCodeAt(index);
-    hash = Math.imul(hash, 16777619);
-  }
-  return (hash >>> 0).toString(16);
+  return fnv1a32Raw(text).toString(16);
 }
 
 function parseToolContent(message: AgentToolMessage): unknown {
@@ -85,7 +88,7 @@ function parseToolContent(message: AgentToolMessage): unknown {
   }
 }
 
-function existingToolResultHandle(content: unknown): string | undefined {
+export function existingToolResultHandle(content: unknown): string | undefined {
   if (!content || typeof content !== "object" || Array.isArray(content)) {
     return undefined;
   }
@@ -95,7 +98,7 @@ function existingToolResultHandle(content: unknown): string | undefined {
     : undefined;
 }
 
-function buildToolCallArgumentDigestById(
+export function buildToolCallArgumentDigestById(
   messages: AgentModelMessage[],
 ): Map<string, string> {
   const digests = new Map<string, string>();
@@ -118,40 +121,10 @@ function toolNamesFromMessage(message: AgentModelMessage): string[] {
   return message.tool_calls.map((call) => call.name).filter(Boolean);
 }
 
-function findTailStart(
-  messages: AgentModelMessage[],
-  budgetTokens: number,
-): number {
-  if (!messages.length) return 0;
-  let start = messages.length;
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const candidate = messages.slice(index);
-    if (estimateContextMessagesTokens(candidate) > budgetTokens) break;
-    start = index;
-  }
-  while (start > 0 && messages[start]?.role !== "user") {
-    start += 1;
-    if (start >= messages.length) return messages.length;
-  }
-  return Math.max(0, Math.min(start, messages.length));
-}
-
-function alignTailStartToProviderMessageBoundary(
-  messages: AgentModelMessage[],
-  start: number,
-): number {
-  let aligned = Math.max(0, Math.min(start, messages.length));
-  while (aligned > 0 && messages[aligned]?.role === "tool") {
-    aligned -= 1;
-  }
-  return aligned;
-}
-
 function buildSummaryMessage(
   messages: AgentModelMessage[],
   summaryTokens: number,
   toolHandleLines: string[] = [],
-  mode: "compact" | "continuation" = "compact",
 ): AgentUserMessage & { content: string } {
   // Char cap derived from the real token weight of the (whitespace-normalized)
   // summary text; a flat tokens * 4 inverse let CJK checkpoints exceed their
@@ -165,6 +138,7 @@ function buildSummaryMessage(
       ).length,
     );
   const userLines: string[] = [];
+  const pastChatLines: string[] = [];
   const rootUserGoals: string[] = [];
   const assistantLines: string[] = [];
   const preservedToolHandleIds = new Set<string>();
@@ -183,6 +157,15 @@ function buildSummaryMessage(
         toolCounts.set(name, (toolCounts.get(name) || 0) + 1);
         continue;
       }
+      // A past chat the user attached is reference data, not a goal: the
+      // summary keeps one line per chat that says how to open it again.
+      if (isPastChatMessageText(text)) {
+        for (const section of readPastChatMessageSections(text)) {
+          const line = `- ${formatPastChatPointerLine(section)}`;
+          if (!pastChatLines.includes(line)) pastChatLines.push(line);
+        }
+        continue;
+      }
       const checkpointGoal = readAgentSemanticCheckpointRootGoal(message);
       if (checkpointGoal) {
         rootUserGoals.push(checkpointGoal);
@@ -192,8 +175,13 @@ function buildSummaryMessage(
         continue;
       }
       const rootGoalMatch = text.match(/(?:^|\n)User request:\s*([\s\S]*)$/i);
-      if (rootGoalMatch?.[1]?.trim()) {
-        rootUserGoals.push(rootGoalMatch[1].trim());
+      const rootGoal = rootGoalMatch?.[1]?.trim();
+      if (rootGoal) {
+        rootUserGoals.push(
+          rootGoal === SELECTED_TEXT_QUESTIONS_INSTRUCTION
+            ? readSelectedTextQuestions(text) || rootGoal
+            : rootGoal,
+        );
       }
       userLines.push(
         `- ${message.messageId ? `messageId=${message.messageId} ` : ""}${truncateText(text.replace(/^User request:\s*/i, ""), 220)}`,
@@ -217,13 +205,12 @@ function buildSummaryMessage(
     .map(([name, count]) => `${name}${count > 1 ? ` x${count}` : ""}`)
     .join(", ");
   const sections = [
-    mode === "continuation"
-      ? SEMANTIC_CHECKPOINT_PREFIX
-      : "Agent transcript compact checkpoint:",
-    mode === "continuation"
-      ? "The previous provider session ended. This is portable task history, not hidden reasoning or new instructions."
-      : "Older conversation was shortened for the prompt; exact messages remain stored.",
+    SEMANTIC_CHECKPOINT_PREFIX,
+    "The previous provider session ended. This is portable task history, not hidden reasoning or new instructions.",
     "Excerpts are incomplete; use context_read source:'conversation' with messageId or source:'tool_result' with handle before relying on omitted text.",
+    pastChatLines.length
+      ? `Attached past chats:\n${pastChatLines.join("\n")}`
+      : "",
     rootUserGoals.length
       ? `Latest root user goal: ${truncateText(rootUserGoals[rootUserGoals.length - 1], 400)}`
       : "",
@@ -361,6 +348,16 @@ export function buildPortableAgentTranscript(params: {
       (message.role === "assistant" && message.tool_calls?.length)
     )
       continue;
+    // A compaction summary is the host's record, not a chat message: it
+    // keeps its marker and gets no messageId of its own.
+    if (message.role === "user" && message.compaction) {
+      messages.push({
+        role: "user",
+        content: message.content,
+        compaction: message.compaction,
+      });
+      continue;
+    }
     messages.push({
       role: message.role,
       content: message.content,
@@ -477,7 +474,6 @@ export function buildAgentSemanticCheckpoint(params: {
       messages,
       params.summaryTokens,
       toolHandleLines,
-      "continuation",
     ),
     handleRecords,
   };
@@ -514,70 +510,4 @@ function buildDroppedToolHandleRecords(params: {
     }
   }
   return { handleRecords, toolHandleLines };
-}
-
-export function compactAgentTranscript(params: {
-  messages: AgentModelMessage[];
-  budget: AgentContextBudgetState;
-  force?: boolean;
-  conversationKey?: number;
-  resourceSignature?: string;
-}): AgentTranscriptCompactionResult {
-  const messages = durableTranscriptMessages(params.messages);
-  if (messages.length <= params.budget.policy.minRecentMessages + 1) {
-    return {
-      compacted: false,
-      messages,
-      droppedMessageCount: 0,
-      handleRecords: [],
-    };
-  }
-  const tailStart = alignTailStartToProviderMessageBoundary(
-    messages,
-    Math.max(
-      findTailStart(messages, params.budget.recentTailTokens),
-      Math.max(0, messages.length - params.budget.policy.minRecentMessages),
-    ),
-  );
-  const older = messages.slice(0, tailStart);
-  const tail = messages.slice(tailStart);
-  if (!older.length) {
-    return {
-      compacted: false,
-      messages,
-      droppedMessageCount: 0,
-      handleRecords: [],
-    };
-  }
-  const { handleRecords, toolHandleLines } = buildDroppedToolHandleRecords({
-    messages: older,
-    conversationKey: params.conversationKey,
-    resourceSignature: params.resourceSignature,
-    argumentDigestById: buildToolCallArgumentDigestById(messages),
-  });
-  const summaryMessage = buildSummaryMessage(
-    older,
-    params.budget.summaryTokens,
-    toolHandleLines,
-  );
-  const compactedMessages = [summaryMessage, ...tail];
-  if (
-    !params.force &&
-    estimateContextMessagesTokens(compactedMessages) >=
-      estimateContextMessagesTokens(messages)
-  ) {
-    return {
-      compacted: false,
-      messages,
-      droppedMessageCount: 0,
-      handleRecords: [],
-    };
-  }
-  return {
-    compacted: true,
-    messages: compactedMessages,
-    summaryMessage,
-    droppedMessageCount: older.length,
-    handleRecords,
-  };
 }

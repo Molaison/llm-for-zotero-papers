@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "revision": 5,
+  "revision": 10,
   "models": [
     {
       "match": {
@@ -464,12 +464,80 @@
     },
     {
       "match": {
+        "prefix": "claude-fable-5"
+      },
+      "limits": {
+        "contextWindowTokens": 1000000,
+        "inputTokens": 1000000,
+        "outputTokens": 128000
+      },
+      "sampling": {
+        "temperature": "unsupported"
+      }
+    },
+    {
+      "match": {
+        "prefix": "claude-mythos-5"
+      },
+      "limits": {
+        "contextWindowTokens": 1000000,
+        "inputTokens": 1000000,
+        "outputTokens": 128000
+      },
+      "sampling": {
+        "temperature": "unsupported"
+      }
+    },
+    {
+      "match": {
+        "prefix": "claude-opus-5"
+      },
+      "limits": {
+        "contextWindowTokens": 1000000,
+        "inputTokens": 1000000,
+        "outputTokens": 128000
+      },
+      "sampling": {
+        "temperature": "unsupported"
+      }
+    },
+    {
+      "match": {
+        "prefix": "claude-opus-4-8"
+      },
+      "limits": {
+        "contextWindowTokens": 1000000,
+        "inputTokens": 1000000,
+        "outputTokens": 128000
+      },
+      "sampling": {
+        "temperature": "unsupported"
+      }
+    },
+    {
+      "match": {
+        "prefix": "claude-sonnet-5"
+      },
+      "limits": {
+        "contextWindowTokens": 1000000,
+        "inputTokens": 1000000,
+        "outputTokens": 128000
+      },
+      "sampling": {
+        "temperature": "unsupported"
+      }
+    },
+    {
+      "match": {
         "prefix": "claude-opus-4-7"
       },
       "limits": {
-        "contextWindowTokens": 200000,
-        "inputTokens": 200000,
+        "contextWindowTokens": 1000000,
+        "inputTokens": 1000000,
         "outputTokens": 128000
+      },
+      "sampling": {
+        "temperature": "unsupported"
       }
     },
     {
@@ -477,8 +545,8 @@
         "prefix": "claude-opus-4-6"
       },
       "limits": {
-        "contextWindowTokens": 200000,
-        "inputTokens": 200000,
+        "contextWindowTokens": 1000000,
+        "inputTokens": 1000000,
         "outputTokens": 128000
       }
     },
@@ -487,9 +555,23 @@
         "prefix": "claude-sonnet-4-6"
       },
       "limits": {
+        "contextWindowTokens": 1000000,
+        "inputTokens": 1000000,
+        "outputTokens": 64000
+      }
+    },
+    {
+      "match": {
+        "provider": "anthropic",
+        "prefix": "claude-haiku-5-5"
+      },
+      "limits": {
         "contextWindowTokens": 200000,
         "inputTokens": 200000,
-        "outputTokens": 64000
+        "outputTokens": 128000
+      },
+      "sampling": {
+        "temperature": "unsupported"
       }
     },
     {

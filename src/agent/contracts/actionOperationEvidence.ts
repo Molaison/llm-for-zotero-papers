@@ -1,4 +1,5 @@
-import { noteHtmlMatches } from "../../utils/noteHtml";
+import { fnv1a32 } from "../../utils/fnv1a";
+import { editorNoteHtml, noteHtmlMatches } from "../../utils/noteHtml";
 import type {
   AgentActionProposal,
   AgentToolActionDescriptor,
@@ -85,15 +86,6 @@ function nestedOperationResult(
   return Object.keys(result).length ? result : null;
 }
 
-export function normalizePath(value: string | undefined): string {
-  return (value || "")
-    .trim()
-    .replace(/\\/g, "/")
-    .replace(/\s*\/\s*/g, "/")
-    .replace(/\s+/g, " ")
-    .toLowerCase();
-}
-
 export function uniqueNumbers(values: number[]): number[] {
   return [
     ...new Set(values.filter((value) => Number.isInteger(value) && value > 0)),
@@ -109,12 +101,7 @@ export function itemTarget(itemId: number): string {
 }
 
 export function fingerprintText(value: string): string {
-  let hash = 0x811c9dc5;
-  for (let index = 0; index < value.length; index += 1) {
-    hash ^= value.charCodeAt(index);
-    hash = Math.imul(hash, 0x01000193);
-  }
-  return `fnv1a32:${(hash >>> 0).toString(16).padStart(8, "0")}`;
+  return `fnv1a32:${fnv1a32(value)}`;
 }
 
 export function extractLibraryMutationOperations(
@@ -339,7 +326,7 @@ export async function verifyNoteWriteTarget(
   }
   if (proposal.parameters?.expectedText?.trim()) {
     const actual = normalizeNotePlainText(
-      stripNoteHtml(String(note.getNote?.() || "")),
+      stripNoteHtml(editorNoteHtml(String(note.getNote?.() || ""))),
     );
     const expected = normalizeNotePlainText(proposal.parameters.expectedText);
     const textMatches =
@@ -385,14 +372,19 @@ export async function nativeNoteWriteFacts(
   const facts: string[] = [];
   const reasons: string[] = [];
   for (const write of noteWrites || []) {
+    const append = write.mode === "append";
     const verification = await verifyNoteWriteTarget(
       {
         ...proposal,
-        operation: "note_create",
-        parameters: {
-          noteMode: "create",
-          ...(write.parentItemId ? { targetItemId: write.parentItemId } : {}),
-        },
+        operation: append ? "note_append" : "note_create",
+        parameters: append
+          ? { noteMode: "append", targetNoteId: write.noteId }
+          : {
+              noteMode: "create",
+              ...(write.parentItemId
+                ? { targetItemId: write.parentItemId }
+                : {}),
+            },
         destinationCollectionIds: write.collections || [],
       },
       { noteId: write.noteId, noteVerification: write.verification },
@@ -403,7 +395,9 @@ export async function nativeNoteWriteFacts(
       continue;
     }
     facts.push(
-      ...verification.targets.map((target) => `created_note:${target}`),
+      ...verification.targets.map(
+        (target) => `${append ? "appended_note" : "created_note"}:${target}`,
+      ),
       ...verification.facts,
     );
   }

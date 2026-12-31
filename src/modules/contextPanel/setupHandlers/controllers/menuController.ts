@@ -1,7 +1,9 @@
+import { dismissModelPicker } from "./modelPickerSurface";
+
 export const MODEL_MENU_OPEN_CLASS = "llm-model-menu-open";
-export const REASONING_MENU_OPEN_CLASS = "llm-reasoning-menu-open";
 export const RETRY_MODEL_MENU_OPEN_CLASS = "llm-model-menu-open";
 export const SLASH_MENU_OPEN_CLASS = "llm-slash-menu-open";
+export const MENU_OPTION_SELECTED_CLASS = "llm-menu-option-selected";
 
 export function setFloatingMenuOpen(
   menu: HTMLDivElement | null,
@@ -9,17 +11,29 @@ export function setFloatingMenuOpen(
   isOpen: boolean,
 ): void {
   if (!menu) return;
+  const button =
+    menu.id === "llm-model-menu"
+      ? menu.parentElement?.querySelector<HTMLElement>("#llm-model-toggle")
+      : null;
+  button?.setAttribute("aria-expanded", String(isOpen));
+  const section = button?.closest(".llm-input-section");
   if (isOpen) {
+    section?.classList.add("llm-model-menu-active");
     menu.style.display = "grid";
     menu.classList.add(openClass);
     return;
   }
   menu.classList.remove(openClass);
-  menu.style.display = "none";
+  if (button) {
+    dismissModelPicker(button, () => {
+      section?.classList.remove("llm-model-menu-active");
+      menu.style.display = "none";
+    });
+  } else menu.style.display = "none";
 }
 
 export function isFloatingMenuOpen(menu: HTMLDivElement | null): boolean {
-  return Boolean(menu && menu.style.display !== "none");
+  return Boolean(menu && !menu.inert && menu.style.display !== "none");
 }
 
 export function positionFloatingMenu(
@@ -29,6 +43,8 @@ export function positionFloatingMenu(
   options: {
     horizontalAlignment?: "start" | "center";
     verticalPlacement?: "adaptive" | "above";
+    /** Caps the menu height; it scrolls past this. */
+    maxHeightPx?: number;
   } = {},
 ): void {
   const win = owner.ownerDocument?.defaultView;
@@ -58,17 +74,25 @@ export function positionFloatingMenu(
     : win.innerHeight - viewportMargin;
   const availableWidth = Math.max(120, boundaryRight - boundaryLeft);
   const availableHeight = Math.max(120, boundaryBottom - boundaryTop);
+  const anchorRect = anchor.getBoundingClientRect();
+  const aboveEdge = anchorRect.top;
+  // An "above" menu fits in the space over its anchor, so it never covers it.
+  const spaceAbove = aboveEdge - gap - boundaryTop;
+  let maxHeight =
+    options.verticalPlacement === "above" && spaceAbove >= 120
+      ? Math.min(availableHeight, spaceAbove)
+      : availableHeight;
+  if (options.maxHeightPx) maxHeight = Math.min(maxHeight, options.maxHeightPx);
 
   menu.style.position = "fixed";
   menu.style.display = "grid";
   menu.style.visibility = "hidden";
   menu.style.maxWidth = `${availableWidth}px`;
-  menu.style.maxHeight = `${availableHeight}px`;
+  menu.style.maxHeight = `${maxHeight}px`;
   menu.style.boxSizing = "border-box";
   menu.style.overflowY = "auto";
   menu.style.overflowX = "hidden";
 
-  const anchorRect = anchor.getBoundingClientRect();
   const menuRect = menu.getBoundingClientRect();
 
   let left =
@@ -79,7 +103,7 @@ export function positionFloatingMenu(
   left = Math.min(Math.max(boundaryLeft, left), maxLeft);
 
   const belowTop = anchorRect.bottom + gap;
-  const aboveTop = anchorRect.top - gap - menuRect.height;
+  const aboveTop = aboveEdge - gap - menuRect.height;
   let top = options.verticalPlacement === "above" ? aboveTop : belowTop;
 
   if (options.verticalPlacement === "above" && aboveTop < boundaryTop) {

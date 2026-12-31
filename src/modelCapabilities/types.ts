@@ -6,6 +6,8 @@
  * stable capability snapshot without knowing where it came from.
  */
 
+import type { ProviderProtocol } from "../utils/providerProtocol";
+
 export type ModelCapabilityProvider =
   | "openai"
   | "gemini"
@@ -17,6 +19,7 @@ export type ModelCapabilityProvider =
   | "qwen"
   | "kimi"
   | "mimo"
+  | "siliconflow"
   | "copilot"
   /**
    * A model served by a local runtime whose name matches no hosted family.
@@ -173,6 +176,8 @@ export type DiscoveredModel = {
   /** Optional structured extension using the same contract as the registry. */
   reasoning?: ModelReasoningCapability;
   displayName?: string;
+  /** The request format this model needs, when it is not its provider's. */
+  protocol?: ProviderProtocol;
   source: "live";
 };
 
@@ -180,7 +185,17 @@ export type ModelCatalogIdentity = ModelCapabilityIdentity & {
   apiKey?: string;
 };
 
+export type ModelCatalogStatus = {
+  models: DiscoveredModel[];
+  fetchedAt: number;
+  stale: boolean;
+  error?: string;
+  errorCode?: string;
+};
+
 export type ModelCapabilityRefreshOptions = {
   force?: boolean;
   timeoutMs?: number;
+  /** Fetches the list of a provider without a plain `/models` endpoint. */
+  load?: () => Promise<DiscoveredModel[]>;
 };

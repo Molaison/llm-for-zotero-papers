@@ -21,10 +21,14 @@ import {
   resolveOutputRequestPolicy,
 } from "../../utils/outputTokenPolicy";
 import { normalizeProviderProtocol } from "../../utils/providerProtocol";
-import { durableTranscriptMessages } from "./transcriptCompactor";
+import {
+  durableTranscriptMessages,
+  buildToolCallArgumentDigestById,
+  existingToolResultHandle,
+} from "./transcriptCompactor";
+import { normalizeQuoteTokenId } from "../../services/quotes/quoteTokenIds";
 import { isCatalogToolName, isPaperEvidenceToolName } from "./toolNames";
 
-const HISTORY_CHECKPOINT_MAX_TOKENS = 1_200;
 const TOOL_HANDLE_MAX_TOKENS = 768;
 const MIN_CATALOG_TOOL_TOKENS = 1_024;
 const MIN_EVIDENCE_TOOL_TOKENS = 2_048;
@@ -51,7 +55,6 @@ export type AgentPromptBudgetLimits = {
 };
 
 export type AgentPromptReductionKind =
-  | "history_checkpoint"
   | "tool_result_cleared"
   | "catalog_compacted"
   | "evidence_compacted"
@@ -70,6 +73,8 @@ export type AgentPromptBudgetResult = {
   softLimitTokens: number;
   estimatedBeforeTokens: number;
   estimatedAfterTokens: number;
+  /** Still above the send budget after every reduction. */
+  overBudget: boolean;
   reductions: AgentPromptReduction[];
   handleRecords: AgentToolResultHandleRecord[];
 };
@@ -177,13 +182,21 @@ function estimateMessageTokens(message: AgentModelMessage): number {
 }
 
 function truncateStringToTokenBudget(value: string, maxTokens: number): string {
-  if (estimateTextTokens(value) <= maxTokens) return value;
+  const budget = Number.isFinite(maxTokens)
+    ? Math.floor(Math.max(0, maxTokens))
+    : 0;
+  if (budget <= 0) return "";
+  if (estimateTextTokens(value) <= budget) return value;
   const notice = "\n\n[Content truncated to fit the model context budget.]";
-  // Slice by real token weight (CJK counts double) so the truncated result
-  // actually fits the budget it claims — a chars = tokens * 4 inverse never
-  // converges for CJK-heavy content.
-  const bodyTokens = Math.max(16, maxTokens - estimateTextTokens(notice));
-  return `${sliceTextToTokenBudget(value, bodyTokens).trimEnd()}${notice}`;
+  const noticeTokens = estimateTextTokens(notice);
+  if (budget <= noticeTokens) {
+    return sliceTextToTokenBudget(value, budget).trimEnd();
+  }
+  const bodyTokens = budget - noticeTokens;
+  const candidate = `${sliceTextToTokenBudget(value, bodyTokens).trimEnd()}${notice}`;
+  return estimateTextTokens(candidate) <= budget
+    ? candidate
+    : `${sliceTextToTokenBudget(value, Math.max(0, bodyTokens - 1)).trimEnd()}${notice}`;
 }
 
 function compactScalar(value: unknown, maxChars = 240): unknown {
@@ -235,16 +248,6 @@ function parseToolContent(message: AgentToolMessage): unknown {
   }
 }
 
-function existingToolResultHandle(content: unknown): string | undefined {
-  if (!content || typeof content !== "object" || Array.isArray(content)) {
-    return undefined;
-  }
-  const handle = (content as Record<string, unknown>).toolResultHandle;
-  return typeof handle === "string" && handle.startsWith("trh_")
-    ? handle
-    : undefined;
-}
-
 // Stored history that carries a retired tool name gets generic compaction.
 function isLibrarySearchTool(toolName: string): boolean {
   return isCatalogToolName(toolName.trim().toLowerCase());
@@ -252,31 +255,6 @@ function isLibrarySearchTool(toolName: string): boolean {
 
 function isEvidenceTool(toolName: string): boolean {
   return isPaperEvidenceToolName(toolName.trim().toLowerCase());
-}
-
-function simpleDigest(value: unknown): string {
-  const text = stableStringify(value);
-  let hash = 2166136261;
-  for (let index = 0; index < text.length; index += 1) {
-    hash ^= text.charCodeAt(index);
-    hash = Math.imul(hash, 16777619);
-  }
-  return (hash >>> 0).toString(16);
-}
-
-function buildToolCallArgumentDigestById(
-  messages: AgentModelMessage[],
-): Map<string, string> {
-  const digests = new Map<string, string>();
-  for (const message of messages) {
-    if (message.role !== "assistant" || !Array.isArray(message.tool_calls)) {
-      continue;
-    }
-    for (const call of message.tool_calls) {
-      digests.set(call.id, simpleDigest(call.arguments ?? {}));
-    }
-  }
-  return digests;
 }
 
 function buildPromptToolResultHandle(params: {
@@ -394,7 +372,7 @@ function compactPaperContext(
 
 function normalizeQuoteCitationId(value: unknown): string {
   const id = compactScalar(value, 80);
-  return typeof id === "string" ? id.replace(/[^A-Za-z0-9_-]/g, "") : "";
+  return typeof id === "string" ? normalizeQuoteTokenId(id) : "";
 }
 
 function compactQuoteCitationRecord(
@@ -519,6 +497,8 @@ function compactPaperMatch(record: unknown): Record<string, unknown> {
     "firstCreator",
     "year",
     "matchStatus",
+    "passageStatus",
+    "workGroupId",
     "score",
     "sourceKind",
     "evidenceCount",
@@ -578,7 +558,9 @@ function buildLibraryCompactToolResult(params: {
     referenceTitle: compactScalar(source.referenceTitle),
     totalCount,
     returnedCount,
-    limited: source.limited === true || totalCount !== returnedCount,
+    limited:
+      source.limited === true ||
+      (totalCount !== undefined && totalCount !== returnedCount),
     warnings: Array.isArray(source.warnings)
       ? source.warnings.map((entry) => compactScalar(entry)).slice(0, 8)
       : undefined,
@@ -693,13 +675,14 @@ function buildEvidenceCompactToolResult(params: {
   const tryPush = (
     key: "paperMatches" | "snippets" | "results" | "papers",
     value: Record<string, unknown>,
+    maxTokens = params.maxTokens,
   ): boolean => {
     (next[key] as Record<string, unknown>[]).push(value);
     (next.modelContextOmitted as Record<string, number>)[key] = Math.max(
       0,
       (next.modelContextOmitted as Record<string, number>)[key] - 1,
     );
-    if (estimateTextTokens(stableStringify(next)) <= params.maxTokens) {
+    if (estimateTextTokens(stableStringify(next)) <= maxTokens) {
       return true;
     }
     (next[key] as Record<string, unknown>[]).pop();
@@ -707,6 +690,19 @@ function buildEvidenceCompactToolResult(params: {
     return false;
   };
 
+  // Paper rows are short and name every paper the evidence covers, so they
+  // get room before the snippets: up to half of what the base leaves while
+  // snippets wait, and the rest once the snippets are in.
+  const baseTokens = estimateTextTokens(stableStringify(next));
+  const paperRowReserve = snippets.length
+    ? baseTokens + Math.max(0, params.maxTokens - baseTokens) / 2
+    : params.maxTokens;
+  let paperRowsPushed = 0;
+  for (const match of paperMatches) {
+    if (!tryPush("paperMatches", compactPaperMatch(match), paperRowReserve))
+      break;
+    paperRowsPushed += 1;
+  }
   for (const snippet of snippets) {
     if (
       !tryPush(
@@ -716,7 +712,7 @@ function buildEvidenceCompactToolResult(params: {
     )
       break;
   }
-  for (const match of paperMatches) {
+  for (const match of paperMatches.slice(paperRowsPushed)) {
     if (!tryPush("paperMatches", compactPaperMatch(match))) break;
   }
   for (const result of results) {
@@ -807,139 +803,6 @@ function buildToolResultHandle(params: {
     toolResultHandle: compactScalar(content.toolResultHandle),
     notice:
       "Older tool output was cleared under context pressure. If this message includes toolResultHandle, call context_read source:'tool_result' with this handle to retrieve omitted sections from the exact stored result.",
-  };
-}
-
-function contentStringForMessage(
-  content: AgentModelMessage["content"],
-): string {
-  if (typeof content === "string") return content;
-  return content
-    .map((part) => {
-      if (part.type === "text") return part.text;
-      if (part.type === "image_url") return "[image]";
-      return `[file:${part.file_ref.name || "attached"}]`;
-    })
-    .join("\n");
-}
-
-function buildHistoryCheckpoint(params: {
-  messages: AgentModelMessage[];
-  conversationKey?: number;
-  resourceSignature?: string;
-  argumentDigestById: Map<string, string>;
-  handleRecords: AgentToolResultHandleRecord[];
-}): AgentModelMessage {
-  const userLines: string[] = [];
-  const assistantLines: string[] = [];
-  const toolLines: string[] = [];
-  // A checkpoint is durable; the transient host block that names unsaved
-  // material is recomputed every turn, so it must never be summarised into one.
-  for (const message of durableTranscriptMessages(params.messages)) {
-    if (message.role === "tool") {
-      const parsed = parseToolContent(message);
-      const handleRecord = buildPromptToolResultHandle({
-        conversationKey: params.conversationKey,
-        resourceSignature: params.resourceSignature,
-        message,
-        content: parsed,
-        argumentDigest: params.argumentDigestById.get(message.tool_call_id),
-      });
-      if (handleRecord) params.handleRecords.push(handleRecord);
-      const preservedHandle = existingToolResultHandle(parsed);
-      toolLines.push(
-        `- ${message.name} (${message.tool_call_id}, ${estimateMessageTokens(
-          message,
-        )} estimated tokens cleared from raw history${
-          preservedHandle || handleRecord
-            ? `, handle=${preservedHandle || handleRecord?.handle}`
-            : ""
-        })`,
-      );
-      continue;
-    }
-    const content = contentStringForMessage(message.content)
-      .replace(/\s+/g, " ")
-      .trim();
-    if (!content) continue;
-    if (message.role === "user" && userLines.length < 6) {
-      userLines.push(`- ${content.slice(0, 240)}`);
-    } else if (message.role === "assistant" && assistantLines.length < 6) {
-      assistantLines.push(`- ${content.slice(0, 260)}`);
-    }
-  }
-  const sections = [
-    "Agent context checkpoint:",
-    "Older raw conversation turns were reduced only because the complete provider-bound prompt exceeded the active context budget. Preserve source evidence from current tool results and prior coverage/evidence ledgers over this checkpoint when exact paper details matter.",
-    userLines.length ? `Earlier user requests:\n${userLines.join("\n")}` : "",
-    assistantLines.length
-      ? `Earlier assistant state:\n${assistantLines.join("\n")}`
-      : "",
-    toolLines.length
-      ? `Cleared older tool results:\n${toolLines.join("\n")}`
-      : "",
-  ].filter(Boolean);
-  return {
-    role: "user",
-    content: truncateStringToTokenBudget(
-      sections.join("\n\n"),
-      HISTORY_CHECKPOINT_MAX_TOKENS,
-    ),
-  };
-}
-
-function findLatestRootUserIndex(messages: AgentModelMessage[]): number {
-  let fallbackUserIndex = -1;
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    if (messages[index].role !== "user") continue;
-    if (fallbackUserIndex < 0) fallbackUserIndex = index;
-    let previousIndex = index - 1;
-    while (previousIndex >= 0 && messages[previousIndex].role === "system") {
-      previousIndex -= 1;
-    }
-    if (previousIndex < 0 || messages[previousIndex].role !== "tool") {
-      return index;
-    }
-  }
-  return fallbackUserIndex;
-}
-
-function compactOlderHistory(params: {
-  messages: AgentModelMessage[];
-  conversationKey?: number;
-  resourceSignature?: string;
-  argumentDigestById: Map<string, string>;
-  handleRecords: AgentToolResultHandleRecord[];
-}): {
-  messages: AgentModelMessage[];
-  changed: boolean;
-} {
-  const messages = params.messages;
-  const latestUserIndex = findLatestRootUserIndex(messages);
-  if (latestUserIndex <= 0) return { messages, changed: false };
-  const systemMessages = messages
-    .slice(0, latestUserIndex)
-    .filter((message) => message.role === "system");
-  const older = messages
-    .slice(0, latestUserIndex)
-    .filter((message) => message.role !== "system");
-  const tail = messages
-    .slice(latestUserIndex)
-    .filter((message) => message.role !== "system");
-  if (!older.length) return { messages, changed: false };
-  return {
-    messages: [
-      ...systemMessages,
-      buildHistoryCheckpoint({
-        messages: older,
-        conversationKey: params.conversationKey,
-        resourceSignature: params.resourceSignature,
-        argumentDigestById: params.argumentDigestById,
-        handleRecords: params.handleRecords,
-      }),
-      ...tail,
-    ],
-    changed: true,
   };
 }
 
@@ -1073,7 +936,7 @@ function buildGracefulOverBudgetMessage(params: {
     `I could not safely continue because the current protected context is still above the active input budget ` +
     `(${params.estimatedTokens} estimated tokens > ${params.softLimitTokens} send budget; context window ${params.contextWindow}). ` +
     "I did not send an oversized provider request, and retrieved tool/source records remain preserved in the trace and internal ledgers. " +
-    "To continue, raise the Input cap or switch to a larger-context model, narrow the question/scope, or ask me to answer from a smaller evidence subset with explicit coverage limits."
+    "To continue, run /compact to summarize the earlier conversation, raise the Input cap or switch to a larger-context model, narrow the question/scope, or ask me to answer from a smaller evidence subset with explicit coverage limits."
   );
 }
 
@@ -1088,6 +951,13 @@ export function enforceAgentPromptBudget(params: {
   outputTokenLimit?: OutputTokenLimitSetting;
   conversationKey?: number;
   resourceSignature?: string;
+  /**
+   * Where to reduce the turn's tool results to; the send budget unless the
+   * provider measured this prompt as larger than estimated, or refused it.
+   */
+  targetTokens?: number;
+  /** Return a prompt still over the send budget instead of throwing. */
+  allowOverBudget?: boolean;
 }): AgentPromptBudgetResult {
   const limits = resolveAgentPromptBudgetLimits({
     model: params.model,
@@ -1102,8 +972,12 @@ export function enforceAgentPromptBudget(params: {
   const reductions: AgentPromptReduction[] = [];
   const handleRecords: AgentToolResultHandleRecord[] = [];
   const estimatedBeforeTokens = estimateContextMessagesTokens(messages);
+  const targetTokens = Math.min(
+    limits.softLimitTokens,
+    Math.max(0, params.targetTokens ?? limits.softLimitTokens),
+  );
   let changed = false;
-  if (estimatedBeforeTokens <= limits.softLimitTokens) {
+  if (estimatedBeforeTokens <= targetTokens) {
     return {
       messages,
       changed,
@@ -1112,23 +986,10 @@ export function enforceAgentPromptBudget(params: {
       softLimitTokens: limits.softLimitTokens,
       estimatedBeforeTokens,
       estimatedAfterTokens: estimatedBeforeTokens,
+      overBudget: estimatedBeforeTokens > limits.softLimitTokens,
       reductions,
       handleRecords,
     };
-  }
-
-  const argumentDigestById = buildToolCallArgumentDigestById(messages);
-  const historyCompaction = compactOlderHistory({
-    messages,
-    conversationKey: params.conversationKey,
-    resourceSignature: params.resourceSignature,
-    argumentDigestById,
-    handleRecords,
-  });
-  if (historyCompaction.changed) {
-    messages = historyCompaction.messages;
-    changed = true;
-    addReduction(reductions, "history_checkpoint");
   }
 
   const protectedToolIds = protectedLatestToolCallIds(messages);
@@ -1173,12 +1034,12 @@ export function enforceAgentPromptBudget(params: {
   ];
 
   for (const stage of stages) {
-    if (estimateContextMessagesTokens(messages) <= limits.softLimitTokens) {
+    if (estimateContextMessagesTokens(messages) <= targetTokens) {
       break;
     }
     const reduced = reduceToolMessages({
       messages,
-      softLimitTokens: limits.softLimitTokens,
+      softLimitTokens: targetTokens,
       reductions,
       predicate: stage.predicate,
       kind: stage.kind,
@@ -1193,7 +1054,8 @@ export function enforceAgentPromptBudget(params: {
   }
 
   const estimatedAfterTokens = estimateContextMessagesTokens(messages);
-  if (estimatedAfterTokens > limits.softLimitTokens) {
+  const overBudget = estimatedAfterTokens > limits.softLimitTokens;
+  if (overBudget && !params.allowOverBudget) {
     throw new AgentPromptBudgetError(
       buildGracefulOverBudgetMessage({
         estimatedTokens: estimatedAfterTokens,
@@ -1216,6 +1078,7 @@ export function enforceAgentPromptBudget(params: {
     softLimitTokens: limits.softLimitTokens,
     estimatedBeforeTokens,
     estimatedAfterTokens,
+    overBudget,
     reductions,
     handleRecords,
   };
