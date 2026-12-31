@@ -1,4 +1,21 @@
 .llm-panel {
+  --llm-slate1: var(--material-sidepane, Canvas);
+  --llm-slate2: var(--material-background, Canvas);
+  --llm-slate3: color-mix(in srgb, CanvasText 6%, Canvas);
+  --llm-slate4: color-mix(in srgb, CanvasText 10%, Canvas);
+  --llm-slate6: var(--color-border, color-mix(in srgb, CanvasText 16%, Canvas));
+  --llm-slate8: color-mix(in srgb, CanvasText 26%, Canvas);
+  --llm-slate11: var(--fill-secondary, CanvasText);
+  --llm-slate12: var(--fill-primary, CanvasText);
+  --llm-indigo3: color-mix(in srgb, var(--color-accent, #3584e4) 14%, Canvas);
+  --llm-indigo8: var(--color-accent, #3584e4);
+  --llm-indigo11: light-dark(#174d96, #a3caff);
+  --llm-red2: light-dark(#fff4f3, #371e1c);
+  --llm-red7: light-dark(#edada7, #a65752);
+  --llm-red11: light-dark(#982820, #ffb3a9);
+  --llm-status-error-text: var(--llm-red11);
+  --bui-radius-window: 12px;
+  --bui-shadow-overlay: 0 4px 20px rgb(0 0 0 / 18%);
   --bui-surface: var(--llm-slate1, Canvas);
   --bui-field: var(--llm-slate2, Canvas);
   --bui-inset: var(--llm-slate3);
@@ -78,6 +95,59 @@
 }
 .llm-paper-bar[hidden] {
   display: none;
+}
+.llm-paper-bar:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.llm-source-toggle::after {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-right: 1px solid currentColor;
+  border-bottom: 1px solid currentColor;
+  transform: translateY(-1px) rotate(45deg);
+}
+.llm-source-control[open] > .llm-source-toggle::after {
+  transform: translateY(1px) rotate(225deg);
+}
+.llm-paper-mode:empty {
+  display: none;
+}
+.llm-pdf-modes:not([hidden]) {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: var(--bui-radius-control);
+  background: var(--bui-inset);
+}
+.llm-pdf-modes .llm-pdf-choice {
+  appearance: none;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 4px 8px;
+  min-height: 28px;
+  color: var(--bui-ink-2);
+  font: inherit;
+  font-size: var(--llm-text-small);
+  border: 0.5px solid transparent;
+  border-radius: var(--bui-radius-chip);
+  background: transparent;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.llm-pdf-choice:hover {
+  background: var(--bui-hover);
+}
+.llm-pdf-choice[aria-pressed="true"] {
+  color: var(--bui-accent-ink);
+  background: var(--bui-accent-tint);
+  border-color: var(--bui-line-strong);
+  font-weight: 600;
+}
+.llm-pdf-choice:focus-visible {
+  outline: 2px solid var(--llm-indigo8);
 }
 .llm-source-control {
   position: static;
@@ -572,19 +642,15 @@
   }
 }
 
-/* Only the expanded annotation workflow borrows space from the chat. The
-   stacked native host has auto height, so its actual viewport supplies the
-   budget; shrinking previews, never the compose controls, handles short panes. */
-/* Pro: one body viewport, persistent composer; no stacked annotation drawer. */
-.llm-panel[data-reading-workspace="true"] {
-  container-type: inline-size;
+/* Preserve the host's composer, scrollbar lane and header geometry. */
+.llm-reading-workspace {
+  display: contents;
+}
+.llm-panel[data-reading-workspace="true"]:has(.llm-annotation-drawer[open]) {
   height: var(--llm-workspace-height);
   max-height: var(--llm-workspace-height);
-  min-height: 0;
-  padding: 0;
-  gap: 0;
 }
-.llm-reading-workspace {
+.llm-reading-workspace[data-view="annotations"] {
   display: flex;
   flex: 1 1 0;
   min-height: 0;
@@ -592,22 +658,10 @@
   overflow: hidden;
   position: relative;
 }
-.llm-reading-workspace > .llm-chat-shell {
-  flex: 1 1 0;
-  height: 100%;
-  min-height: 0;
-  max-height: 100%;
-  resize: none;
-}
 .llm-reading-workspace > .llm-chat-shell[hidden],
 .llm-annotation-drawer:not([open]),
 .llm-annotation-drawer [hidden] {
   display: none;
-}
-.llm-panel[data-reading-workspace="true"] > .llm-input-section {
-  flex: 0 0 auto;
-  padding: 0 14px 14px;
-  min-height: 0;
 }
 .llm-annotation-view-header {
   display: flex;
@@ -793,12 +847,6 @@
 }
 
 @container (max-width: 500px) {
-  .llm-reading-workspace .llm-messages {
-    padding: 20px 18px;
-  }
-  .llm-reading-workspace .llm-message-wrapper.user {
-    margin-inline-start: 16px;
-  }
   .llm-annotation-view-header {
     padding-inline: 14px;
   }
@@ -807,9 +855,6 @@
   }
   .llm-annotation-drawer .llm-annotation-status {
     padding-inline: 16px;
-  }
-  .llm-panel[data-reading-workspace="true"] > .llm-input-section {
-    padding-inline: 10px;
   }
 }
 

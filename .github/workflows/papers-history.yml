@@ -40,3 +40,6 @@ jobs:
       - name: Native annotation, Responses, PDF and history workflows
         timeout-minutes: 10
         run: npm run test:papers
+      - name: Native reading, sidebar and citation workflows
+        timeout-minutes: 10
+        run: node scripts/run-ui-regression.mjs
