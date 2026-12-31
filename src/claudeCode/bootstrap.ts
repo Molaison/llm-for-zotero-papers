@@ -1,3 +1,4 @@
+import { fnv1a32 } from "../utils/fnv1a";
 import {
   ensureClaudeProjectSkillStructure,
   getClaudeProjectInstructionFile,
@@ -7,16 +8,7 @@ import {
   getClaudeRuntimeRootDir,
 } from "./projectSkills";
 import { getClaudeManagedInstructionTemplatePref } from "./prefs";
-
-type IOUtilsLike = {
-  exists?: (path: string) => Promise<boolean>;
-  read?: (path: string) => Promise<Uint8Array<ArrayBufferLike> | ArrayBuffer>;
-  write?: (path: string, data: Uint8Array<ArrayBufferLike>) => Promise<number>;
-  makeDirectory?: (
-    path: string,
-    options?: { createAncestors?: boolean; ignoreExisting?: boolean },
-  ) => Promise<void>;
-};
+import { getIOUtils } from "../utils/geckoFs";
 
 const MANAGED_BEGIN_MARKER = "<!-- LLM-FOR-ZOTERO:CLAUDE-MANAGED-BEGIN -->";
 const MANAGED_END_MARKER = "<!-- LLM-FOR-ZOTERO:CLAUDE-MANAGED-END -->";
@@ -29,10 +21,6 @@ const KNOWN_STOCK_BEHAVIOR_FINGERPRINTS = new Set([
   "fnv1a32-15002f10",
   "fnv1a32-bcaf2d1b",
 ]);
-
-function getIOUtils(): IOUtilsLike | undefined {
-  return (globalThis as unknown as { IOUtils?: IOUtilsLike }).IOUtils;
-}
 
 function getBootstrapSettingsTemplate(): string {
   return (
@@ -94,12 +82,7 @@ function normalizeManagedInstructionBlockContent(content: string): string {
 }
 
 function fingerprintText(content: string): string {
-  let hash = 2166136261;
-  for (let index = 0; index < content.length; index += 1) {
-    hash ^= content.charCodeAt(index);
-    hash = Math.imul(hash, 16777619);
-  }
-  return `fnv1a32-${(hash >>> 0).toString(16).padStart(8, "0")}`;
+  return `fnv1a32-${fnv1a32(content)}`;
 }
 
 function behaviorSectionForFingerprint(content: string): string {
@@ -167,12 +150,6 @@ function upgradeManagedInstructionBlock(content: string): string {
     return replacement;
   }
   return `${normalized}\n\n${replacement}`;
-}
-
-export function upgradeManagedInstructionBlockForTests(
-  content: string,
-): string {
-  return upgradeManagedInstructionBlock(content);
 }
 
 async function writeIfMissing(path: string, content: string): Promise<void> {

@@ -1,4 +1,3 @@
-import { appLogger } from "../core/logging";
 import type {
   AgentConfirmationResolution,
   AgentModelMessage,
@@ -12,15 +11,16 @@ import type {
 import { normalizeNoteSourceText } from "../services/notes/noteRendering";
 import type {
   EditableArticleMetadataPatch,
-  EditableArticleMetadataField,
+  ZoteroGateway,
 } from "./services/zoteroGateway";
-import { EDITABLE_ARTICLE_METADATA_FIELDS } from "./services/zoteroGateway";
 import type { PaperContextRef } from "../shared/types";
 import { normalizeToolPaperContext } from "./tools/shared";
 import {
-  METADATA_FIELD_DISPLAY_LABELS,
   formatCreatorsDisplay,
+  metadataFieldLabel,
+  metadataPatchFieldNames,
 } from "./tools/write/mutateLibraryShared";
+import { trimmedStringOrUndefined } from "../core/values";
 
 type LiteratureSearchMode =
   | "recommendations"
@@ -94,10 +94,6 @@ type SearchReviewArgs = {
   query?: string;
 };
 
-function readString(value: unknown): string | undefined {
-  return typeof value === "string" && value.trim() ? value.trim() : undefined;
-}
-
 function readPositiveInt(value: unknown): number | undefined {
   if (typeof value === "number" && Number.isFinite(value) && value > 0) {
     return Math.floor(value);
@@ -112,13 +108,13 @@ function readPositiveInt(value: unknown): number | undefined {
 }
 
 function bareDoi(value: unknown): string | undefined {
-  const doi = readString(value);
+  const doi = trimmedStringOrUndefined(value);
   if (!doi) return undefined;
   return doi.replace(/^https?:\/\/doi\.org\//i, "");
 }
 
 function maybeArxivIdentifier(url: unknown): string | undefined {
-  const raw = readString(url);
+  const raw = trimmedStringOrUndefined(url);
   if (!raw) return undefined;
   const match = /arxiv\.org\/abs\/([\d.]+)/i.exec(raw);
   return match?.[1] ? `arxiv:${match[1]}` : undefined;
@@ -141,7 +137,7 @@ function buildPaperSubtitle(
   const year =
     typeof result.year === "number"
       ? String(result.year)
-      : readString(result.year);
+      : trimmedStringOrUndefined(result.year);
   const authors = Array.isArray(result.authors)
     ? result.authors
         .filter(
@@ -177,11 +173,11 @@ function buildPaperBadges(
 function describeMetadataResult(result: Record<string, unknown>): string {
   const patch = result.patch as Record<string, unknown> | undefined;
   const title =
-    readString(result.displayTitle) ||
-    readString(patch?.title) ||
+    trimmedStringOrUndefined(result.displayTitle) ||
+    trimmedStringOrUndefined(patch?.title) ||
     "Untitled result";
-  const subtitle = readString(result.displaySubtitle) || "";
-  const abstract = readString(patch?.abstractNote) || "";
+  const subtitle = trimmedStringOrUndefined(result.displaySubtitle) || "";
+  const abstract = trimmedStringOrUndefined(patch?.abstractNote) || "";
   const abstractSnippet =
     abstract.length > 220 ? `${abstract.slice(0, 220).trimEnd()}...` : abstract;
   return [title, subtitle, abstractSnippet].filter(Boolean).join("\n");
@@ -226,7 +222,8 @@ function scoreMetadataChoice(
     score += 100;
   }
   const candidateTitle =
-    readString(record.displayTitle) || readString(patch?.title);
+    trimmedStringOrUndefined(record.displayTitle) ||
+    trimmedStringOrUndefined(patch?.title);
   const targetTitle =
     args.title || args.query || getReferencePaperTitle(context);
   if (candidateTitle && targetTitle) {
@@ -243,7 +240,7 @@ function scoreMetadataChoice(
       }
     }
   }
-  const source = readString(record.source)?.toLowerCase();
+  const source = trimmedStringOrUndefined(record.source)?.toLowerCase();
   if (source === "zotero translator") {
     score += 10;
   } else if (source === "crossref") {
@@ -258,11 +255,13 @@ function describeMetadataChoice(record: Record<string, unknown>): {
   badge?: string;
 } {
   const patch = record.patch as Record<string, unknown> | undefined;
-  const source = readString(record.source) || "Metadata result";
+  const source = trimmedStringOrUndefined(record.source) || "Metadata result";
   const title =
-    readString(record.displayTitle) || readString(patch?.title) || source;
+    trimmedStringOrUndefined(record.displayTitle) ||
+    trimmedStringOrUndefined(patch?.title) ||
+    source;
   const subtitle =
-    readString(record.displaySubtitle) ||
+    trimmedStringOrUndefined(record.displaySubtitle) ||
     [source].filter(Boolean).join(" · ") ||
     undefined;
   const doi = bareDoi(patch?.DOI);
@@ -364,7 +363,9 @@ function prepareSearchReview(
     return null;
   }
   const content = result.content as Record<string, unknown>;
-  const mode = readString(content.mode) as LiteratureSearchMode | undefined;
+  const mode = trimmedStringOrUndefined(content.mode) as
+    | LiteratureSearchMode
+    | undefined;
   const results = Array.isArray(content.results) ? content.results : [];
   if (!mode || (results.length === 0 && !content.sessionId)) {
     return null;
@@ -379,9 +380,9 @@ function prepareSearchReview(
       const rowId = `metadata-${index + 1}`;
       rows.push({
         key: rowId,
-        label: readString(record.source) || `Result ${index + 1}`,
+        label: trimmedStringOrUndefined(record.source) || `Result ${index + 1}`,
         before:
-          readString(
+          trimmedStringOrUndefined(
             (record.patch as Record<string, unknown> | undefined)?.url,
           ) ||
           bareDoi((record.patch as Record<string, unknown> | undefined)?.DOI),
@@ -400,8 +401,8 @@ function prepareSearchReview(
     if (!rows.length) return null;
     // Detect high confidence: translator source or DOI match confidence
     const firstRecord = results[0] as Record<string, unknown> | undefined;
-    const source = readString(firstRecord?.source)?.toLowerCase();
-    const matchConf = readString(firstRecord?.matchConfidence);
+    const source = trimmedStringOrUndefined(firstRecord?.source)?.toLowerCase();
+    const matchConf = trimmedStringOrUndefined(firstRecord?.matchConfidence);
     const highConfidence =
       source === "zotero translator" || matchConf === "doi";
     return {
@@ -418,15 +419,21 @@ function prepareSearchReview(
   for (const [index, entry] of results.entries()) {
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
     const record = entry as Record<string, unknown>;
-    const title = readString(record.title);
+    const title = trimmedStringOrUndefined(record.title);
     if (!title) continue;
     papers.push({
-      rowId: readString(record.discoveryPaperId) || `paper-${index + 1}`,
+      rowId:
+        trimmedStringOrUndefined(record.discoveryPaperId) ||
+        `paper-${index + 1}`,
       title,
       subtitle: buildPaperSubtitle(record),
-      body: readString(record.relevanceReason) || readString(record.abstract),
+      body:
+        trimmedStringOrUndefined(record.relevanceReason) ||
+        trimmedStringOrUndefined(record.abstract),
       badges: buildPaperBadges(record),
-      href: readString(record.openAccessUrl) || readString(record.sourceUrl),
+      href:
+        trimmedStringOrUndefined(record.openAccessUrl) ||
+        trimmedStringOrUndefined(record.sourceUrl),
       importIdentifier: buildImportIdentifier(record),
       raw: record,
     });
@@ -435,8 +442,8 @@ function prepareSearchReview(
   return {
     kind: "paper_results",
     mode,
-    source: readString(content.source),
-    query: readString(content.query),
+    source: trimmedStringOrUndefined(content.source),
+    query: trimmedStringOrUndefined(content.query),
     papers,
   };
 }
@@ -507,78 +514,91 @@ function normalizeSearchReviewArgs(args: unknown): SearchReviewArgs {
   const paperContext = validateMetadataPaperContext(record.paperContext);
   return {
     targetCollectionId: readPositiveInt(record.targetCollectionId),
-    destinationLabel: readString(record.destinationLabel),
-    shortfallReason: readString(record.shortfallReason),
-    workflow: readString(record.workflow) as
+    destinationLabel: trimmedStringOrUndefined(record.destinationLabel),
+    shortfallReason: trimmedStringOrUndefined(record.shortfallReason),
+    workflow: trimmedStringOrUndefined(record.workflow) as
       | LiteratureSearchWorkflow
       | undefined,
-    mode: readString(record.mode) as LiteratureSearchMode | undefined,
-    source: readString(record.source) as LiteratureSearchSource | undefined,
+    mode: trimmedStringOrUndefined(record.mode) as
+      | LiteratureSearchMode
+      | undefined,
+    source: trimmedStringOrUndefined(record.source) as
+      | LiteratureSearchSource
+      | undefined,
     limit: readPositiveInt(record.limit),
     libraryID: readPositiveInt(record.libraryID),
     itemId: readPositiveInt(record.itemId),
     paperContext,
-    doi: readString(record.doi),
-    title: readString(record.title),
-    arxivId: readString(record.arxivId),
-    query: readString(record.query),
+    doi: trimmedStringOrUndefined(record.doi),
+    title: trimmedStringOrUndefined(record.title),
+    arxivId: trimmedStringOrUndefined(record.arxivId),
+    query: trimmedStringOrUndefined(record.query),
   };
 }
 
+/** What the metadata cards need from Zotero: the write target and its fields. */
+export type SearchReviewMetadataGateway = Pick<
+  ZoteroGateway,
+  | "resolveMetadataWriteTarget"
+  | "getEditableArticleMetadata"
+  | "metadataPatchRefusal"
+>;
+
 /**
- * Build before/after diff rows by comparing a metadata patch against
- * the current Zotero item's fields. Only includes rows where the value
- * would actually change (new value for empty field, or different value).
+ * The item an applied metadata result writes, resolved by the write path's
+ * own strict resolver. The card reads its "before" values from this item and
+ * the apply names it by id, so the two can never disagree: a named itemId is
+ * taken exactly, and only a call that names none falls back to the paper
+ * context, the turn's paper, or the open item.
+ */
+function resolveSearchMetadataTarget(
+  args: SearchReviewArgs,
+  context: AgentToolContext,
+  zoteroGateway: SearchReviewMetadataGateway,
+): { item: Zotero.Item } | { refusal: string } {
+  return zoteroGateway.resolveMetadataWriteTarget({
+    request: context.request,
+    item: context.item,
+    itemId: args.itemId,
+    paperContext: args.paperContext || getReferencePaperContext(context),
+  });
+}
+
+/**
+ * Build before/after diff rows by comparing a metadata patch against the
+ * fields of the item the write will change. Only includes rows where the
+ * value would actually change (new value for empty field, or different value).
  */
 function buildMetadataDiffRows(
   patch: EditableArticleMetadataPatch,
-  context: AgentToolContext,
-  args: SearchReviewArgs,
-): SearchReviewMetadataRow[] {
+  target: Zotero.Item,
+  zoteroGateway: SearchReviewMetadataGateway,
+): SearchReviewMetadataRow[] | null {
+  // A patch the target's item type cannot take (a DOI on a PDF the model
+  // named by id) would be approved and then refused by the write, so it gets
+  // no rows and no card.
+  if (zoteroGateway.metadataPatchRefusal(target, patch)) return null;
   const rows: SearchReviewMetadataRow[] = [];
-  // Try to get current item snapshot for before values
-  const currentFields: Partial<Record<string, string>> = {};
-  let currentCreatorsDisplay = "";
-  const paperContext = args.paperContext || getReferencePaperContext(context);
-  const itemId =
-    args.itemId ||
-    paperContext?.itemId ||
-    readPositiveInt(context.request.activeItemId);
+  // The same snapshot the write's own readback and the update card read:
+  // every field the item's type has, base-mapped (publicationTitle is
+  // bookTitle on a book section).
+  const snapshot = zoteroGateway.getEditableArticleMetadata(target);
+  const currentFields = (snapshot?.fields || {}) as Partial<
+    Record<string, string>
+  >;
+  const currentCreatorsDisplay = snapshot
+    ? formatCreatorsDisplay(snapshot.creators)
+    : "";
 
-  // We'll try to read from the context item if available
-  if (context.item) {
-    try {
-      for (const fieldName of EDITABLE_ARTICLE_METADATA_FIELDS) {
-        const val = context.item.getField?.(fieldName);
-        if (typeof val === "string" && val.trim()) {
-          currentFields[fieldName] = val.trim();
-        }
-      }
-      const creators = context.item.getCreatorsJSON?.() || [];
-      currentCreatorsDisplay = creators
-        .map((c) => {
-          const rec = c as unknown as Record<string, unknown>;
-          return rec.name
-            ? String(rec.name)
-            : [rec.firstName, rec.lastName].filter(Boolean).join(" ");
-        })
-        .filter(Boolean)
-        .join("; ");
-    } catch (err) {
-      appLogger.warn(
-        "LLM: Review card metadata patch failed (best-effort)",
-        err,
-      );
-    }
-  }
-
-  for (const fieldName of EDITABLE_ARTICLE_METADATA_FIELDS) {
-    if (!Object.prototype.hasOwnProperty.call(patch, fieldName)) continue;
-    const newValue = patch[fieldName as EditableArticleMetadataField] ?? "";
-    const before = currentFields[fieldName] ?? "";
+  // The fields the patch writes, not a fixed article list: a translator's
+  // book patch (edition, series) otherwise produced a card with no rows.
+  for (const fieldName of metadataPatchFieldNames(patch)) {
+    const value = (patch as Record<string, unknown>)[fieldName];
+    const newValue = value === undefined || value === null ? "" : String(value);
+    const before = (currentFields[fieldName] ?? "").trim();
     // Skip fields where value is identical
     if (before === newValue) continue;
-    const label = METADATA_FIELD_DISPLAY_LABELS[fieldName] || fieldName;
+    const label = metadataFieldLabel(fieldName);
     rows.push({
       key: fieldName,
       label,
@@ -615,12 +635,21 @@ export function createSearchLiteratureReviewAction(
   result: AgentToolResult,
   context: AgentToolContext,
   args: unknown,
+  zoteroGateway: SearchReviewMetadataGateway,
 ): AgentPendingAction | null {
   const prepared = prepareSearchReview(result);
   if (!prepared) return null;
   if (prepared.kind === "metadata") {
     const noteContent = buildMetadataNoteTemplate(context, prepared.rows);
     const normalizedArgs = normalizeSearchReviewArgs(args);
+    // No card for a write that cannot happen: the results reach the model as
+    // text, and a direct library_update names the refusal itself.
+    const target = resolveSearchMetadataTarget(
+      normalizedArgs,
+      context,
+      zoteroGateway,
+    );
+    if ("refusal" in target) return null;
     const selectedChoice = resolveMetadataChoice(
       prepared,
       undefined,
@@ -636,9 +665,10 @@ export function createSearchLiteratureReviewAction(
         // Build before/after diff rows for the fields that would change
         const diffRows = buildMetadataDiffRows(
           metadata,
-          context,
-          normalizedArgs,
+          target.item,
+          zoteroGateway,
         );
+        if (!diffRows) return null;
         return {
           toolName: "literature_search",
           mode: "review",
@@ -713,6 +743,12 @@ export function createSearchLiteratureReviewAction(
   }
 
   const normalizedArgs = normalizeSearchReviewArgs(args);
+  // A literature review's card asks whether to import the ticked papers and
+  // cite them, or to cite them without importing.
+  const forLiteratureReview =
+    (result.content as { forLiteratureReview?: unknown })
+      .forLiteratureReview === true;
+  const submitActionIds = forLiteratureReview ? ["cite", "import"] : ["import"];
   return {
     toolName: "literature_review",
     mode: "review",
@@ -731,10 +767,30 @@ export function createSearchLiteratureReviewAction(
     ]
       .filter(Boolean)
       .join("\n"),
-    confirmLabel: "Import selected",
-    selectionAction: { fieldId: "selectedPaperIds", verb: "Import" },
+    confirmLabel: forLiteratureReview
+      ? "Import and cite selected"
+      : "Import selected",
+    selectionAction: {
+      fieldId: "selectedPaperIds",
+      verb: forLiteratureReview ? "Import and cite" : "Import",
+    },
     cancelLabel: "Cancel",
-    actions: getSearchActionButtons(prepared.kind),
+    actions: forLiteratureReview
+      ? [
+          {
+            id: "cite",
+            label: "Cite {count} without importing",
+            style: "secondary" as const,
+            footer: true,
+          },
+          {
+            id: "import",
+            label: "Import and cite selected",
+            style: "primary" as const,
+          },
+          { id: "cancel", label: "Cancel", style: "secondary" as const },
+        ]
+      : getSearchActionButtons(prepared.kind),
     defaultActionId: "import",
     cancelActionId: "cancel",
     fields: [
@@ -767,8 +823,11 @@ export function createSearchLiteratureReviewAction(
           (result.content as { outcome?: string }).outcome === "search_failed"
             ? "Retry finding more"
             : `Find ${Number((result.content as { batchSize?: number }).batchSize) || 5} more`,
-        minSelectedByAction: [{ actionId: "import", min: 1 }],
-        visibleForActionIds: ["import"],
+        minSelectedByAction: submitActionIds.map((actionId) => ({
+          actionId,
+          min: 1,
+        })),
+        visibleForActionIds: submitActionIds,
       },
     ],
   };
@@ -779,6 +838,7 @@ export function resolveSearchLiteratureReview(
   result: AgentToolResult,
   resolution: AgentConfirmationResolution,
   context: AgentToolContext,
+  zoteroGateway: SearchReviewMetadataGateway,
 ): AgentToolReviewResolution {
   const prepared = prepareSearchReview(result);
   const normalizedArgs = input;
@@ -801,7 +861,7 @@ export function resolveSearchLiteratureReview(
   if (prepared.kind === "metadata") {
     if (actionId === "save_note") {
       const noteContent = normalizeNoteSourceText(
-        readString(data.noteContent) ||
+        trimmedStringOrUndefined(data.noteContent) ||
           buildMetadataNoteTemplate(context, prepared.rows),
       );
       return {
@@ -837,17 +897,22 @@ export function resolveSearchLiteratureReview(
       const metadata = bestChoice
         ? buildMetadataUpdatePatch(bestChoice.raw)
         : null;
-      const paperContext =
-        normalizedArgs.paperContext || getReferencePaperContext(context);
-      const itemId =
-        normalizedArgs.itemId ||
-        paperContext?.itemId ||
-        readPositiveInt(context.request.activeItemId);
-      if (!metadata || (!paperContext && !itemId)) {
+      if (!metadata) {
         return {
           kind: "stop",
           finalText:
             "Could not prepare metadata changes from the selected result.",
+        };
+      }
+      const target = resolveSearchMetadataTarget(
+        normalizedArgs,
+        context,
+        zoteroGateway,
+      );
+      if ("refusal" in target) {
+        return {
+          kind: "stop",
+          finalText: `Could not apply the selected metadata: ${target.refusal}.`,
         };
       }
       return {
@@ -856,7 +921,9 @@ export function resolveSearchLiteratureReview(
           name: "library_update",
           arguments: {
             kind: "metadata",
-            ...(paperContext ? { paperContext } : { itemId }),
+            // The exact item the card showed, by id: a paper context would
+            // let the write fall back to another item than the one reviewed.
+            itemId: target.item.id,
             metadata,
           },
           inheritedApproval: {
@@ -875,24 +942,29 @@ export function resolveSearchLiteratureReview(
     if (actionId === "review_changes") {
       const selectedChoice = resolveMetadataChoice(
         prepared,
-        readString(data.selectedMetadataResult),
+        trimmedStringOrUndefined(data.selectedMetadataResult),
         normalizedArgs,
         context,
       );
       const metadata = selectedChoice
         ? buildMetadataUpdatePatch(selectedChoice.raw)
         : null;
-      const paperContext =
-        normalizedArgs.paperContext || getReferencePaperContext(context);
-      const itemId =
-        normalizedArgs.itemId ||
-        paperContext?.itemId ||
-        readPositiveInt(context.request.activeItemId);
-      if (!selectedChoice || !metadata || (!paperContext && !itemId)) {
+      if (!selectedChoice || !metadata) {
         return {
           kind: "stop",
           finalText:
             "Could not prepare metadata changes from the selected result.",
+        };
+      }
+      const target = resolveSearchMetadataTarget(
+        normalizedArgs,
+        context,
+        zoteroGateway,
+      );
+      if ("refusal" in target) {
+        return {
+          kind: "stop",
+          finalText: `Could not apply the selected metadata: ${target.refusal}.`,
         };
       }
       return {
@@ -901,7 +973,7 @@ export function resolveSearchLiteratureReview(
           name: "library_update",
           arguments: {
             kind: "metadata",
-            ...(paperContext ? { paperContext } : { itemId }),
+            itemId: target.item.id,
             metadata,
           },
           inheritedApproval: {

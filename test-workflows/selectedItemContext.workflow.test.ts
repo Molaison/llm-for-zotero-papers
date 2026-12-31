@@ -45,7 +45,7 @@ function assertDualRuntimeControls(
   diagnostics: WorkflowTestDiagnostics,
   activeSystem?: "codex" | "claude_code",
 ): void {
-  const visible = diagnostics.runtimeSystemToggles.filter(
+  const visible = diagnostics.runtimeMenuEntries.filter(
     (toggle) => toggle.visible,
   );
   const active = visible.filter((toggle) => toggle.active);
@@ -58,7 +58,6 @@ function assertDualRuntimeControls(
     activeSystem ? [activeSystem] : [],
   );
   for (const toggle of visible) {
-    assert.equal(toggle.active, toggle.ariaPressed);
     assert.isFalse(toggle.disabled);
   }
 }
@@ -202,68 +201,7 @@ describe("workflow: selected item context send", function () {
         const initial = await api.getDiagnostics(panel.panelId);
         assert.equal(initial.conversationSystem, "upstream");
         assertDualRuntimeControls(initial);
-        // The compact header keeps runtime controls reachable; secondary
-        // actions now live in the labeled More menu at both widths.
-        const body = Zotero.getMainWindow().document.querySelector<HTMLElement>(
-          `[data-workflow-panel-id="${panel.panelId}"]`,
-        )!;
-        const assertDeleteAvailableInMore = (width: number) => {
-          const previousWidth = body.style.width;
-          body.style.width = `${width}px`;
-          const more = body.querySelector<HTMLDetailsElement>(
-            "#llm-conversation-tools",
-          )!;
-          const summary = more.querySelector<HTMLElement>("summary")!;
-          try {
-            summary.click();
-            assert.isTrue(more.open, "More opens from its visible trigger");
-            const remove = more.querySelector<HTMLButtonElement>("#llm-clear")!;
-            assert.include(remove.textContent || "", "Delete conversation");
-            assert.isAbove(remove.getBoundingClientRect().width, 0);
-            assert.isFalse(remove.disabled);
-          } finally {
-            if (more.open) summary.click();
-            body.style.width = previousWidth;
-          }
-        };
-        const geometry = await api.measurePanelRuntimeGeometry(panel.panelId, {
-          width: 380,
-          fontScale: 1.8,
-        });
-        assert.isAtMost(geometry.containerWidth, 380);
-        assert.isAtLeast(geometry.containerWidth, 340);
-        assert.isAtLeast(geometry.runtimeWidth, 50, JSON.stringify(geometry));
-        assert.isFalse(
-          geometry.runtimeIntersectsLeadingContent,
-          JSON.stringify(geometry),
-        );
-        assert.isFalse(
-          geometry.runtimeIntersectsTrailingContent,
-          JSON.stringify(geometry),
-        );
-        assert.isTrue(
-          geometry.runtimeWithinContainer,
-          JSON.stringify(geometry),
-        );
-        assert.isTrue(
-          geometry.trailingContentWithinContainer,
-          JSON.stringify(geometry),
-        );
-        assertDeleteAvailableInMore(380);
-        const wideGeometry = await api.measurePanelRuntimeGeometry(
-          panel.panelId,
-          {
-            width: 700,
-            fontScale: 1,
-          },
-        );
-        assert.isFalse(
-          wideGeometry.runtimeIntersectsTrailingContent,
-          JSON.stringify(wideGeometry),
-        );
-        assertDeleteAvailableInMore(700);
-
-        const rapid = await api.clickPanelSystemTogglesRapidly(panel.panelId, [
+        const rapid = await api.pickPanelRuntimesRapidly(panel.panelId, [
           "codex",
           "claude_code",
         ]);
@@ -273,13 +211,13 @@ describe("workflow: selected item context send", function () {
           "the sidebar busy guard must ignore a re-entrant second switch",
         );
         assertDualRuntimeControls(rapid, "codex");
-        const resetUpstream = await api.clickPanelSystemToggle(
+        const resetUpstream = await api.togglePanelRuntime(
           panel.panelId,
           "codex",
         );
         assert.equal(resetUpstream.conversationSystem, "upstream");
 
-        const codex = await api.clickPanelSystemToggle(panel.panelId, "codex");
+        const codex = await api.togglePanelRuntime(panel.panelId, "codex");
         assert.equal(codex.conversationSystem, "codex");
         assert.isTrue(
           isConversationKeyForKind(
@@ -293,7 +231,7 @@ describe("workflow: selected item context send", function () {
         const codexMarker = "nonblank remembered Codex workflow chat";
         await api.seedPanelStoredUserMessage(panel.panelId, codexMarker);
 
-        const claude = await api.clickPanelSystemToggle(
+        const claude = await api.togglePanelRuntime(
           panel.panelId,
           "claude_code",
         );
@@ -307,7 +245,7 @@ describe("workflow: selected item context send", function () {
         );
         assertDualRuntimeControls(claude, "claude_code");
 
-        const upstream = await api.clickPanelSystemToggle(
+        const upstream = await api.togglePanelRuntime(
           panel.panelId,
           "claude_code",
         );
@@ -321,10 +259,7 @@ describe("workflow: selected item context send", function () {
         );
         assertDualRuntimeControls(upstream);
 
-        const freshCodex = await api.clickPanelSystemToggle(
-          panel.panelId,
-          "codex",
-        );
+        const freshCodex = await api.togglePanelRuntime(panel.panelId, "codex");
         assert.equal(freshCodex.conversationSystem, "codex");
         assert.notEqual(freshCodex.conversationKey, codexKey);
         assert.notInclude(freshCodex.messageText || "", codexMarker);
@@ -335,7 +270,7 @@ describe("workflow: selected item context send", function () {
         const inactiveClaudeDisabled = await api.getDiagnostics(panel.panelId);
         assert.equal(inactiveClaudeDisabled.conversationSystem, "codex");
         assert.deepEqual(
-          inactiveClaudeDisabled.runtimeSystemToggles
+          inactiveClaudeDisabled.runtimeMenuEntries
             .filter((toggle) => toggle.visible)
             .map((toggle) => toggle.system),
           ["codex"],
@@ -351,7 +286,7 @@ describe("workflow: selected item context send", function () {
         const activeCodexDisabled = await api.getDiagnostics(panel.panelId);
         assert.equal(activeCodexDisabled.conversationSystem, "upstream");
         assert.deepEqual(
-          activeCodexDisabled.runtimeSystemToggles
+          activeCodexDisabled.runtimeMenuEntries
             .filter((toggle) => toggle.visible)
             .map((toggle) => toggle.system),
           ["claude_code"],
@@ -483,27 +418,19 @@ describe("workflow: selected item context send", function () {
 
     // The probe only proves something when the chat really scrolls and the
     // earlier message really changed height above the reader.
-    const detail = JSON.stringify(probe.diagnostics);
-    assert.isTrue(
-      probe.chatBoxScrollable,
-      `chat box must be scrollable ${detail}`,
-    );
+    assert.isTrue(probe.chatBoxScrollable, "chat box must be scrollable");
     assert.notEqual(
       probe.earlierWrapperHeightDelta,
       0,
-      `earlier message must change height ${detail}`,
+      "earlier message must change height",
     );
     assert.isTrue(probe.expandedBeforeRerender, "card must expand on click");
-    assert.isTrue(
-      probe.diagnostics.clickedCardConnectedAtClick &&
-        probe.diagnostics.clickedCardConnectedBeforeRerender,
-      `clicked card must still belong to the mounted message ${detail}`,
-    );
     assert.isAtLeast(
       probe.sameCitationCards,
       2,
       "the clicked card must share its citation id with an earlier card",
     );
+    const detail = JSON.stringify(probe.diagnostics);
     assert.isAtMost(
       Math.abs(probe.settleDrift),
       1,

@@ -1,3 +1,5 @@
+import { sanitizeText } from "../../utils/textSanitization";
+
 const SECTION_ONLY_LABELS = new Set([
   "abstract",
   "background",
@@ -23,7 +25,7 @@ const SECTION_ONLY_LABELS = new Set([
 ]);
 
 const INLINE_CITATION_LEADING_CUE_PATTERN =
-  /^(?:e\.?\s*g\.?|i\.?\s*e\.?|see(?:\s+also)?|cf\.?|compare|for\s+example|for\s+instance|such\s+as|as\s+in|and\b|&)\s*[:,]?\s*/i;
+  /^(?:(?:e\.?\s*g\.?|i\.?\s*e\.?|cf\.?)(?=\s*[:,]|\s|$)|(?:see(?:\s+also)?|compare|for\s+example|for\s+instance|such\s+as|as\s+in|and)\b|&)\s*[:,]?\s*/i;
 
 export type ParsedCitationLabel = {
   sourceLabel: string;
@@ -38,35 +40,7 @@ export type ParsedCitationLabel = {
 };
 
 function sanitizeCitationText(value: unknown): string {
-  const text = typeof value === "string" ? value : "";
-  let out = "";
-  for (let index = 0; index < text.length; index += 1) {
-    const code = text.charCodeAt(index);
-    if (
-      code <= 0x08 ||
-      code === 0x0b ||
-      code === 0x0c ||
-      (code >= 0x0e && code <= 0x1f)
-    ) {
-      continue;
-    }
-    if (code >= 0xd800 && code <= 0xdbff) {
-      const next = text.charCodeAt(index + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        out += text[index] + text[index + 1];
-        index += 1;
-      } else {
-        out += "\uFFFD";
-      }
-      continue;
-    }
-    if (code >= 0xdc00 && code <= 0xdfff) {
-      out += "\uFFFD";
-      continue;
-    }
-    out += text[index];
-  }
-  return out;
+  return typeof value === "string" ? sanitizeText(value) : "";
 }
 
 export function isCitationControlCharCode(code: number): boolean {
@@ -134,37 +108,6 @@ export function normalizeCitationLabelForMatch(value: unknown): string {
     .trim();
 }
 
-function normalizeCitationLabelForCompatibility(value: unknown): string {
-  const label = normalizeWrappedCitationLabel(value);
-  if (!label) return "";
-  return label
-    .replace(/^\(+|\)+$/g, "")
-    .normalize("NFKC")
-    .replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, " ")
-    .replace(/&/g, " and ")
-    .replace(
-      /,\s*(?:pages?|p\.?|pp\.?)\s+[A-Za-z0-9ivxlcdmIVXLCDM]+(?:\s*[-\u2010-\u2015]\s*[A-Za-z0-9ivxlcdmIVXLCDM]+)?\s*$/i,
-      "",
-    )
-    .replace(/[^\p{L}\p{N}]+/gu, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .toLowerCase();
-}
-
-export function citationLabelsCompatible(
-  sourceLabel: string,
-  requestedLabel: string,
-): boolean {
-  const sourceExact = normalizeCitationLabelForMatch(sourceLabel);
-  const requestedExact = normalizeCitationLabelForMatch(requestedLabel);
-  if (!sourceExact || !requestedExact) return false;
-  if (sourceExact === requestedExact) return true;
-  const sourceCore = normalizeCitationLabelForCompatibility(sourceLabel);
-  const requestedCore = normalizeCitationLabelForCompatibility(requestedLabel);
-  return Boolean(sourceCore && requestedCore && sourceCore === requestedCore);
-}
-
 function citationInnerText(value: unknown): string {
   return normalizeWrappedCitationLabel(value)
     .replace(/^\(|\)$/g, "")
@@ -188,6 +131,15 @@ export function isNonSourceCitationLabel(value: string): boolean {
     SECTION_ONLY_LABELS.has(leadingSegment)
   ) {
     return true;
+  }
+  // Treat author-year citations like "(Box, 1976)" or "(Box & Jenkins, 1970)"
+  // as genuine source citations rather than figure/box labels ("Box 1").
+  if (
+    /^box(?:\s+(?:and|&)\s+[^,]+|\s+et\s+al\.?)?,\s*(?:1[89]\d{2}|20\d{2})[a-z]?(?:\b|$)/i.test(
+      inner,
+    )
+  ) {
+    return false;
   }
   return (
     /^(?:caption|legend|figure caption|fig\.?\s+caption|table caption)$/i.test(
@@ -242,7 +194,7 @@ function looksLikeSourceCitationLabel(value: string): boolean {
   return /^[\p{L}][^()]{1,160}$/u.test(inner) && /[,;&]/.test(inner);
 }
 
-function stripLeadingInlineCitationCue(value: string): {
+export function stripLeadingInlineCitationCue(value: string): {
   stripped: string;
   consumed: number;
 } {
@@ -320,10 +272,51 @@ function parseCitationParts(
   };
 }
 
+const PAIRED_EMPHASIS_PATTERN = /^(\*{1,3}|_{1,3})(\S(?:.*\S)?)\1$/;
+/** An em or en dash, or "--"; a single "-" is a Markdown list bullet. */
+const LEADING_ATTRIBUTION_DASH_PATTERN =
+  /^(?:[\u2014\u2013\u2015]|-{2,3}(?=\s))\s*/;
+/**
+ * An attribution line written without parentheses ("— Smith et al., 2020")
+ * must end with its year, so a dash-led prose line that merely mentions a
+ * year ("— In 2020, the authors showed …") stays prose.
+ */
+const UNWRAPPED_ATTRIBUTION_LABEL_PATTERN =
+  /^\p{Lu}[\p{L}'’-]+(?:\s+et\s+al\.?|\s+(?:and|&)\s+\p{Lu}[\p{L}'’-]+)?,\s+(?:(?:19|20)\d{2}[a-z]?|n\.d\.?)(?:,\s*page\s+[^,;()]+)?$/u;
+
+function stripPairedEmphasis(value: string): string {
+  let text = value;
+  for (;;) {
+    const match = PAIRED_EMPHASIS_PATTERN.exec(text);
+    if (!match) return text;
+    text = match[2].trim();
+  }
+}
+
+/**
+ * The label text inside the decoration models add to an attribution line:
+ * Markdown emphasis around it ("**(Smith, 2020)**", "*(Smith, 2020)*") and a
+ * leading dash ("— (Smith, 2020)", "— Smith, 2020"). A dash-led label without
+ * parentheses is returned wrapped when it ends in a year. Undecorated text is
+ * returned unchanged, so plain prose is still judged by the strict parser.
+ */
+export function stripCitationLabelDecoration(value: string): string {
+  const normalized = normalizeCitationText(value);
+  let text = stripPairedEmphasis(normalized);
+  const dash = LEADING_ATTRIBUTION_DASH_PATTERN.exec(text);
+  if (!dash) return text;
+  text = stripPairedEmphasis(text.slice(dash[0].length).trim());
+  if (text.startsWith("(")) return text;
+  const unwrapped = text.replace(/(?<!\bn\.d)\.$/, "");
+  return UNWRAPPED_ATTRIBUTION_LABEL_PATTERN.test(unwrapped)
+    ? `(${unwrapped})`
+    : normalized;
+}
+
 export function parseStandaloneCitationLabel(
   value: string,
 ): ParsedCitationLabel | null {
-  const normalized = normalizeCitationText(value);
+  const normalized = stripCitationLabelDecoration(value);
   if (!normalized) return null;
 
   const wrappedMatch = normalized.match(/^\((.+)\)$/);

@@ -181,7 +181,6 @@ export class AttachmentReadService {
 
   async readAttachmentContent(params: {
     attachmentId: number;
-    itemId?: number;
     maxChars?: number;
   }): Promise<AttachmentReadResult> {
     const info = this.zoteroGateway.getAttachmentInfo({
@@ -189,11 +188,6 @@ export class AttachmentReadService {
     });
     if (!info) {
       throw new Error(`Attachment ${params.attachmentId} not found`);
-    }
-
-    const itemId = info.parentItemId || info.attachmentId;
-    if (params.itemId && params.itemId !== itemId) {
-      throw new Error("The requested Zotero item and attachment do not match.");
     }
 
     const attachmentSupport = resolveContextAttachmentSupportFromMetadata({
@@ -222,7 +216,7 @@ export class AttachmentReadService {
     if (category === "pdf") {
       return {
         ...baseResult,
-        note: `Use paper_read with target:{itemId:${itemId},contextItemId:${info.attachmentId}}. Use mode:'targeted' for text evidence or mode:'visual' for rendered pages.`,
+        note: "Use paper_read to read PDF content: mode:'targeted' for text evidence, mode:'visual' for rendered pages.",
       };
     }
 

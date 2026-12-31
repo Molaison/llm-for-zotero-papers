@@ -38,8 +38,9 @@ describe("workflow: native source-note copy", function () {
         blob: new win.Blob([pixels], { type: "image/png" }),
         parentItemID: source.id,
       });
-      // Use the note editor's native serialization, including the real image
-      // dimensions. Opening a note otherwise races this exact copy check.
+      // Use the editor's native serialization, including the embedded PNG's
+      // intrinsic size. Otherwise Zotero can normalize the fixture between
+      // the snapshot and the exact comparison below.
       source.setNote(
         `<div data-schema-version="9"><p><strong>Original provenance</strong></p>
 <p><strong>Model response:</strong> original-model</p>
@@ -101,7 +102,6 @@ describe("workflow: native source-note copy", function () {
       assert.isTrue(result.ok, JSON.stringify(result.content));
       assert.isTrue(
         result.actionReceipts!.some((receipt) => receipt.status === "applied"),
-        JSON.stringify(result.actionReceipts),
       );
       const created = destination
         .getChildItems()

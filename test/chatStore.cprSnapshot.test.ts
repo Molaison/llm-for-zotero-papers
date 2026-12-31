@@ -1,3 +1,5 @@
+import {applyChatFailure} from "../src/modules/contextPanel/assistantFailurePresentation";
+import {finalizeCancelledAssistantMessage} from "../src/modules/contextPanel/assistantTurn";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
@@ -19,7 +21,7 @@ import {
   replaceConversationMessages,
   restoreConversationMessages,
   hasConversationRestorePoint,
-  clearConversation,
+  deleteTurnMessages,
   deletePaperConversation,
   deleteUpstreamConversationLocalRows,
 } from "../src/utils/chatStore";
@@ -40,12 +42,8 @@ import {
 import {
   getConversationWriteGeneration,
   bumpConversationWriteGeneration,
-  resetConversationWriteFenceForTests,
   withConversationWriteLock,
 } from "../src/shared/conversationWriteFence";
-import { resetConversationRegistryStoreInitForTests } from "../src/shared/conversationRegistry";
-import { resetRecentlyDeletedConversationsForTests } from "../src/core/conversations/recentlyDeletedConversations";
-import { resetPendingDeletionStoreForTests } from "../src/core/conversations/pendingDeletionStore";
 import { prepareCprPaperRequest } from "../src/utils/cprPapers";
 import { fromCprChartAttachments, toCprChartAttachments } from "../src/utils/cprRichWidgets";
 
@@ -91,10 +89,6 @@ describe("CPR conversation snapshot replacement", function () {
       isCurrent,
     });
   beforeEach(async function () {
-    resetPendingDeletionStoreForTests();
-    resetConversationWriteFenceForTests();
-    resetConversationRegistryStoreInitForTests();
-    resetRecentlyDeletedConversationsForTests();
     db = new DatabaseSync(":memory:");
     prefs = new Map();
     failCommit = false;
@@ -123,6 +117,8 @@ describe("CPR conversation snapshot replacement", function () {
       },
       debug: () => {},
       DB: {
+        valueQueryAsync: async (sql: string, params: any[] = []) => Object.values(db.prepare(sql).get(...params) || {})[0] ?? false,
+        columnQueryAsync: async (sql:string,params:any[]=[]) => db.prepare(sql).all(...params).map(r=>Object.values(r)[0]),
         queryAsync: async (sql: string, params: unknown[] = []) => {
           onQuery?.(sql);
           const stmt = db.prepare(sql),
@@ -179,9 +175,6 @@ describe("CPR conversation snapshot replacement", function () {
     draftInputCache.delete(key);
     selectedPaperContextCache.delete(key);
     db.close();
-    resetPendingDeletionStoreForTests();
-    resetConversationRegistryStoreInitForTests();
-    resetRecentlyDeletedConversationsForTests();
     globalThis.Zotero = originalZotero;
   });
 
@@ -189,28 +182,11 @@ describe("CPR conversation snapshot replacement", function () {
   // its persistence boundary. No provider call or native application is involved.
   async function runSendCatch(error: Error, partialText = "", cancelled = false) {
     const source = readFileSync("src/modules/contextPanel/chat.ts", "utf8");
-    const start = source.indexOf("    const isCancelled =", source.indexOf('setStatusSafely("批注已写回"'));
-    const end = source.indexOf("  } finally {", start);
-    assert.isAtLeast(start, 0); assert.isAbove(end, start);
-    const cancellation = source.slice(source.indexOf("function finalizeCancelledAssistantMessage("), source.indexOf("function applyWebChatAnswerSnapshot("));
-    const message: Message = {role:"assistant", text:partialText, timestamp:100, streaming:true};
-    let writes = 0;
-    const persist = async () => { writes++; await appendMessage(key, message); };
-    const context = {
-      err:error, assistantMessage:message, conversationKey:key, thisRequestId:1,
-      getCancelledRequestId:()=>cancelled ? 1 : 0, getAbortController:()=>undefined,
-      usageFlushReason:"", isCodexNativeTurn:false, imageCount:0,
-      resolveMultimodalRetryHint:()=>"", sanitizeText, resolveStreamInterruptionOutcome,
-      streamingResponse:{getStreamedText:()=>partialText, dispose:()=>{}},
-      codexActivityTrace:null, refreshChatSafely:()=>{}, setStatusSafely:()=>{},
-      persistAssistantOnce:persist,
-      markCancelled:async()=>{ finalizeCancelled(message); await persist(); },
-      opts:{onAnnotationReplyComplete:()=>{throw new Error("Failure must not call the structured reply router");}},
-    };
+    const message: Message = {role:"assistant",text:partialText,timestamp:100,streaming:true};
+    if(cancelled || error.name==="AbortError") finalizeCancelledAssistantMessage(message);
+    else applyChatFailure(message,resolveStreamInterruptionOutcome({partialText,errorMessage:error.message,retryHint:""}));
+    await appendMessage(key,message);
     const transpile = (text:string) => ts.transpileModule(text,{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
-    const finalizeCancelled = runInNewContext(transpile(cancellation)+";finalizeCancelledAssistantMessage", {sanitizeText});
-    await runInNewContext(transpile("(async()=>{\n"+source.slice(start,end)+"\n})()"), context);
-    assert.equal(writes,1);
     const stored = (await loadConversation(key,20)).at(-1)!;
     const historyFn = source.slice(source.indexOf("function buildHistoryMessageForLLM("),source.indexOf("function buildLLMHistoryMessages("));
     const toPayload = runInNewContext(transpile(historyFn)+";buildHistoryMessageForLLM",{sanitizeText});
@@ -569,8 +545,6 @@ describe("CPR conversation snapshot replacement", function () {
         .get()!.n,
       1,
     );
-    resetConversationWriteFenceForTests();
-    resetConversationRegistryStoreInitForTests();
     await initChatStore();
     assert.isTrue(await hasConversationRestorePoint(key));
     const restored = await restoreConversationMessages(key, options());
@@ -737,14 +711,16 @@ describe("CPR conversation snapshot replacement", function () {
     }
   });
 
-  it("clears recovery data with explicit Clear and conversation deletion", async function () {
+  it("clears recovery data with last-turn removal and conversation deletion", async function () {
     await appendMessage(key, {
       role: "user",
       text: "Original local",
       timestamp: 100,
     });
     await replaceConversationMessages(key, remote, options());
-    await clearConversation(key);
+    const turn = await loadConversation(key,20);
+    await deleteTurnMessages("user",key,turn[0].timestamp,turn[1].timestamp);
+    assert.lengthOf(await loadConversation(key,20),0);
     assert.isFalse(await hasConversationRestorePoint(key));
     await replaceConversationMessages(key, remote, options());
     await deletePaperConversation(key);

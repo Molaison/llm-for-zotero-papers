@@ -23,7 +23,6 @@ import {
   formatPaperCitationLabel,
   formatPaperSourceLabel,
 } from "../../../services/paperContent/paperAttribution";
-import { neverSelected } from "../guidance";
 import { ok, fail, validateObject } from "../shared";
 import { getLocalParentPath } from "../../../utils/localPath";
 import { executeExternalMutation } from "../../services/externalMutationCoordinator";
@@ -33,7 +32,10 @@ import {
 } from "../../store/journalRecoveryBlobStore";
 import { FILE_IO_CONTENT_FIELDS } from "../../toolArgumentFields";
 import { isMalformedToolArgumentsDiagnostic } from "../../toolArgumentDiagnostics";
-import { stripMineruSourceImageEmbedsFromMarkdown } from "../../../services/mineru/mineruCache";
+import {
+  getMineruCacheDir,
+  stripMineruSourceImageEmbedsFromMarkdown,
+} from "../../../services/mineru/mineruCache";
 import { collectRequestPaperContexts } from "../requestPaperContexts";
 
 type FileIOInput = {
@@ -241,6 +243,32 @@ function readFirstNamedStringField(
   return null;
 }
 
+/**
+ * Whether a file_io call reads from the plugin's own data folder (the MinerU
+ * cache, which holds parsed text and figure crops). That is evidence the agent
+ * gathered, not an action on the user's system. Works on the raw model
+ * arguments because the trace labels a call before it is validated.
+ */
+export function isPluginDataReadCall(args: unknown): boolean {
+  const a =
+    args && typeof args === "object" ? (args as Record<string, unknown>) : {};
+  const filePath = readFirstStringField(a, FILE_IO_PATH_FIELDS) || "";
+  if (!filePath) return false;
+  const hasContent = readFirstStringField(a, FILE_IO_CONTENT_FIELDS) !== null;
+  if (normalizeFileIOActionFromArgs(a, { filePath, hasContent }) !== "read") {
+    return false;
+  }
+  let cacheDir = "";
+  try {
+    cacheDir = normalizePathForPrefix(getMineruCacheDir());
+  } catch {
+    return false;
+  }
+  if (!cacheDir) return false;
+  const normalized = normalizePathForPrefix(filePath);
+  return normalized === cacheDir || normalized.startsWith(`${cacheDir}/`);
+}
+
 export function summarizeFileIOCall(args: unknown): string | null {
   const a =
     args && typeof args === "object" ? (args as Record<string, unknown>) : {};
@@ -291,20 +319,6 @@ async function fileExists(filePath: string): Promise<boolean | null> {
     }
   }
   return null;
-}
-
-async function removeFileIfExists(filePath: string): Promise<void> {
-  const IOUtils = (globalThis as any).IOUtils;
-  if (IOUtils?.remove) {
-    await IOUtils.remove(filePath, { ignoreAbsent: true });
-    return;
-  }
-  const OSFile = (globalThis as any).OS?.File;
-  if (OSFile?.remove) {
-    await OSFile.remove(filePath, { ignoreAbsent: true });
-    return;
-  }
-  throw new Error("File removal is not available in this Zotero environment");
 }
 
 async function ensureDirectoryExists(directoryPath: string): Promise<void> {
@@ -636,6 +650,8 @@ export function createFileIOTool(): AgentWriteToolDefinition<
   unknown
 > {
   return {
+    resolveWorkCategory: (args) =>
+      isPluginDataReadCall(args) ? "retrieval" : undefined,
     describeAction: async (input, context) => {
       if (input.action !== "write") return [];
       const bundle = await resolveFileWriteBundle(input, context);
@@ -716,19 +732,9 @@ export function createFileIOTool(): AgentWriteToolDefinition<
       workCategory: "external_system",
     },
 
-    guidance: {
-      matches: neverSelected,
-      instruction:
-        "Use file_io to read or write files on the user's filesystem. " +
-        "For ordinary Zotero paper summaries, methods, key points, and targeted Q&A, use paper_read instead of direct MinerU cache reads. " +
-        "Use file_io for explicit filesystem tasks or direct MinerU manifest/section cache inspection. " +
-        "Common uses: write a Python/R script before running it with run_command, read a CSV/JSON data file, " +
-        "save analysis results to the user's Desktop, export formatted bibliographies. " +
-        "Always use absolute paths.",
-    },
-
     presentation: {
       label: "File I/O",
+      traceIcon: "file",
       buildTraceArgDetails: ({ args }) => buildFileIOTraceArgDetails(args),
       buildTraceCodeBlock: ({ args }) => buildFileIOTraceCodeBlock(args),
       summaries: {

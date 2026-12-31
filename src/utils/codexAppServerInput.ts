@@ -1,7 +1,7 @@
-import type { AgentModelContentPart, AgentModelMessage } from "../agent/types";
 import { parseDataUrl } from "../shared/dataUrl";
 import type { ChatMessage, MessageContent } from "../shared/llm";
 import { fileUrlToPath } from "./pathFileUrl";
+import { getIOUtils, getOSFile, pathExists } from "./geckoFs";
 import { joinLocalPath } from "./localPath";
 
 export type CodexAppServerUserInput =
@@ -40,41 +40,6 @@ export type CodexAppServerPreparedTurn = {
 
 const MAX_APP_SERVER_IMAGE_FILES = 128;
 
-type IOUtilsLike = {
-  exists?: (path: string) => Promise<boolean>;
-  write?: (path: string, data: Uint8Array) => Promise<unknown>;
-  getChildren?: (path: string) => Promise<string[]>;
-  remove?: (
-    path: string,
-    options?: { recursive?: boolean; ignoreAbsent?: boolean },
-  ) => Promise<void>;
-  makeDirectory?: (
-    path: string,
-    options?: { createAncestors?: boolean; ignoreExisting?: boolean },
-  ) => Promise<void>;
-};
-
-type OSFileLike = {
-  exists?: (path: string) => Promise<boolean>;
-  writeAtomic?: (path: string, data: Uint8Array) => Promise<void>;
-  remove?: (
-    path: string,
-    options?: { ignoreAbsent?: boolean },
-  ) => Promise<void>;
-  makeDir?: (
-    path: string,
-    options?: { from?: string; ignoreExisting?: boolean },
-  ) => Promise<void>;
-};
-
-function getIOUtils(): IOUtilsLike | undefined {
-  return (globalThis as unknown as { IOUtils?: IOUtilsLike }).IOUtils;
-}
-
-function getOSFile(): OSFileLike | undefined {
-  return (globalThis as { OS?: { File?: OSFileLike } }).OS?.File;
-}
-
 function getWritableRoot(): string {
   const zotero = Zotero as unknown as {
     DataDirectory?: { dir?: string };
@@ -97,26 +62,6 @@ function getAppServerImageDir(): string {
     getWritableRoot(),
     "llm-for-zotero-codex-app-server-images",
   );
-}
-
-async function pathExists(path: string): Promise<boolean> {
-  const io = getIOUtils();
-  if (io?.exists) {
-    try {
-      return Boolean(await io.exists(path));
-    } catch {
-      return false;
-    }
-  }
-  const osFile = getOSFile();
-  if (osFile?.exists) {
-    try {
-      return Boolean(await osFile.exists(path));
-    } catch {
-      return false;
-    }
-  }
-  return false;
 }
 
 async function ensureDir(path: string): Promise<void> {
@@ -466,73 +411,6 @@ function extractChatDeveloperInstructions(
   return instructionParts.length ? instructionParts.join("\n\n") : undefined;
 }
 
-function splitAgentContent(content: AgentModelMessage["content"]): {
-  text: string;
-  imageUrls: string[];
-} {
-  if (typeof content === "string") {
-    return { text: content, imageUrls: [] };
-  }
-
-  const lines: string[] = [];
-  const imageUrls: string[] = [];
-  for (const part of content) {
-    if (part.type === "text") {
-      const text = part.text.trim();
-      if (text) lines.push(text);
-      continue;
-    }
-    if (part.type === "image_url") {
-      imageUrls.push(part.image_url.url);
-      continue;
-    }
-    lines.push(`[Prepared file: ${part.file_ref.name}]`);
-  }
-
-  return {
-    text: lines.join("\n\n"),
-    imageUrls,
-  };
-}
-
-function extractAgentSystemInstructions(
-  messages: readonly AgentModelMessage[],
-): string | undefined {
-  const instructionParts: string[] = [];
-  for (const message of messages) {
-    if (message.role !== "system") continue;
-    const { text } = splitAgentContent(message.content);
-    const normalized = text.trim();
-    if (normalized) instructionParts.push(normalized);
-  }
-  return instructionParts.length ? instructionParts.join("\n\n") : undefined;
-}
-
-function getAgentRoleLabel(
-  role: Exclude<AgentModelMessage, { role: "tool" }>["role"],
-): "System" | "Assistant" | "User" {
-  return role === "system"
-    ? "System"
-    : role === "assistant"
-      ? "Assistant"
-      : "User";
-}
-
-async function buildLegacyAgentMessageInput(
-  message: Exclude<AgentModelMessage, { role: "tool" }>,
-): Promise<CodexAppServerUserInput[]> {
-  const { text, imageUrls } = splitAgentContent(message.content);
-  const fallbackText = imageUrls.length
-    ? `[${imageUrls.length} image(s) attached]`
-    : "";
-  const input: CodexAppServerUserInput[] = [];
-  pushTextInput(input, text || fallbackText, getAgentRoleLabel(message.role));
-  for (const url of imageUrls) {
-    input.push(await buildImageInput(url));
-  }
-  return input;
-}
-
 export async function prepareCodexAppServerChatTurn(
   messages: ChatMessage[],
 ): Promise<CodexAppServerPreparedTurn> {
@@ -590,82 +468,41 @@ export async function buildLegacyCodexAppServerChatInput(
   return input.length ? input : [{ type: "text", text: "" }];
 }
 
-export async function extractLatestCodexAppServerUserInput(
-  messages: AgentModelMessage[],
-): Promise<CodexAppServerUserInput[]> {
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    const message = messages[i];
-    if (message.role !== "user") continue;
-    return buildTurnInput(splitAgentContent(message.content));
-  }
-  return [{ type: "text", text: "" }];
-}
-
-export async function prepareCodexAppServerAgentTurn(
-  messages: AgentModelMessage[],
-): Promise<CodexAppServerPreparedTurn> {
-  const seededMessages = messages.filter(
-    (message): message is Exclude<AgentModelMessage, { role: "tool" }> =>
-      message.role !== "tool",
-  );
-  const developerInstructions = extractAgentSystemInstructions(messages);
-  const visibleHistoryMessages = seededMessages.filter(
-    (message) => message.role !== "system",
-  );
-
+/**
+ * Puts a Codex turn's past-chat block into its `turn/start` input, as its own
+ * text item, so it stays in the thread right before the question.
+ *
+ * - Turn input (`legacy` false): the block goes first, before the question
+ *   and before any "Zotero context for this turn … User request:" prefix,
+ *   so it never reads as part of the user's request.
+ * - Legacy flattened input (thread/inject_items unsupported; the input holds
+ *   the whole labelled transcript): the block goes right before the latest
+ *   "User:" item, not at the start of the transcript.
+ *
+ * Skill inputs are added after this (applyNativeSkillInputs): structured
+ * skill items go first and fallback $mentions on the last text item, which is
+ * still the question.
+ */
+export function insertCodexPastChatTurnInput(
+  input: CodexAppServerUserInput[],
+  block: string | undefined,
+  options: { legacy: boolean },
+): CodexAppServerUserInput[] {
+  if (!block?.trim()) return input;
+  const item: CodexAppServerUserInput = { type: "text", text: block };
+  if (!options.legacy) return [item, ...input];
   let latestUserIndex = -1;
-  for (let i = visibleHistoryMessages.length - 1; i >= 0; i -= 1) {
-    if (visibleHistoryMessages[i]?.role === "user") {
-      latestUserIndex = i;
+  for (let index = input.length - 1; index >= 0; index -= 1) {
+    const entry = input[index];
+    if (entry?.type === "text" && entry.text.startsWith("User:\n")) {
+      latestUserIndex = index;
       break;
     }
   }
-
-  const historyItemsToInject: CodexAppServerHistoryItem[] = [];
-  const historyMessages =
-    latestUserIndex >= 0
-      ? visibleHistoryMessages.slice(0, latestUserIndex)
-      : visibleHistoryMessages;
-  for (const message of historyMessages) {
-    const { text, imageUrls } = splitAgentContent(message.content);
-    historyItemsToInject.push(
-      await buildHistoryMessageItem({
-        role: message.role,
-        text,
-        imageUrls,
-      }),
-    );
-  }
-
-  const latestUserMessage =
-    latestUserIndex >= 0 ? visibleHistoryMessages[latestUserIndex] : undefined;
-  const turnInput = latestUserMessage
-    ? await buildTurnInput(splitAgentContent(latestUserMessage.content))
-    : [{ type: "text" as const, text: "" }];
-
-  return {
-    developerInstructions,
-    historyItemsToInject,
-    turnInput,
-  };
-}
-
-export async function buildLegacyCodexAppServerAgentInitialInput(
-  messages: AgentModelMessage[],
-  options: { includeSystem?: boolean } = {},
-): Promise<CodexAppServerUserInput[]> {
-  const includeSystem = options.includeSystem !== false;
-  const input: CodexAppServerUserInput[] = [];
-  for (const message of messages) {
-    if (message.role === "tool") continue;
-    if (!includeSystem && message.role === "system") continue;
-    input.push(...(await buildLegacyAgentMessageInput(message)));
-  }
-  return input.length ? input : [{ type: "text", text: "" }];
-}
-
-export function isCodexAppServerImageInput(
-  input: CodexAppServerUserInput,
-): input is Extract<CodexAppServerUserInput, { type: "image" | "localImage" }> {
-  return input.type === "image" || input.type === "localImage";
+  if (latestUserIndex < 0) return [item, ...input];
+  return [
+    ...input.slice(0, latestUserIndex),
+    item,
+    ...input.slice(latestUserIndex),
+  ];
 }

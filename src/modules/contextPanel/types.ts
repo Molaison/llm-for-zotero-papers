@@ -1,26 +1,22 @@
 import type { ReasoningLevel as LLMReasoningLevel } from "../../utils/llmClient";
+import type { AnswerHighlight } from "../../shared/conversationStore/answerHighlights";
+import type { AnswerFigureRecipe } from "../../shared/answerFigureRecipes";
 import type { ContextAttachmentSupport } from "../../services/paperContent/contextAttachmentTypes";
 import type {
   SelectedTextSource,
-  ChatAttachmentCategory,
   ChatAttachment,
   GeneratedChatImage,
   PaperContentSourceMode,
   AdvancedModelParams,
-  ActiveNoteSession,
-  ActiveNoteContext,
   SelectedTextContext,
-  SelectedTextAnchorResolution,
   ResolvedSelectedTextAnchor,
   PaperContextRef,
   LocalDocumentResource,
   QuoteCitation,
   NoteContextRef,
-  OtherContextRef,
   CollectionContextRef,
   TagContextRef,
-  GlobalConversationSummary,
-  PaperConversationSummary,
+  AttachedConversationRef,
 } from "../../shared/types";
 import type {
   LibraryChatCoverageReceipt,
@@ -33,20 +29,15 @@ export type {
   GeneratedChatImage,
   PaperContentSourceMode,
   AdvancedModelParams,
-  ActiveNoteSession,
-  ActiveNoteContext,
   SelectedTextContext,
-  SelectedTextAnchorResolution,
   ResolvedSelectedTextAnchor,
   PaperContextRef,
-  LocalDocumentResource,
   QuoteCitation,
   NoteContextRef,
   OtherContextRef,
   CollectionContextRef,
   TagContextRef,
-  GlobalConversationSummary,
-  PaperConversationSummary,
+  AttachedConversationRef,
 } from "../../shared/types";
 
 export type QuoteDisplayOverride = {
@@ -57,6 +48,11 @@ export type QuoteDisplayOverride = {
 export interface Message {
   /** Immutable database row identity when this message came from persistence. */
   id?: number;
+  /** The stored message's permanent ID (messageSyncFields.ts). */
+  syncId?: string;
+  answerHighlights?: AnswerHighlight[];
+  /** The stored message's fixed order key (messageSyncFields.ts). */
+  orderAt?: number;
   /** Internal lifecycle witness; never persisted as conversation content. */
   conversationGeneration?: number;
   role: "user" | "assistant";
@@ -76,6 +72,11 @@ export interface Message {
   selectedTextPaperContexts?: (PaperContextRef | undefined)[];
   selectedTextNoteContexts?: (NoteContextRef | undefined)[];
   selectedTextExpandedIndex?: number;
+  /**
+   * Session-only: the sent chips the user left expanded, after a toggle.
+   * Unset means the default (chips with a question open).
+   */
+  selectedTextExpandedIndices?: number[];
   screenshotImages?: string[];
   paperContexts?: PaperContextRef[];
   pdfPaperContexts?: PaperContextRef[];
@@ -87,14 +88,21 @@ export interface Message {
   pinnedPaperContexts?: PaperContextRef[];
   selectedCollectionContexts?: CollectionContextRef[];
   selectedTagContexts?: TagContextRef[];
+  attachedConversations?: AttachedConversationRef[];
   /** Skill IDs explicitly selected via slash command for this turn. */
   forcedSkillIds?: string[];
   collectionContextsExpanded?: boolean;
   tagContextsExpanded?: boolean;
+  attachedConversationsExpanded?: boolean;
   paperContextsExpanded?: boolean;
   attachments?: ChatAttachment[];
   modelAttachments?: ChatAttachment[];
   generatedImages?: GeneratedChatImage[];
+  /**
+   * The figures the answer places with `[[figure:ID]]`, recorded when it was
+   * written, so any computer can show them (answerFigureResolver.ts).
+   */
+  figureRecipes?: AnswerFigureRecipe[];
   attachmentsExpanded?: boolean;
   attachmentActiveIndex?: number;
   screenshotExpanded?: boolean;
@@ -185,7 +193,6 @@ export type ResolvedContextSource = {
   statusText: string;
   sourceKind?:
     | "none"
-    | "note"
     | "active-reader"
     | "selected-child"
     | "direct-attachment"
@@ -254,60 +261,6 @@ export type MultiContextPlan = {
   modelImages?: string[];
 };
 
-export type ClaudeGlobalPortalItem = {
-  __llmClaudeGlobalPortalItem: true;
-  __llmClaudeConversationKind: "global";
-  id: number;
-  libraryID: number;
-  parentID?: number;
-  attachmentContentType?: string;
-  isAttachment: () => boolean;
-  getAttachments: () => number[];
-  getField: (field: string) => string;
-  isRegularItem: () => boolean;
-};
-
-export type ClaudePaperPortalItem = {
-  __llmClaudePaperPortalItem: true;
-  __llmClaudeConversationKind: "paper";
-  __llmClaudePaperPortalBaseItemID: number;
-  id: number;
-  libraryID: number;
-  parentID?: number;
-  attachmentContentType?: string;
-  isAttachment: () => boolean;
-  getAttachments: () => number[];
-  getField: (field: string) => string;
-  isRegularItem: () => boolean;
-};
-
-export type CodexGlobalPortalItem = {
-  __llmCodexGlobalPortalItem: true;
-  __llmCodexConversationKind: "global";
-  id: number;
-  libraryID: number;
-  parentID?: number;
-  attachmentContentType?: string;
-  isAttachment: () => boolean;
-  getAttachments: () => number[];
-  getField: (field: string) => string;
-  isRegularItem: () => boolean;
-};
-
-export type CodexPaperPortalItem = {
-  __llmCodexPaperPortalItem: true;
-  __llmCodexConversationKind: "paper";
-  __llmCodexPaperPortalBaseItemID: number;
-  id: number;
-  libraryID: number;
-  parentID?: number;
-  attachmentContentType?: string;
-  isAttachment: () => boolean;
-  getAttachments: () => number[];
-  getField: (field: string) => string;
-  isRegularItem: () => boolean;
-};
-
 // ── Send flow options ─────────────────────────────────────────────────────
 
 import type { ReasoningConfig as LLMReasoningConfig } from "../../utils/llmClient";
@@ -347,17 +300,13 @@ export type SendQuestionOptions = {
   selectedTextSources?: SelectedTextSource[];
   selectedTextPaperContexts?: (PaperContextRef | undefined)[];
   selectedTextNoteContexts?: (NoteContextRef | undefined)[];
-  activeNoteContext?: ActiveNoteContext;
   conversationKey?: number;
-  conversationKind?: "global" | "paper";
-  scopeType?: string;
-  scopeId?: string;
-  scopeLabel?: string;
   paperContexts?: PaperContextRef[];
   pdfPaperContexts?: PaperContextRef[];
   fullTextPaperContexts?: PaperContextRef[];
   selectedCollectionContexts?: CollectionContextRef[];
   selectedTagContexts?: TagContextRef[];
+  attachedConversations?: AttachedConversationRef[];
   /** Attachments shown in chat history. */
   attachments?: ChatAttachment[];
   /** Provider-resolved attachments sent to the model. Defaults to `attachments`. */
@@ -381,7 +330,6 @@ export type SendQuestionOptions = {
   /** [webchat] Explicit persisted remote conversation binding for a follow-up. */
   webchatExpectedChatUrl?: string;
   webchatExpectedChatId?: string;
-  skipAutoCompact?: boolean;
 };
 
 export type EditRetryOptions = {
@@ -406,6 +354,7 @@ export type EditRetryOptions = {
   fullTextPaperContexts?: PaperContextRef[];
   selectedCollectionContexts?: CollectionContextRef[];
   selectedTagContexts?: TagContextRef[];
+  attachedConversations?: AttachedConversationRef[];
   /** Attachments shown in chat history. */
   attachments?: ChatAttachment[];
   /** Provider-resolved attachments sent to the retry request. Defaults to `attachments`. */

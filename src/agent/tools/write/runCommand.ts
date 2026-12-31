@@ -11,7 +11,7 @@ import type {
   AgentWriteToolDefinition,
 } from "../../types";
 import { getRuntimePlatformInfo } from "../../../utils/runtimePlatform";
-import { neverSelected } from "../guidance";
+import { terminateGeckoProcessTree } from "../../../utils/geckoSubprocess";
 import { ok, fail, validateObject } from "../shared";
 import { executeExternalMutation } from "../../services/externalMutationCoordinator";
 import { sha256Bytes } from "../../store/journalRecoveryBlobStore";
@@ -24,7 +24,6 @@ import {
   identifyCommandOutput,
   type RunCommandInput,
 } from "./commandAnalysis";
-export { classifyRunCommandInvocation } from "./commandAnalysis";
 
 /**
  * Resolve the absolute path of the shell executable.
@@ -142,11 +141,7 @@ export async function executeCommand(params: {
     };
   }
   if (params.signal?.aborted) {
-    try {
-      process.kill();
-    } catch {
-      /* best effort */
-    }
+    await terminateGeckoProcessTree(subprocess, process).catch(() => undefined);
     return {
       stdout: "",
       stderr:
@@ -158,12 +153,14 @@ export async function executeCommand(params: {
 
   let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
   let abortListener: (() => void) | undefined;
-  const stop = <T extends "timed_out" | "cancelled">(outcome: T): T => {
-    try {
-      process.kill();
-    } catch {
+  // Stops the shell and the processes the command started under it.
+  const stop = async <T extends "timed_out" | "cancelled">(
+    outcome: T,
+  ): Promise<T> => {
+    await terminateGeckoProcessTree(subprocess, process).catch(
       /* termination is best effort; the outcome states the uncertainty */
-    }
+      () => undefined,
+    );
     return outcome;
   };
   const timeout = new Promise<"timed_out">((resolve) => {
@@ -287,18 +284,9 @@ export function createRunCommandTool(): AgentWriteToolDefinition<
       workCategory: "external_system",
     },
 
-    guidance: {
-      matches: neverSelected,
-      instruction:
-        "Use run_command to execute shell commands for data analysis, running scripts, or invoking external tools. " +
-        "Do not use run_command for ordinary Zotero paper/library reading when semantic Zotero tools can answer. " +
-        "Use native shell syntax for the current OS: for example `dir %USERPROFILE%\\\\Desktop` on Windows or `ls ~/Desktop` on macOS/Linux. " +
-        "Pass the complete command as a single string — pipes, redirects, globbing, and all shell features work. " +
-        "Do NOT split the command into separate command/args fields.",
-    },
-
     presentation: {
       label: "Run Command",
+      traceIcon: "code",
       // The command itself is the row's content, so the row shows the tool's
       // label and the block carries the text rather than saying it twice.
       buildTraceCodeBlock: ({ args }) => {

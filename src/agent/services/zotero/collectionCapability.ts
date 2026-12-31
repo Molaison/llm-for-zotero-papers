@@ -10,6 +10,7 @@
  */
 
 import { libraryIndexService } from "../../../services/libraryIndexService";
+import { readLibraryItems } from "../../../utils/zoteroLibraryItems";
 import {
   buildCollectionPathMap,
   listLibraryCollections,
@@ -41,6 +42,10 @@ export type CollectionBrowseNode = {
   descendantPaperCount: number;
   childCollections: CollectionBrowseNode[];
 };
+
+/** What an add-mode filing tells its caller about the folders it left alone. */
+export const ADD_ONLY_NOTE =
+  "Added only: no paper was removed from any collection, so each one is still in every collection it was in before. To move papers, call again with mode:'move' and from:<collectionId>.";
 
 export type BatchMoveItemResult = {
   itemId: number;
@@ -221,12 +226,9 @@ export class CollectionCapability {
     libraryID: number;
     targetKind: "papers" | "items";
   }): Promise<number[]> {
-    const items: Zotero.Item[] = await Zotero.Items.getAll(
-      params.libraryID,
-      true,
-      false,
-      false,
-    );
+    const items = await readLibraryItems(params.libraryID, {
+      topLevelOnly: true,
+    });
     return items
       .filter((item) => {
         if (params.targetKind === "papers") return item.isRegularItem?.();
@@ -657,7 +659,6 @@ export class CollectionCapability {
   }): Promise<void> {
     const collection = this.deps.getCollection(params.collectionId);
     if (!collection) return;
-    const libraryID = Number(collection.libraryID) || 0;
     if (params.permanent) {
       await (
         collection as unknown as {
@@ -906,6 +907,7 @@ export class CollectionCapability {
     collections: CollectionSummary[];
     items: BatchMoveItemResult[];
     priorCollections?: ItemCollectionSet[];
+    note?: string;
   }> {
     const normalizedAssignments: BatchMoveAssignment[] = [];
     const seen = new Set<string>();
@@ -1056,6 +1058,9 @@ export class CollectionCapability {
       skippedCount: results.length - addedCount,
       collections: Array.from(collectionMap.values()),
       items: results,
+      // Said outright, because a model that meant to move read "added" as
+      // done and told the user the paper had left its old folder.
+      note: ADD_ONLY_NOTE,
     };
   }
 
@@ -1080,7 +1085,6 @@ export class CollectionCapability {
     }
     item.removeFromCollection(params.collectionId);
     await item.saveTx();
-    const collection = this.deps.getCollection(params.collectionId);
     return { removed: true };
   }
 

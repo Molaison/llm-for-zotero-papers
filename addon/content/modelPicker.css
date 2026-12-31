@@ -1,0 +1,777 @@
+@import url("providerIcons.css?v=__buildVersion__");
+
+/* Loaded with the picker in Zotero's panel, PDF reader and note editor. */
+.llm-model-menu-stack,
+.llm-model-dropdown,
+[data-llm-inline-ask-model-toggle] {
+  --llm-picker-width: calc(150px + 146px * var(--llm-font-scale, 1));
+}
+/* A long model name leaves room for the other tools. */
+.llm-action-slot.llm-model-dropdown,
+[data-llm-inline-ask-model-toggle] {
+  max-width: calc(var(--llm-picker-width) - 28px);
+}
+.llm-model-btn-name {
+  flex: none;
+}
+.llm-model-btn-effort {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  column-gap: 3px;
+  color: var(
+    --llm-effort-color,
+    color-mix(in srgb, currentColor 70%, transparent)
+  );
+}
+.llm-model-btn-collapsed .llm-model-btn-effort {
+  color: inherit;
+}
+.llm-model-btn-gauge {
+  display: block;
+  flex: none;
+  width: var(--llm-action-icon-size, 18px);
+  height: var(--llm-action-icon-size, 18px);
+  background-color: currentColor;
+  mask: url("icons/action-effort-gauge-auto.svg") center / contain no-repeat;
+}
+
+.llm-model-menu-stack,
+.llm-model-morph-frame,
+.llm-model-morph-label {
+  --scale: var(--llm-font-scale, 1);
+  --ink: var(--fill-primary, #252525);
+  --quiet: var(--fill-secondary, #6c6c6e);
+  --tint: color-mix(in srgb, var(--ink) 8%, var(--surface));
+  --surface: var(--material-background, #fff);
+  --line: color-mix(in srgb, var(--ink) 12%, transparent);
+  --hover: color-mix(in srgb, var(--ink) 6%, transparent);
+  --shadow: #0003;
+}
+.llm-model-menu-stack {
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  width: var(--llm-picker-width);
+  min-width: 0;
+  max-width: 100%;
+  min-height: 0;
+  max-height: inherit;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  background: var(--surface);
+  color: var(--ink);
+  font:
+    calc(12.5px * var(--scale))/1.3 system-ui,
+    sans-serif;
+  text-align: start;
+  white-space: normal;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: 0 6px 16px var(--shadow);
+}
+:is(.window-is-dark, :root[lwtheme-brighttext])
+  :is(.llm-model-menu-stack, .llm-model-morph-frame),
+:is(.llm-model-menu-stack, .llm-model-morph-frame)[data-dark] {
+  --surface: color-mix(in srgb, var(--material-background, #242424) 94%, white);
+  --shadow: #0006;
+}
+
+/* The model button opens into the picker (modelPickerSurface.ts): the frame
+   grows from the button to the card, and the card shows inside it. */
+.llm-model-morph {
+  overflow: visible;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+}
+.llm-model-morph-frame {
+  position: absolute;
+  box-sizing: border-box;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  box-shadow: 0 6px 18px var(--shadow);
+  pointer-events: none;
+}
+.llm-model-morph > .llm-model-menu-stack {
+  position: relative;
+  border-color: transparent;
+  border-radius: 12px;
+  background: none;
+  box-shadow: none;
+}
+/* The name and the effort, on their way between the button and the card. */
+.llm-model-morph-label {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 1;
+  color: var(--ink);
+  line-height: 1.2;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.llm-model-morph-effort {
+  color: color-mix(in srgb, var(--ink) 70%, transparent);
+}
+.llm-model-morph-label[hidden] {
+  display: none;
+}
+/* The button the open card grew out of stays lit. */
+button.llm-model-morph-source {
+  background: color-mix(in srgb, currentColor 10%, transparent) !important;
+}
+.llm-model-menu-stack:has(.llm-model-grip) {
+  padding-top: 6px;
+}
+.llm-model-menu-stack button.llm-model-grip {
+  appearance: none;
+  position: absolute;
+  z-index: 1;
+  inset: 0 0 auto;
+  width: 100%;
+  height: 12px;
+  min-height: 0;
+  padding: 0;
+  margin: 0;
+  border: none;
+  box-shadow: none;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: ns-resize;
+  touch-action: none;
+  user-select: none;
+}
+.llm-model-menu-stack .llm-model-grip::before {
+  content: "";
+  width: 30px;
+  height: 3px;
+  background: color-mix(in srgb, var(--quiet) 63%, transparent);
+  border-radius: 3px;
+}
+.llm-model-resizing .llm-model-grip::before,
+.llm-model-grip:is(:hover, :focus-visible)::before {
+  width: 40px;
+  background: var(--ink);
+}
+.llm-model-resizing {
+  user-select: none;
+  cursor: ns-resize;
+}
+.llm-model-resizing .llm-model-menu-list,
+.llm-model-menu-stack[data-revealing] {
+  pointer-events: none;
+}
+.llm-model-morph[data-below] .llm-model-menu-stack:has(.llm-model-grip) {
+  padding: 0 0 10px;
+}
+.llm-model-morph[data-below] .llm-model-grip {
+  inset: auto 0 0;
+}
+.llm-model-menu-stack * {
+  box-sizing: border-box;
+}
+.llm-model-menu-stack [hidden] {
+  display: none !important;
+}
+.llm-model-menu-stack > * {
+  flex: none;
+  min-width: 0;
+}
+/* Zotero draws native buttons, and caps them at 25px. */
+.llm-model-menu-stack button {
+  appearance: none;
+  min-width: 0;
+  min-height: 0;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: none;
+  box-shadow: none;
+  background: none;
+  color: inherit;
+  font: inherit;
+  letter-spacing: normal;
+  text-align: start;
+  cursor: pointer;
+}
+.llm-model-menu-stack button:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: -2px;
+}
+.llm-model-picker-glyph {
+  flex: none;
+  width: 1.15em;
+  height: 1.15em;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+}
+.llm-model-provider-icon {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 1.25em;
+  height: 1.25em;
+  background-position: center;
+  background-repeat: no-repeat;
+  background-size: contain;
+}
+.llm-model-provider-icon.llm-model-maker-letter {
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--ink) 16%, transparent);
+  color: var(--ink);
+  font-weight: 650;
+  line-height: 1;
+}
+
+/* Above the list: the way back, the runtime's name, and the search. */
+.llm-model-picker-search,
+.llm-model-picker-own {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: calc(20px + 16px * var(--scale));
+  padding: 0 11px;
+  border-bottom: 1px solid var(--line);
+}
+.llm-model-picker-search {
+  color: var(--quiet);
+}
+/* Shown after a first single pick, until a double-click has closed the picker. */
+.llm-model-picker-hint {
+  flex: none;
+  margin-inline-start: auto;
+  color: var(--quiet);
+  font-size: min(calc(11px * var(--scale)), 12px);
+  font-weight: 400;
+  white-space: nowrap;
+}
+.llm-model-picker-search:has(input:not(:placeholder-shown))
+  .llm-model-picker-hint {
+  display: none;
+}
+/* Beside a long runtime name the hint takes two short lines. The row keeps
+   its height, so the models stay under the pointer for the second click. */
+.llm-model-picker-own-name {
+  flex: none;
+  white-space: nowrap;
+}
+.llm-model-picker-own .llm-model-picker-hint {
+  flex: 0 1 auto;
+  min-width: 0;
+  line-height: 1.15;
+  text-align: end;
+  text-wrap: balance;
+  white-space: normal;
+}
+.llm-model-picker-own {
+  padding-inline: 13px;
+  font-weight: 600;
+}
+.llm-model-picker-search input[type="search"] {
+  appearance: none;
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  padding: 3px 0;
+  color: var(--ink);
+  font: inherit;
+  border: 0;
+  box-shadow: none;
+  background: none;
+  outline: none;
+  user-select: text;
+}
+.llm-model-picker-search input::placeholder {
+  color: var(--quiet);
+  opacity: 1;
+}
+.llm-model-menu-stack button.llm-model-menu-back {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: calc(100% - 10px);
+  margin: 5px 5px 2px;
+  padding: 5px 9px;
+  border-radius: 6px;
+  font-weight: 600;
+}
+.llm-model-menu-back::before {
+  content: "";
+  flex: none;
+  width: 0.8em;
+  height: 0.8em;
+  background: currentColor;
+  mask: url("icons/model-menu-chevron-left.svg") center / contain no-repeat;
+}
+
+/* The providers in a column, and the models beside them. */
+.llm-model-menu-stack > .llm-model-picker-body {
+  display: flex;
+  flex: 0 1 auto;
+  min-height: 44px;
+  max-height: calc(150px + 130px * var(--scale));
+}
+.llm-model-searchable > .llm-model-picker-body {
+  flex-grow: 1;
+  height: calc(150px + 130px * var(--scale));
+  max-height: none;
+}
+.llm-model-picker-providers {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  width: calc(22px + 17px * var(--scale));
+  padding: 5px 0;
+  overflow-y: auto;
+  scrollbar-width: none;
+  border-inline-end: 1px solid var(--line);
+}
+.llm-model-menu-stack button.llm-model-picker-provider {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: calc(16px + 14px * var(--scale));
+  height: calc(16px + 14px * var(--scale));
+  border-radius: 7px;
+  color: var(--quiet);
+}
+.llm-model-menu-stack button.llm-model-picker-provider[aria-pressed="true"] {
+  background: var(--tint);
+  color: var(--ink);
+}
+/* Dragging an icon: it follows the pointer, and the others make room. */
+.llm-model-picker-sorting button.llm-model-picker-provider {
+  transition: transform 0.16s ease;
+}
+.llm-model-menu-stack button.llm-model-picker-moving {
+  position: relative;
+  z-index: 1;
+  background: var(--tint);
+  color: var(--ink);
+  box-shadow: 0 2px 8px rgb(0 0 0 / 0.25);
+  cursor: grabbing;
+  transition: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .llm-model-picker-sorting button.llm-model-picker-provider {
+    transition: none;
+  }
+}
+/* Always in reach, above the providers that scroll beneath it. */
+.llm-model-menu-stack button.llm-model-picker-add {
+  position: sticky;
+  bottom: 0;
+  margin-top: auto;
+  background: var(--surface);
+  box-shadow: 0 0 0 5px var(--surface);
+  clip-path: inset(-2px 0 -5px);
+}
+.llm-model-menu-list {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 5px 6px;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.llm-model-menu-section {
+  display: flex;
+  gap: 6px;
+  padding: 6px 8px 3px;
+  color: var(--quiet);
+  font-size: calc(11px * var(--scale));
+}
+.llm-model-menu-stack button:is(.llm-model-picker-row, .llm-model-option) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: calc(18px + 11px * var(--scale));
+  margin-bottom: 1px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  line-height: 1.25;
+}
+.llm-model-menu-stack
+  button:is(
+    .llm-model-picker-row,
+    .llm-model-option,
+    .llm-model-menu-back,
+    .llm-model-picker-provider
+  ):enabled:hover {
+  background: var(--hover);
+}
+.llm-model-menu-stack button.llm-model-picker-add:enabled:hover {
+  background: linear-gradient(var(--hover) 0 0), var(--surface);
+}
+.llm-model-menu-stack button.llm-model-picker-row:disabled {
+  color: var(--quiet);
+  cursor: not-allowed;
+}
+.llm-model-menu-stack button.llm-model-picker-row[aria-pressed="true"] {
+  background: var(--tint);
+  font-weight: 500;
+}
+.llm-model-picker-row[aria-pressed="true"]::after {
+  content: "";
+  flex: none;
+  margin-inline: auto 4px;
+  width: 5px;
+  height: 10px;
+  border: solid currentColor;
+  border-width: 0 1.75px 1.75px 0;
+  transform: translateY(-1px) rotate(45deg);
+}
+.llm-model-picker-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.llm-model-picker-detail {
+  display: block;
+  color: var(--quiet);
+  font-size: calc(10.5px * var(--scale));
+  font-weight: 400;
+}
+.llm-model-picker-count {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-inline-start: auto;
+  padding-inline-start: 6px;
+  color: var(--quiet);
+  font-size: calc(11px * var(--scale));
+  font-weight: 400;
+}
+/* A fold's chevron: right while closed, down while open. */
+.llm-model-picker-fold .llm-model-picker-count::after {
+  content: "";
+  width: 0.4em;
+  height: 0.4em;
+  margin-inline-end: 3px;
+  border: solid currentColor;
+  border-width: 1.3px 1.3px 0 0;
+  transform: rotate(45deg);
+}
+.llm-model-picker-fold[aria-expanded="true"] .llm-model-picker-count::after {
+  transform: translateY(-0.12em) rotate(135deg);
+}
+/* The models of an open maker hang from a line under its icon. */
+.llm-model-menu-stack button.llm-model-picker-nested {
+  position: relative;
+  width: calc(100% - 8px - 1.25em);
+  margin-inline-start: calc(8px + 1.25em);
+}
+.llm-model-picker-nested::before {
+  content: "";
+  position: absolute;
+  inset-block: 0 -1px;
+  inset-inline-start: calc(-0.625em - 0.5px);
+  width: 1px;
+  background: color-mix(in srgb, var(--ink) 24%, var(--surface));
+  pointer-events: none;
+}
+.llm-model-menu-empty,
+.llm-model-menu-explain {
+  color: var(--quiet);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.llm-model-menu-empty {
+  padding: 14px 8px;
+}
+.llm-model-menu-explain {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+  font-size: calc(11px * var(--scale));
+}
+.llm-model-menu-empty[role="alert"] {
+  color: var(--accent-orange, #b25000);
+}
+.llm-model-menu-stack[data-dark] .llm-model-menu-empty[role="alert"] {
+  color: #ffc486;
+}
+.llm-model-menu-loading::before {
+  content: "";
+  display: inline-block;
+  width: 0.8em;
+  height: 0.8em;
+  margin-inline-end: 6px;
+  border: 1.5px solid var(--line);
+  border-top-color: currentColor;
+  border-radius: 50%;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .llm-model-menu-loading::before {
+    animation: llm-model-loading 0.85s linear infinite;
+  }
+}
+@keyframes llm-model-loading {
+  to {
+    transform: rotate(1turn);
+  }
+}
+.llm-model-menu-stack button.llm-model-picker-clear {
+  margin-inline-start: 6px;
+  color: var(--ink);
+  text-decoration: underline;
+}
+
+/* Effort: a pill that fills with the maker's color, behind one label. */
+.llm-model-picker-levels {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 7px;
+  padding: 8px 11px 5px;
+  border-top: 1px solid var(--line);
+  font-size: calc(11.5px * var(--scale));
+  --band: rgb(255 255 255 / 0.17);
+}
+.llm-model-menu-stack button.llm-model-picker-auto {
+  position: relative;
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 26px;
+  height: 27px;
+  margin-inline: -3px 0;
+  border-radius: 50%;
+  color: var(--quiet);
+}
+.llm-model-menu-stack button.llm-model-picker-speed {
+  margin-inline: 0 -3px;
+}
+.llm-model-picker-track[hidden] ~ .llm-model-picker-speed {
+  margin-inline-start: auto;
+}
+.llm-model-picker-auto::before,
+.llm-model-picker-auto::after {
+  content: "";
+  grid-area: 1/1;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+}
+.llm-model-picker-auto::after {
+  width: 16px;
+  height: 16px;
+  background: currentColor;
+  mask: url("icons/action-effort-wand.svg") center / contain no-repeat;
+}
+.llm-model-picker-speed::after {
+  width: 14px;
+  height: 14px;
+  mask-image: url("icons/action-speed-bolt.svg");
+}
+.llm-model-picker-auto:hover::before {
+  background: var(--hover);
+}
+.llm-model-picker-auto[aria-pressed="true"]::before {
+  background: var(--ink);
+}
+.llm-model-picker-auto[aria-pressed="true"]::after {
+  background: var(--surface);
+}
+.llm-model-menu-stack button.llm-model-picker-auto[aria-disabled="true"] {
+  opacity: 0.4;
+  cursor: default;
+}
+.llm-model-picker-auto[aria-disabled="true"]::before {
+  background: none;
+}
+.llm-model-menu-stack button.llm-model-picker-auto:focus-visible {
+  outline: none;
+}
+.llm-model-picker-auto:focus-visible::before {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+.llm-model-picker-track {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  height: calc(12px + 13px * var(--scale));
+  overflow: hidden;
+  isolation: isolate;
+  border-radius: 99px;
+  background: color-mix(in srgb, var(--ink) 9%, var(--surface));
+  box-shadow: inset 0 0 0 1px var(--line);
+  cursor: ew-resize;
+  touch-action: pan-y;
+  user-select: none;
+  direction: ltr;
+}
+.llm-model-picker-track:has(:focus-visible) {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+.llm-model-picker-stops,
+.llm-model-picker-fill,
+.llm-model-picker-readout,
+.llm-model-picker-track input.llm-model-picker-slider {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.llm-model-picker-stops {
+  display: flex;
+}
+.llm-model-picker-stop {
+  position: relative;
+  flex: 1;
+}
+.llm-model-picker-stop:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  right: -1.5px;
+  top: calc(50% - 1.5px);
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--ink) 38%, transparent);
+}
+.llm-model-picker-readout {
+  display: grid;
+  place-items: center;
+  color: var(--ink);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.llm-model-picker-fill {
+  overflow: hidden;
+  background: var(--maker);
+  transition:
+    clip-path 0.2s ease-out,
+    background-color 0.25s;
+}
+.llm-model-picker-fill .llm-model-picker-readout {
+  color: var(--on-maker);
+}
+.llm-model-picker-levels[data-drag] .llm-model-picker-fill {
+  transition: none;
+}
+/* The light moves at one speed; more effort brings the bands closer. */
+.llm-model-picker-light {
+  position: absolute;
+  inset: 0 0 0 calc(var(--gap) * -1);
+  background: repeating-linear-gradient(
+    90deg,
+    transparent 0,
+    var(--band) 30px,
+    transparent 60px,
+    transparent var(--gap)
+  );
+}
+.llm-model-picker-levels[data-auto] {
+  --band: rgb(255 255 255 / 0.5);
+}
+:is(.window-is-dark, :root[lwtheme-brighttext])
+  .llm-model-picker-levels[data-auto],
+.llm-model-menu-stack[data-dark] .llm-model-picker-levels[data-auto] {
+  --band: rgb(255 255 255 / 0.12);
+}
+.llm-model-picker-levels[data-auto] .llm-model-picker-stops {
+  visibility: hidden;
+}
+.llm-model-picker-levels[data-auto] .llm-model-picker-fill {
+  background: color-mix(in srgb, var(--maker) 26%, var(--surface));
+}
+.llm-model-picker-levels[data-auto] .llm-model-picker-readout {
+  color: var(--ink);
+}
+.llm-model-picker-track input.llm-model-picker-slider {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+}
+/* Claude Code can report that a requested fast turn ran at standard speed. */
+.llm-model-picker-notice {
+  order: 1;
+  flex-basis: 100%;
+  color: var(--accent-orange, #b25000);
+  font-size: calc(11px * var(--scale));
+}
+@media (prefers-reduced-motion: reduce) {
+  .llm-model-picker-fill {
+    transition: none;
+  }
+}
+@media (pointer: coarse) {
+  .llm-model-menu-stack button.llm-model-picker-auto {
+    width: 44px;
+    height: 44px;
+  }
+  .llm-model-picker-track {
+    height: 44px;
+  }
+}
+
+.llm-model-picker-footer {
+  padding: 2px 5px 5px;
+}
+.llm-model-menu-stack button.llm-model-picker-subagent {
+  gap: 0;
+  color: var(--quiet);
+  font-size: calc(11px * var(--scale));
+}
+.llm-model-picker-subagent .llm-model-picker-name {
+  margin-inline-start: auto;
+  padding-inline-start: 8px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink);
+}
+.llm-model-picker-reader-level {
+  flex: none;
+  white-space: pre;
+  color: var(--ink);
+}
+.llm-model-picker-subagent::after {
+  content: "";
+  flex: none;
+  width: 0.4em;
+  height: 0.4em;
+  margin-inline: 7px 3px;
+  border: solid var(--ink);
+  border-width: 1.3px 1.3px 0 0;
+  transform: rotate(45deg);
+}
+
+/* A faster speed (Codex Fast, Claude Code fast mode) is on: a bolt before
+ * the effort. */
+.llm-model-btn-bolt {
+  flex: none;
+  display: inline-block;
+  width: calc(12px * var(--llm-font-scale, 1));
+  height: calc(12px * var(--llm-font-scale, 1));
+  background-color: currentColor;
+  mask: url("icons/action-speed-bolt.svg") center / contain no-repeat;
+}
+.llm-model-btn-gauge[data-effort-level="low"] {
+  mask-image: url("icons/action-effort-gauge-low.svg");
+}
+.llm-model-btn-gauge[data-effort-level="medium"] {
+  mask-image: url("icons/action-effort-gauge-medium.svg");
+}
+.llm-model-btn-gauge[data-effort-level="high"] {
+  mask-image: url("icons/action-effort-gauge-high.svg");
+}
+.llm-model-btn-gauge[data-effort-level="xhigh"] {
+  mask-image: url("icons/action-effort-gauge-xhigh.svg");
+}
+.llm-model-btn-gauge[data-effort-level="max"] {
+  mask-image: url("icons/action-effort-gauge-max.svg");
+}

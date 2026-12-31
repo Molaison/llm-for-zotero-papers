@@ -21,6 +21,17 @@ export function beginChatRenderCycle(body: Element): ChatRenderCycle {
 }
 
 /**
+ * Start a cycle whose chat render the caller already owns, so neither the
+ * deferred nor the async lifecycle path draws the chat again. Used when the
+ * mounted panel moves to the next paper in place and draws it itself.
+ */
+export function beginOwnedChatRenderCycle(body: Element): ChatRenderCycle {
+  const cycle = beginChatRenderCycle(body);
+  cycle.rendered = true;
+  return cycle;
+}
+
+/**
  * Deferred-onRender path. True when this cycle is still the body's current
  * cycle and nothing rendered yet; the claim is then taken.
  */
@@ -32,17 +43,6 @@ export function claimDeferredChatRender(
   if (cycle.rendered) return false;
   cycle.rendered = true;
   return true;
-}
-
-/**
- * The body's current cycle, captured by onAsyncRender in the same synchronous
- * block that consumes the sync-render flag — claiming must later be affine to
- * THIS cycle, not to whatever cycle is current at claim time, or a stale
- * in-flight async render could steal a newer cycle's claim and pin the
- * previous item's conversation on screen after a fast tab switch.
- */
-export function currentChatRenderCycle(body: Element): ChatRenderCycle | null {
-  return pendingChatRenderCycles.get(body) ?? null;
 }
 
 /**
@@ -77,7 +77,7 @@ export type PanelRenderClaim =
       /** onRender built UI + handlers synchronously; async skips that work. */
       kind: "sync-rendered";
       itemKey: string;
-      /** The cycle begun by that onRender; null when it began none (placeholder path). */
+      /** The cycle begun by that onRender; null when it began none. */
       cycle: ChatRenderCycle | null;
     }
   | {

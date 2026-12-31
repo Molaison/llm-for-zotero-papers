@@ -12,7 +12,6 @@
  *   {Zotero profile runtime root}/.agents/skills/<skill-id>/SKILL.md
  */
 import { parseSkill } from "./skillLoader";
-import type { AgentSkill } from "./skillLoader";
 import { getAllSkills } from "./catalog";
 export { getAllSkills, setUserSkills } from "./catalog";
 import type { SkillRoutingRequest } from "./contextEligibility";
@@ -24,48 +23,16 @@ import writeNoteRaw from "./write-note.md";
 import literatureReviewRaw from "./literature-review.md";
 import importCitedReferenceRaw from "./import-cited-reference.md";
 import reorganizeLibraryRaw from "./reorganize-library.md";
+import zoteroScriptRaw from "./zotero-script.md";
 import { resolveSkillRouting } from "./routing";
 
-export { getSkillRoutingDiagnostics, parseSkill } from "./skillLoader";
+export type { AgentSkill } from "./skillLoader";
 export {
-  getSkillContextEligibility,
-  isSkillContextEligible,
-  resolveSkillRequestContext,
-} from "./contextEligibility";
-export type {
-  AgentSkill,
-  SkillActivationMode,
-  SkillContextKind,
-} from "./skillLoader";
-export type {
-  SkillContextEligibility,
-  SkillRequestContext,
-  SkillRoutingRequest,
-} from "./contextEligibility";
-export {
-  resolveSkillRouting,
   resolveSkillDirectiveText,
   prependNativeSkillMention,
 } from "./routing";
-export type {
-  SkillRequestedScope,
-  SkillRoutingReceipt,
-  ValidatedSkillActivation,
-} from "./routingTypes";
-export type {
-  SkillRoutingResolution,
-  SkillDirectiveTextResolution,
-} from "./routing";
-export {
-  buildSkillInventory,
-  fingerprintSkillInstruction,
-  loadSkill,
-} from "./progressiveLoading";
-export type {
-  LoadedSkill,
-  LoadedSkillRecord,
-  SkillInventoryEntry,
-} from "./progressiveLoading";
+export { buildSkillInventory, loadSkill } from "./progressiveLoading";
+export type { LoadedSkill } from "./progressiveLoading";
 
 /**
  * Built-in skill files bundled at compile time.
@@ -80,6 +47,7 @@ export const BUILTIN_SKILL_FILES: Record<string, string> = {
   "literature-review.md": literatureReviewRaw,
   "import-cited-reference.md": importCitedReferenceRaw,
   "reorganize-library.md": reorganizeLibraryRaw,
+  "zotero-script.md": zoteroScriptRaw,
 };
 
 /** Set of filenames that are built-in (shipped with the plugin). */

@@ -13,15 +13,26 @@ import type {
 } from "../types";
 import type { AgentModelAdapter, AgentStepParams } from "./adapter";
 import { buildAgentModelCapabilities } from "./contentCapabilities";
+import {
+  buildAgentRecoveryInstruction,
+  resolveAgentRecoverableCompletion,
+  type AgentRecoverableCompletionReason,
+} from "./completion";
 import { resolveRequestContentInputs } from "./messageBuilder";
 import {
-  buildResponsesStepInput,
-  finishResponsesStep,
+  buildResponsesContinuationInput,
+  buildResponsesInitialInput,
+  type ResponsesPayload,
+  normalizeResponsesStepFromPayload,
+  parseResponsesStepStream,
+  replayableResponsesOutputItems,
+  withoutTrailingReasoningItems,
 } from "./responsesShared";
 import { buildResponsesFunctionTools } from "./shared";
 import { CODEX_DIRECT_RESPONSES_URL } from "../../codexAuth/auth";
 import {
   assertCodexDirectModelAvailable,
+  buildCodexDirectServiceTierPayload,
   sanitizeCodexDirectReasoningConfig,
 } from "../../codexAuth/modelCatalog";
 
@@ -33,11 +44,6 @@ function isCodexAuthRequest(request: AgentRuntimeRequest): boolean {
     )
   );
 }
-
-export {
-  normalizeResponsesStepFromPayload as normalizeStepFromPayload,
-  parseResponsesStepStream,
-} from "./responsesShared";
 
 export class CodexResponsesAgentAdapter implements AgentModelAdapter {
   private conversationItems: unknown[] | null = null;
@@ -67,16 +73,35 @@ export class CodexResponsesAgentAdapter implements AgentModelAdapter {
       apiKey: request.apiKey || "",
       signal: params.signal,
     });
-    const { instructions, inputItems } = await buildResponsesStepInput(
-      params,
-      this.conversationItems,
-      async (part) => [
+    const initialInput = await buildResponsesInitialInput(params.messages, {
+      resolveFilePart: async (part) => [
         {
           type: "input_text" as const,
           text: `[Prepared file: ${part.file_ref.name}]`,
         },
       ],
-    );
+      signal: params.signal,
+    });
+    const instructions =
+      initialInput.instructions?.trim() ||
+      "You are the agent runtime inside a Zotero plugin.";
+    const followupInput = this.conversationItems
+      ? await buildResponsesContinuationInput(
+          params.continuationMessages || [],
+          {
+            resolveFilePart: async (part) => [
+              {
+                type: "input_text" as const,
+                text: `[Prepared file: ${part.file_ref.name}]`,
+              },
+            ],
+            signal: params.signal,
+          },
+        )
+      : [];
+    const inputItems = this.conversationItems
+      ? [...this.conversationItems, ...followupInput]
+      : initialInput.input;
     const isCodexDirect = request.authMode === "codex_auth";
     if (isCodexDirect) {
       assertCodexDirectModelAvailable(request.model || "");
@@ -122,10 +147,16 @@ export class CodexResponsesAgentAdapter implements AgentModelAdapter {
           ...buildPromptCachePayloadHints(request.contextCache),
           include: ["reasoning.encrypted_content"],
           tools: buildResponsesFunctionTools(params.tools),
-          tool_choice: "auto",
+          tool_choice: params.toolChoice === "none" ? "none" : "auto",
           store: false,
           stream: true,
           ...reasoningPayload.extra,
+          ...(isCodexDirect
+            ? buildCodexDirectServiceTierPayload(
+                request.model || "",
+                request.codexServiceTier,
+              )
+            : {}),
           ...(isCodexDirect || reasoningPayload.omitTemperature
             ? {}
             : {
@@ -137,8 +168,95 @@ export class CodexResponsesAgentAdapter implements AgentModelAdapter {
       },
       signal: params.signal,
     });
-    const result = await finishResponsesStep(response, params, inputItems);
-    this.conversationItems = result.conversationItems;
-    return result.step;
+    const normalized = response.body
+      ? await parseResponsesStepStream(
+          response.body,
+          params.onTextDelta,
+          params.onReasoning,
+          params.onUsage,
+        )
+      : normalizeResponsesStepFromPayload(
+          (await response.json()) as ResponsesPayload,
+        );
+
+    // The provider reports a reply it cut off mid-stream as incomplete with
+    // reason "interrupted": a broken stream to ask again, not a block.
+    const interrupted =
+      normalized.completion.status === "blocked" &&
+      normalized.completion.providerReason?.trim().toLowerCase() ===
+        "interrupted";
+    const recoveryReason: AgentRecoverableCompletionReason | null = interrupted
+      ? "stream_interrupted"
+      : resolveAgentRecoverableCompletion(normalized.completion);
+    if (recoveryReason === "stream_interrupted") {
+      // The broken step is discarded whole, as the recovery instruction says.
+      this.conversationItems = [...inputItems];
+      return {
+        kind: "incomplete",
+        reason: recoveryReason,
+        providerReason: normalized.completion.providerReason,
+        text: "",
+        recoveryInstruction: buildAgentRecoveryInstruction(
+          recoveryReason,
+          "tool call",
+        ),
+        assistantMessage: { role: "assistant", content: "" },
+      };
+    }
+    if (recoveryReason) {
+      // A reasoning item must not end the replayed items: the recovery
+      // message would follow it, and the provider rejects that request.
+      this.conversationItems = [
+        ...inputItems,
+        ...withoutTrailingReasoningItems(
+          normalized.outputItems.filter((item) => {
+            if (!item || typeof item !== "object") return true;
+            const type = String(
+              (item as { type?: unknown }).type ?? "",
+            ).toLowerCase();
+            return type !== "function_call" && type !== "tool_call";
+          }),
+        ),
+      ];
+      return {
+        kind: "incomplete",
+        reason: recoveryReason,
+        providerReason: normalized.completion.providerReason,
+        text: normalized.text,
+        recoveryInstruction: buildAgentRecoveryInstruction(
+          recoveryReason,
+          "tool call",
+        ),
+        assistantMessage: {
+          role: "assistant",
+          content: normalized.text,
+        },
+      };
+    }
+    this.conversationItems = [
+      ...inputItems,
+      ...replayableResponsesOutputItems(normalized),
+    ];
+
+    if (normalized.toolCalls.length) {
+      return {
+        kind: "tool_calls",
+        calls: normalized.toolCalls,
+        assistantMessage: {
+          role: "assistant",
+          content: normalized.text,
+          tool_calls: normalized.toolCalls,
+        },
+      };
+    }
+
+    return {
+      kind: "final",
+      text: normalized.text,
+      assistantMessage: {
+        role: "assistant",
+        content: normalized.text,
+      },
+    };
   }
 }

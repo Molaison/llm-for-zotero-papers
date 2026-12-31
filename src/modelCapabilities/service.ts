@@ -1,3 +1,4 @@
+import { magpieCatalogEffort, magpieSavedEffort } from "./magpie";
 import {
   getAnthropicReasoningProfileForModel,
   getDeepseekReasoningProfileForModel,
@@ -27,7 +28,11 @@ import {
   usesOllamaCatalog,
 } from "./localCatalog";
 import { getAbortController } from "../utils/apiHelpers";
-import { isLocalModelApiBase } from "../utils/providerPresets";
+import {
+  detectProviderPreset,
+  isLocalModelApiBase,
+} from "../utils/providerPresets";
+import { resolveModelListEndpoint } from "../utils/providerTransport";
 import {
   normalizeProfileOverride,
   profileOverrideAppliesTo,
@@ -43,7 +48,16 @@ import {
   removeControlRoots,
   validateRegistry,
   validateReasoning,
+  cloneValue,
 } from "./registry";
+import {
+  classifyModelDiscoveryHttpError,
+  getModelDiscoveryAdapter,
+  hasModelDiscoveryAdapter,
+  isDiscoveredChatModel,
+  MODEL_DISCOVERY_CACHE_TTL_MS,
+  type ModelDiscoveryErrorCode,
+} from "./modelDiscovery";
 import type {
   CapabilitySource,
   DiscoveredModel,
@@ -52,25 +66,34 @@ import type {
   ModelCapabilityProvider,
   ModelCapabilityRefreshOptions,
   ModelCatalogIdentity,
-  ModelControlPatch,
+  ModelCatalogStatus,
   ModelReasoningCapability,
   ModelReasoningSelection,
   ModelSamplingCapability,
   RegistryModelEntry,
   ResolvedModelCapabilities,
 } from "./types";
+import { lowerTrimmedString, trimmedString } from "../core/values";
 
 const REGISTRY_REFRESH_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const PROVIDER_CATALOG_TTL_MS = 60 * 1000;
+// A failed fetch marks its snapshot stale, and stale snapshots bypass the TTL.
+// Without a retry floor every caller (each model-menu rebuild, each notify)
+// starts another request to an unreachable server.
+const FAILED_REFRESH_RETRY_MS = 60 * 1000;
+// A user may start a local server right after a failed catalog fetch, so
+// the catalog retries sooner than the registry.
+const FAILED_CATALOG_RETRY_MS = 10 * 1000;
 const DEFAULT_REFRESH_TIMEOUT_MS = 10_000;
 const FIRST_USE_PREFLIGHT_TIMEOUT_MS = 5_000;
 
-type CatalogSnapshot = {
-  models: DiscoveredModel[];
-  fetchedAt: number;
-  stale: boolean;
-  error?: string;
-};
+function getCatalogTtlMs(identity: ModelCatalogIdentity): number {
+  return hasModelDiscoveryAdapter(identity)
+    ? MODEL_DISCOVERY_CACHE_TTL_MS
+    : PROVIDER_CATALOG_TTL_MS;
+}
+
+type CatalogSnapshot = ModelCatalogStatus;
 
 type CapabilityRuntime = {
   fetch?: typeof fetch;
@@ -84,18 +107,25 @@ let activeRegistry = cloneRegistry(BUNDLED_MODEL_CAPABILITY_REGISTRY);
 let activeRegistrySource: CapabilitySource = "bundled";
 let registryLoadTask: Promise<void> | null = null;
 let registryFetchedAt = 0;
+/** Last registry fetch that failed to reach the server (0: none). */
+let registryFailedAt = 0;
 let registryRefreshTask: Promise<boolean> | null = null;
 const capabilityPreflightTasks = new Map<string, Promise<void>>();
 const catalogRefreshTasks = new Map<string, Promise<DiscoveredModel[]>>();
+const catalogFetchGenerations = new Map<string, number>();
+let nextCatalogFetchGeneration = 0;
 const catalogSnapshots = new Map<string, CatalogSnapshot>();
+/** Changes with every change to the stored model lists, so readers can cache. */
+let catalogRevision = 0;
+const catalogAttemptedAt = new Map<string, number>();
 const capabilityListeners = new Set<() => void>();
 
 function now(): number {
   return runtime.now?.() || Date.now();
 }
 
-function normalize(value: unknown): string {
-  return typeof value === "string" ? value.trim().toLowerCase() : "";
+function normalizeApiBase(value: unknown): string {
+  return lowerTrimmedString(value).replace(/\/+$/, "");
 }
 
 function getFetch(): typeof fetch | undefined {
@@ -113,10 +143,6 @@ function getFetch(): typeof fetch | undefined {
   return toolkitFetch;
 }
 
-function clone<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T;
-}
-
 function notify(): void {
   for (const listener of capabilityListeners) {
     try {
@@ -130,28 +156,47 @@ function notify(): void {
 function providerFromIdentity(
   identity: ModelCapabilityIdentity,
 ): ModelCapabilityProvider {
-  const explicit = normalize(identity.provider);
-  if (explicit && explicit !== "customized" && explicit !== "unknown") {
+  const explicit = lowerTrimmedString(identity.provider);
+  if (
+    explicit &&
+    explicit !== "customized" &&
+    explicit !== "unknown" &&
+    explicit !== "siliconflow"
+  ) {
     return explicit as ModelCapabilityProvider;
   }
   if (
-    normalize(identity.authMode) === "codex_auth" &&
-    normalize(identity.protocol) === "codex_responses"
+    lowerTrimmedString(identity.authMode) === "codex_auth" &&
+    lowerTrimmedString(identity.protocol) === "codex_responses"
   ) {
     return "openai";
   }
   return (
-    inferProviderFromApiBase(normalize(identity.apiBase)) ??
+    inferProviderFromApiBase(lowerTrimmedString(identity.apiBase)) ??
     // Relays and unrecognized hosts still serve recognizable models; the
     // model name keeps its provider family (and thus its reasoning profile).
-    inferProviderFromModelName(normalize(identity.model)) ??
+    inferProviderFromModelName(lowerTrimmedString(identity.model)) ??
     // Last resort only, so a recognized family is never shadowed by its host.
     // Must mirror detectReasoningProvider's ordering: the two derive the same
     // provider for the same model, and a mismatch would key the live catalog
     // snapshot under one name while the capability lookup reads another.
     (isLocalModelApiBase(identity.apiBase || "") ? "local" : null) ??
+    (explicit === "siliconflow" ||
+    detectProviderPreset(identity.apiBase || "") === "siliconflow"
+      ? "siliconflow"
+      : null) ??
     "unknown"
   );
+}
+
+function catalogProviderFromIdentity(
+  identity: ModelCapabilityIdentity,
+): ModelCapabilityProvider {
+  const discoveryAdapter = getModelDiscoveryAdapter(identity);
+  if (discoveryAdapter) {
+    return discoveryAdapter.providerId as ModelCapabilityProvider;
+  }
+  return providerFromIdentity(identity);
 }
 
 /**
@@ -237,34 +282,156 @@ function legacyReasoningProfiles(
   if (provider === "mimo") getMimoReasoningProfileForModel(model);
 }
 
-function buildCatalogKey(identity: ModelCapabilityIdentity): string {
+function buildCatalogKey(identity: ModelCatalogIdentity): string {
   return [
-    providerFromIdentity(identity),
-    normalize(identity.apiBase),
-    normalize(identity.protocol),
-    normalize(identity.authMode),
-    normalize(identity.scope),
+    catalogProviderFromIdentity(identity),
+    normalizeApiBase(identity.apiBase),
+    lowerTrimmedString(identity.protocol),
+    lowerTrimmedString(identity.authMode),
+    lowerTrimmedString(identity.scope),
+    trimmedString(identity.apiKey),
   ].join("\u0000");
 }
 
 function buildCatalogBaseKey(identity: ModelCapabilityIdentity): string {
   return [
-    providerFromIdentity(identity),
-    normalize(identity.apiBase),
-    normalize(identity.protocol),
-    normalize(identity.authMode),
+    catalogProviderFromIdentity(identity),
+    normalizeApiBase(identity.apiBase),
+    lowerTrimmedString(identity.protocol),
+    lowerTrimmedString(identity.authMode),
   ].join("\u0000");
 }
 
+function isSameCatalogConfiguration(
+  existingKey: string,
+  identity: ModelCatalogIdentity,
+): boolean {
+  const parts = existingKey.split("\u0000");
+  const reqScope = lowerTrimmedString(identity.scope);
+  const existingScope = parts[4] || "";
+  if (existingScope !== reqScope) {
+    return false;
+  }
+  if (reqScope) {
+    return true;
+  }
+  const baseKey = buildCatalogBaseKey(identity);
+  const normalizedBase = normalizeApiBase(identity.apiBase);
+  const endpointTail = normalizedBase
+    ? [
+        normalizedBase,
+        lowerTrimmedString(identity.protocol),
+        lowerTrimmedString(identity.authMode),
+      ].join("\u0000")
+    : "";
+  const existingBaseKey = parts.slice(0, 4).join("\u0000");
+  const existingEndpointTail = parts.slice(1, 4).join("\u0000");
+  return (
+    existingBaseKey === baseKey ||
+    Boolean(endpointTail && existingEndpointTail === endpointTail)
+  );
+}
+
+/** Stores the snapshot; true when what readers can see changed. */
+function setCatalogSnapshot(
+  key: string,
+  identity: ModelCatalogIdentity,
+  snapshot: CatalogSnapshot,
+): boolean {
+  let changed = false;
+  for (const existingKey of Array.from(catalogSnapshots.keys())) {
+    if (existingKey === key) continue;
+    if (isSameCatalogConfiguration(existingKey, identity)) {
+      catalogSnapshots.delete(existingKey);
+      changed = true;
+    }
+  }
+  const previous = catalogSnapshots.get(key);
+  catalogSnapshots.set(key, snapshot);
+  if (!changed && isSameCatalogContent(previous, snapshot)) return false;
+  catalogRevision += 1;
+  return true;
+}
+
+// fetchedAt alone is not a material change: listeners rebuild open menus and
+// settings editors, and a refetch that returns the same list (or fails the
+// same way again) must not make them repaint.
+function isSameCatalogContent(
+  previous: CatalogSnapshot | undefined,
+  next: CatalogSnapshot,
+): boolean {
+  if (!previous) return false;
+  return (
+    previous.stale === next.stale &&
+    previous.error === next.error &&
+    previous.errorCode === next.errorCode &&
+    JSON.stringify(previous.models) === JSON.stringify(next.models)
+  );
+}
+
+/** setCatalogSnapshot, then notify listeners only on a material change. */
+function publishCatalogSnapshot(
+  key: string,
+  identity: ModelCatalogIdentity,
+  snapshot: CatalogSnapshot,
+): void {
+  if (setCatalogSnapshot(key, identity, snapshot)) notify();
+}
+
 function getCatalogSnapshot(
-  identity: ModelCapabilityIdentity,
+  identity: ModelCatalogIdentity,
 ): CatalogSnapshot | undefined {
   const exact = catalogSnapshots.get(buildCatalogKey(identity));
   if (exact) return exact;
+  const reqProtocol = lowerTrimmedString(identity.protocol);
+  const reqAuthMode = lowerTrimmedString(identity.authMode);
+  const reqScope = lowerTrimmedString(identity.scope);
+  const hasExplicitApiKey = identity.apiKey !== undefined;
+  const reqApiKey = trimmedString(identity.apiKey);
+  const matchesSnapshotKey = (snapshotKey: string): boolean => {
+    const parts = snapshotKey.split("\u0000");
+    const snapshotProtocol = parts[2] || "";
+    const snapshotAuthMode = parts[3] || "";
+    const snapshotScope = parts[4] || "";
+    const snapshotApiKey = parts[5] || "";
+    if (reqProtocol && snapshotProtocol && snapshotProtocol !== reqProtocol) {
+      return false;
+    }
+    if (reqAuthMode && snapshotAuthMode && snapshotAuthMode !== reqAuthMode) {
+      return false;
+    }
+    if (reqScope && snapshotScope && snapshotScope !== reqScope) {
+      return false;
+    }
+    if (hasExplicitApiKey && snapshotApiKey !== reqApiKey) {
+      return false;
+    }
+    return true;
+  };
+  const entriesNewestFirst = Array.from(catalogSnapshots.entries()).reverse();
   const baseKey = buildCatalogBaseKey(identity);
-  for (const [snapshotKey, snapshot] of catalogSnapshots) {
+  for (const [snapshotKey, snapshot] of entriesNewestFirst) {
+    if (!matchesSnapshotKey(snapshotKey)) continue;
     if (snapshotKey.split("\u0000").slice(0, 4).join("\u0000") === baseKey) {
       return snapshot;
+    }
+  }
+  const catalogProvider = catalogProviderFromIdentity(identity);
+  const normalizedBase = normalizeApiBase(identity.apiBase);
+  for (const [snapshotKey, snapshot] of entriesNewestFirst) {
+    if (!matchesSnapshotKey(snapshotKey)) continue;
+    const parts = snapshotKey.split("\u0000");
+    if (parts[0] === catalogProvider && parts[1] === normalizedBase) {
+      return snapshot;
+    }
+  }
+  if (normalizedBase) {
+    for (const [snapshotKey, snapshot] of entriesNewestFirst) {
+      if (!matchesSnapshotKey(snapshotKey)) continue;
+      const parts = snapshotKey.split("\u0000");
+      if (parts[1] === normalizedBase) {
+        return snapshot;
+      }
     }
   }
   return undefined;
@@ -350,7 +517,7 @@ function mergeReasoning(
     return { reasoning: { kind: "none", options: [] }, source: "live" };
   }
   if (live?.reasoning && protocol !== "ollama_native") {
-    return { reasoning: clone(live.reasoning), source: "live" };
+    return { reasoning: cloneValue(live.reasoning), source: "live" };
   }
   // A recognized family may keep its level set, but never its request body,
   // when the model is served over Ollama's native protocol: `qwen3` there
@@ -374,7 +541,7 @@ function mergeReasoning(
   }
   if (entry?.reasoning) {
     return {
-      reasoning: clone(entry.reasoning),
+      reasoning: cloneValue(entry.reasoning),
       source: activeRegistrySource,
     };
   }
@@ -442,9 +609,8 @@ function getRuntimeEnvironment(): CapabilityRuntime["environment"] {
 /**
  * Auth modes whose credentials or transports cannot use the generic
  * `/models` catalog fetch (dedicated token exchanges or no HTTP API at all).
- * Shared with the provider-group refresh so the boundary cannot drift.
  */
-export const CATALOG_EXCLUDED_AUTH_MODES: ReadonlySet<string> = new Set([
+const CATALOG_EXCLUDED_AUTH_MODES: ReadonlySet<string> = new Set([
   "codex_auth",
   "codex_app_server",
   "copilot_auth",
@@ -457,7 +623,9 @@ function canRunCapabilityPreflight(identity: ModelCatalogIdentity): boolean {
     return false;
   }
   if (!identity.model.trim() || !identity.apiBase?.trim()) return false;
-  return !CATALOG_EXCLUDED_AUTH_MODES.has(normalize(identity.authMode));
+  return !CATALOG_EXCLUDED_AUTH_MODES.has(
+    lowerTrimmedString(identity.authMode),
+  );
 }
 
 /**
@@ -488,10 +656,13 @@ export async function ensureModelCapabilities(
         providerFromIdentity(identity),
         identity.model,
       );
-      await Promise.allSettled([
+      const preflightTasks: Array<Promise<unknown>> = [
         refreshModelCapabilityRegistry({ timeoutMs, force: registryProbe }),
-        refreshModelCatalog(identity, { timeoutMs }),
-      ]);
+      ];
+      if (!hasModelDiscoveryAdapter(identity)) {
+        preflightTasks.push(refreshModelCatalog(identity, { timeoutMs }));
+      }
+      await Promise.allSettled(preflightTasks);
     })();
     capabilityPreflightTasks.set(key, task);
     void task.then(
@@ -527,13 +698,13 @@ export function getModelCapabilities(
   const entry = findRegistryEntry(activeRegistry, provider, model);
   const live = getLiveModel(identity);
   const mergedLimits = mergeLimits(entry, live);
-  const mergedReasoning = mergeReasoning(
-    provider,
-    model,
-    entry,
-    live,
-    identity.protocol,
-  );
+  const savedEffort =
+    !live?.reasoning && live?.reasoningSupported !== false
+      ? magpieSavedEffort(identity)
+      : undefined;
+  const mergedReasoning = savedEffort
+    ? { reasoning: savedEffort, source: "legacy" as const }
+    : mergeReasoning(provider, model, entry, live, identity.protocol);
   const source: CapabilitySource = live
     ? "live"
     : entry
@@ -546,7 +717,7 @@ export function getModelCapabilities(
     limits: mergedLimits.limits,
     reasoning: mergedReasoning.reasoning,
     sampling: entry?.sampling
-      ? { ...defaultSampling(), ...clone(entry.sampling) }
+      ? { ...defaultSampling(), ...cloneValue(entry.sampling) }
       : defaultSampling(),
     inputs: {
       ...defaultInputs(provider, model),
@@ -607,7 +778,7 @@ function applyProfileOverride(
     provenance.limits = "user";
   }
   if (override.reasoning) {
-    next.reasoning = clone(override.reasoning);
+    next.reasoning = cloneValue(override.reasoning);
     provenance.reasoning = "user";
   }
   next.provenance = provenance;
@@ -638,7 +809,7 @@ export function compileReasoningControls(
         capabilities.provider === "openai",
     };
   }
-  const requested = normalize(option.id);
+  const requested = lowerTrimmedString(option.id);
   const disabledOption =
     requested === "none" || requested === "off" || requested === "disabled";
   // A disabled selection may only emit controls its own option authored.
@@ -657,7 +828,10 @@ export function compileReasoningControls(
   const extra = sanitizeUserRequestBody(patched) || {};
   return {
     extra,
-    omitTemperature: Boolean(controls.omitTemperature),
+    // A model that rejects temperature rejects it whatever the option says.
+    omitTemperature:
+      Boolean(controls.omitTemperature) ||
+      capabilities.sampling.temperature !== "configurable",
   };
 }
 
@@ -666,11 +840,12 @@ export function resolveModelReasoningSelection(
   capabilities: ResolvedModelCapabilities,
   selection?: { level?: string; effort?: string },
 ): ModelReasoningSelection {
-  const requested = normalize(selection?.effort || selection?.level);
+  const requested = lowerTrimmedString(selection?.effort || selection?.level);
   if (!requested || requested === "auto") return { kind: "auto" };
   const exact = capabilities.reasoning.options.find(
     (candidate) =>
-      candidate.enabled !== false && normalize(candidate.id) === requested,
+      candidate.enabled !== false &&
+      lowerTrimmedString(candidate.id) === requested,
   );
   const option =
     exact ||
@@ -742,22 +917,6 @@ export function getModelReasoningChoices(
   ];
 }
 
-export function getRuntimeReasoningOptions(
-  identity: ModelCapabilityIdentity,
-): Array<{ level: string; label: string; enabled: boolean }> {
-  const reasoning = getModelCapabilities(identity).reasoning;
-  const options = [...reasoning.options].sort((left, right) => {
-    if (left.id === reasoning.defaultOptionId) return -1;
-    if (right.id === reasoning.defaultOptionId) return 1;
-    return 0;
-  });
-  return options.map((option) => ({
-    level: option.id,
-    label: option.label,
-    enabled: option.enabled !== false,
-  }));
-}
-
 export function getModelOutputTokenLimit(
   model: string,
   identity?: Omit<ModelCapabilityIdentity, "model">,
@@ -779,10 +938,11 @@ export function publishModelCapabilityCatalog(
   models: DiscoveredModel[],
 ): void {
   catalogSnapshots.set(buildCatalogKey(identity), {
-    models: clone(models),
+    models: cloneValue(models),
     fetchedAt: now(),
     stale: false,
   });
+  catalogRevision += 1;
   notify();
 }
 
@@ -808,6 +968,13 @@ export async function refreshModelCapabilityRegistry(
     return false;
   }
   if (registryRefreshTask) return registryRefreshTask;
+  if (
+    !options.force &&
+    registryFailedAt > 0 &&
+    now() - registryFailedAt < FAILED_REFRESH_RETRY_MS
+  ) {
+    return false;
+  }
   registryRefreshTask = (async () => {
     const fetchFn = getFetch();
     if (!fetchFn) return false;
@@ -826,7 +993,11 @@ export async function refreshModelCapabilityRegistry(
         headers: { Accept: "application/json" },
         signal: controller?.signal,
       });
-      if (!response.ok) return false;
+      if (!response.ok) {
+        registryFailedAt = now();
+        return false;
+      }
+      registryFailedAt = 0;
       const text = await response.text();
       if (text.length > MODEL_CAPABILITY_REGISTRY_MAX_BYTES) return false;
       const parsed = validateRegistry(JSON.parse(text));
@@ -841,6 +1012,7 @@ export async function refreshModelCapabilityRegistry(
       notify();
       return true;
     } catch {
+      registryFailedAt = now();
       return false;
     } finally {
       if (timer !== null) clearTimeout(timer);
@@ -870,36 +1042,46 @@ function getAnthropicCompatCatalogEndpoint(
   const override =
     ANTHROPIC_COMPAT_CATALOG_ENDPOINTS[providerFromIdentity(identity)];
   if (!override) return null;
-  const base = normalize(identity.apiBase);
+  const base = lowerTrimmedString(identity.apiBase);
   return base.includes("anthropic") ? override : null;
 }
 
+class CatalogFetchError extends Error {
+  readonly code: ModelDiscoveryErrorCode;
+
+  constructor(code: ModelDiscoveryErrorCode, message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
 function getCatalogEndpoint(identity: ModelCatalogIdentity): string | null {
+  const discoveryAdapter = getModelDiscoveryAdapter(identity);
+  if (discoveryAdapter) {
+    try {
+      return discoveryAdapter.buildEndpoint(identity.apiBase || "");
+    } catch {
+      return null;
+    }
+  }
   if (!identity.apiBase) return null;
   try {
-    const url = new URL(identity.apiBase);
-    const path = url.pathname.replace(/\/+$/, "");
-    if (identity.protocol === "gemini_native") {
-      url.pathname = (
-        path.endsWith("/models") ? path : `${path || "/v1beta"}/models`
-      ).replace(/\/\/+/g, "/");
-      return url.toString();
-    }
-    if (path.endsWith("/models")) return url.toString();
-    const marker = ["/chat/completions", "/responses", "/embeddings"].find(
-      (suffix) => path.endsWith(suffix),
-    );
-    url.pathname = `${marker ? path.slice(0, -marker.length) : path}/models`
-      .replace(/\/\/+/g, "/")
-      .replace("https:/", "https://")
-      .replace("http:/", "http://");
-    return url.toString();
+    return new URL(
+      resolveModelListEndpoint({
+        protocol: identity.protocol,
+        apiBase: identity.apiBase,
+        authMode: identity.authMode,
+      }),
+    ).toString();
   } catch {
     return null;
   }
 }
 
-function parseDiscoveredModels(value: unknown): DiscoveredModel[] {
+function parseDiscoveredModels(
+  value: unknown,
+  apiBase?: string,
+): DiscoveredModel[] {
   const rawModels =
     value &&
     typeof value === "object" &&
@@ -911,6 +1093,7 @@ function parseDiscoveredModels(value: unknown): DiscoveredModel[] {
         ? (value as { models: unknown[] }).models
         : [];
   const models: DiscoveredModel[] = [];
+  const seen = new Set<string>();
   for (const raw of rawModels) {
     if (models.length >= 4096) break;
     if (!raw || typeof raw !== "object") continue;
@@ -918,7 +1101,10 @@ function parseDiscoveredModels(value: unknown): DiscoveredModel[] {
     let id = typeof row.id === "string" ? row.id.trim() : "";
     if (!id && typeof row.name === "string")
       id = row.name.trim().replace(/^models\//, "");
-    if (!id || id.length > 256) continue;
+    if (!id || id.length > 256 || seen.has(id)) continue;
+    if (!isDiscoveredChatModel(row, id)) continue;
+    seen.add(id);
+    const displayName = trimmedString(row.display_name ?? row.displayName);
     // Local servers each name the context window differently:
     // LM Studio uses max_context_length / loaded_context_length, vLLM uses
     // max_model_len, and llama.cpp nests n_ctx / n_ctx_train under `meta`.
@@ -979,8 +1165,12 @@ function parseDiscoveredModels(value: unknown): DiscoveredModel[] {
       row.supportsReasoning ??
       row.reasoning_supported ??
       row.reasoningSupported;
+    const reasoning = validateReasoning(row.reasoning)
+      ? cloneValue(row.reasoning)
+      : magpieCatalogEffort(apiBase, row);
     models.push({
       id,
+      ...(displayName ? { displayName } : {}),
       ...(typeof row.owned_by === "string" ? { ownedBy: row.owned_by } : {}),
       ...(Number.isFinite(Number(row.created))
         ? { created: Number(row.created) }
@@ -990,9 +1180,7 @@ function parseDiscoveredModels(value: unknown): DiscoveredModel[] {
       ...(typeof reasoningSupported === "boolean"
         ? { reasoningSupported }
         : {}),
-      ...(validateReasoning(row.reasoning)
-        ? { reasoning: clone(row.reasoning) }
-        : {}),
+      ...(reasoning ? { reasoning } : {}),
       source: "live",
     });
   }
@@ -1005,10 +1193,19 @@ export async function refreshModelCatalog(
 ): Promise<DiscoveredModel[]> {
   const key = buildCatalogKey(identity);
   const cached = catalogSnapshots.get(key);
+  const ttlMs = getCatalogTtlMs(identity);
   if (
     cached &&
     !options.force &&
-    now() - cached.fetchedAt < PROVIDER_CATALOG_TTL_MS
+    !cached.stale &&
+    now() - cached.fetchedAt < ttlMs
+  ) {
+    return cached.models;
+  }
+  if (
+    cached?.stale &&
+    !options.force &&
+    now() - (catalogAttemptedAt.get(key) ?? 0) < FAILED_CATALOG_RETRY_MS
   ) {
     return cached.models;
   }
@@ -1031,20 +1228,48 @@ async function fetchModelCatalog(
   key: string,
   cached: CatalogSnapshot | undefined,
 ): Promise<DiscoveredModel[]> {
+  const generation = ++nextCatalogFetchGeneration;
+  catalogAttemptedAt.set(key, now());
+  for (const existingKey of Array.from(catalogFetchGenerations.keys())) {
+    if (
+      existingKey === key ||
+      isSameCatalogConfiguration(existingKey, identity)
+    ) {
+      catalogFetchGenerations.set(existingKey, generation);
+    }
+  }
+  catalogFetchGenerations.set(key, generation);
+  const isCurrentGeneration = () =>
+    catalogFetchGenerations.get(key) === generation;
+
   const fetchFn = getFetch();
+  const { apiBase } = identity;
   // Ollama's native metadata endpoints report the real context window plus
   // vision/tools/thinking, none of which its /v1/models mirror exposes.
-  if (usesOllamaCatalog(identity.protocol) && fetchFn && identity.apiBase) {
+  const load =
+    options.load ||
+    (usesOllamaCatalog(identity.protocol) && fetchFn && apiBase
+      ? () =>
+          fetchOllamaCatalog({
+            fetchFn,
+            apiBase,
+            apiKey: identity.apiKey,
+            detailModel: identity.model,
+            timeoutMs: options.timeoutMs || DEFAULT_REFRESH_TIMEOUT_MS,
+          })
+      : null);
+  if (load) {
     try {
-      const models = await fetchOllamaCatalog({
-        fetchFn,
-        apiBase: identity.apiBase,
-        apiKey: identity.apiKey,
-        detailModel: identity.model,
-        timeoutMs: options.timeoutMs || DEFAULT_REFRESH_TIMEOUT_MS,
-      });
-      catalogSnapshots.set(key, { models, fetchedAt: now(), stale: false });
-      notify();
+      const models = (await load()).filter((model) =>
+        isDiscoveredChatModel({}, model.id),
+      );
+      if (isCurrentGeneration()) {
+        publishCatalogSnapshot(key, identity, {
+          models,
+          fetchedAt: now(),
+          stale: false,
+        });
+      }
       return models;
     } catch (error) {
       const snapshot: CatalogSnapshot = {
@@ -1053,84 +1278,183 @@ async function fetchModelCatalog(
         stale: true,
         error: error instanceof Error ? error.message : String(error),
       };
-      catalogSnapshots.set(key, snapshot);
+      if (isCurrentGeneration()) {
+        setCatalogSnapshot(key, identity, snapshot);
+      }
       return snapshot.models;
     }
   }
-  const compatEndpoint = getAnthropicCompatCatalogEndpoint(identity);
-  const endpoint = compatEndpoint || getCatalogEndpoint(identity);
-  if (!endpoint || !fetchFn) return cached?.models || [];
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  try {
-    const AbortControllerCtor = getAbortController();
-    const controller = AbortControllerCtor
-      ? new AbortControllerCtor()
-      : undefined;
-    timer = controller
-      ? setTimeout(
-          () => controller.abort(),
-          options.timeoutMs || DEFAULT_REFRESH_TIMEOUT_MS,
-        )
-      : null;
-    const headers: Record<string, string> = { Accept: "application/json" };
-    if (identity.apiKey && identity.authMode !== "codex_auth") {
-      if (identity.protocol === "gemini_native") {
-        // Header auth keeps the key out of URLs (and any proxy/server logs).
-        headers["x-goog-api-key"] = identity.apiKey;
-      } else if (
-        identity.protocol === "anthropic_messages" &&
-        !compatEndpoint
-      ) {
-        headers["x-api-key"] = identity.apiKey;
-        headers["anthropic-version"] = "2023-06-01";
-      } else {
-        headers.Authorization = `Bearer ${identity.apiKey}`;
-      }
-    }
-    const response = await fetchFn(endpoint, {
-      headers,
-      signal: controller?.signal,
-    });
-    if (!response.ok)
-      throw new Error(`catalog request failed: ${response.status}`);
-    const models = parseDiscoveredModels(await response.json());
-    catalogSnapshots.set(key, { models, fetchedAt: now(), stale: false });
-    notify();
-    return models;
-  } catch (error) {
+  const discoveryAdapter = getModelDiscoveryAdapter(identity);
+  if (discoveryAdapter && !trimmedString(identity.apiKey)) {
     const snapshot: CatalogSnapshot = {
       models: cached?.models || [],
       fetchedAt: cached?.fetchedAt || 0,
       stale: true,
-      error: error instanceof Error ? error.message : String(error),
+      errorCode: "missing_api_key",
+      error: "Enter the API key above to fetch this provider's models.",
     };
-    catalogSnapshots.set(key, snapshot);
+    if (isCurrentGeneration()) {
+      publishCatalogSnapshot(key, identity, snapshot);
+    }
     return snapshot.models;
+  }
+  const compatEndpoint = getAnthropicCompatCatalogEndpoint(identity);
+  const endpoint = compatEndpoint || getCatalogEndpoint(identity);
+  if (!endpoint) {
+    if (discoveryAdapter) {
+      const snapshot: CatalogSnapshot = {
+        models: cached?.models || [],
+        fetchedAt: cached?.fetchedAt || 0,
+        stale: true,
+        errorCode: "network_error",
+        error: "Invalid API URL for models endpoint.",
+      };
+      if (isCurrentGeneration()) {
+        publishCatalogSnapshot(key, identity, snapshot);
+      }
+      return snapshot.models;
+    }
+    return cached?.models || [];
+  }
+  if (!fetchFn) return cached?.models || [];
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let timedOut = false;
+  let controller: AbortController | undefined;
+  try {
+    const AbortControllerCtor = getAbortController();
+    controller = AbortControllerCtor ? new AbortControllerCtor() : undefined;
+    const timeoutMs = options.timeoutMs || DEFAULT_REFRESH_TIMEOUT_MS;
+    const headers: Record<string, string> = { Accept: "application/json" };
+    if (identity.apiKey && identity.authMode !== "codex_auth") {
+      if (identity.protocol === "gemini_native") {
+        // Header auth keeps the key out of URLs (and any proxy/server logs).
+        headers["x-goog-api-key"] = identity.apiKey.trim();
+      } else if (
+        identity.protocol === "anthropic_messages" &&
+        !compatEndpoint
+      ) {
+        headers["x-api-key"] = identity.apiKey.trim();
+        headers["anthropic-version"] = "2023-06-01";
+      } else {
+        headers.Authorization = `Bearer ${identity.apiKey.trim()}`;
+      }
+    }
+    const response = await new Promise<Response>((resolve, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        controller?.abort();
+        const abortErr = new Error("Request timed out while fetching models.");
+        abortErr.name = "AbortError";
+        reject(abortErr);
+      }, timeoutMs);
+      fetchFn(endpoint, {
+        headers,
+        signal: controller?.signal,
+      }).then(resolve, reject);
+    });
+    if (!response.ok) {
+      const classified = classifyModelDiscoveryHttpError(response.status);
+      throw new CatalogFetchError(classified.code, classified.message);
+    }
+    let payload: unknown;
+    try {
+      payload = await response.json();
+    } catch {
+      throw new CatalogFetchError(
+        "invalid_json",
+        "Invalid JSON response from models endpoint.",
+      );
+    }
+    if (
+      discoveryAdapter &&
+      (!payload ||
+        typeof payload !== "object" ||
+        !Array.isArray((payload as { data?: unknown }).data))
+    ) {
+      throw new CatalogFetchError(
+        "invalid_json",
+        "Invalid JSON response from models endpoint.",
+      );
+    }
+    const parsedModels = parseDiscoveredModels(payload, identity.apiBase);
+    const models = discoveryAdapter
+      ? discoveryAdapter.filterAndSortModels(parsedModels)
+      : parsedModels;
+    if (discoveryAdapter && models.length === 0) {
+      const emptySnapshot: CatalogSnapshot = {
+        models: [],
+        fetchedAt: 0,
+        stale: true,
+        errorCode: "empty_list",
+        error: "No available chat models returned by provider.",
+      };
+      if (isCurrentGeneration()) {
+        publishCatalogSnapshot(key, identity, emptySnapshot);
+        return [];
+      }
+      return catalogSnapshots.get(key)?.models || [];
+    }
+    if (isCurrentGeneration()) {
+      publishCatalogSnapshot(key, identity, {
+        models,
+        fetchedAt: now(),
+        stale: false,
+      });
+      return models;
+    }
+    return catalogSnapshots.get(key)?.models || models;
+  } catch (error) {
+    const isTimeout =
+      timedOut ||
+      Boolean(controller?.signal?.aborted) ||
+      (error instanceof Error &&
+        (error.name === "AbortError" ||
+          /abort|timed?\s*out/i.test(error.message)));
+    const errorCode: ModelDiscoveryErrorCode = isTimeout
+      ? "timeout"
+      : error instanceof CatalogFetchError
+        ? error.code
+        : "network_error";
+    const errorMessage = isTimeout
+      ? "Request timed out while fetching models."
+      : error instanceof Error
+        ? error.message
+        : String(error);
+    const snapshot: CatalogSnapshot = {
+      models: cached?.models || [],
+      fetchedAt: cached?.fetchedAt || 0,
+      stale: true,
+      errorCode,
+      error: errorMessage,
+    };
+    if (isCurrentGeneration()) {
+      publishCatalogSnapshot(key, identity, snapshot);
+      return snapshot.models;
+    }
+    return catalogSnapshots.get(key)?.models || snapshot.models;
   } finally {
     if (timer !== null) clearTimeout(timer);
   }
 }
 
-export function getDiscoveredModels(
-  identity: ModelCapabilityIdentity,
-): DiscoveredModel[] {
-  return clone(catalogSnapshots.get(buildCatalogKey(identity))?.models || []);
+export function getModelCatalogRevision(): number {
+  return catalogRevision;
+}
+
+/** The models of the last known list, shared: callers must not change them. */
+export function readCatalogModels(
+  identity: ModelCatalogIdentity,
+): readonly DiscoveredModel[] {
+  return getCatalogSnapshot(identity)?.models || [];
 }
 
 export function getModelCatalogStatus(
-  identity: ModelCapabilityIdentity,
+  identity: ModelCatalogIdentity,
 ): CatalogSnapshot | null {
-  const snapshot = catalogSnapshots.get(buildCatalogKey(identity));
-  return snapshot ? clone(snapshot) : null;
-}
-
-export async function refreshConfiguredModelCatalogs(
-  identities: ModelCatalogIdentity[],
-  options: ModelCapabilityRefreshOptions = {},
-): Promise<void> {
-  await Promise.allSettled(
-    identities.map((identity) => refreshModelCatalog(identity, options)),
-  );
+  const snapshot =
+    catalogSnapshots.get(buildCatalogKey(identity)) ??
+    getCatalogSnapshot(identity);
+  return snapshot ? cloneValue(snapshot) : null;
 }
 
 export function resetModelCapabilityStateForTests(): void {
@@ -1138,22 +1462,14 @@ export function resetModelCapabilityStateForTests(): void {
   activeRegistrySource = "bundled";
   registryLoadTask = null;
   registryFetchedAt = 0;
+  registryFailedAt = 0;
   registryRefreshTask = null;
   capabilityPreflightTasks.clear();
   catalogRefreshTasks.clear();
+  catalogFetchGenerations.clear();
+  nextCatalogFetchGeneration = 0;
   catalogSnapshots.clear();
+  catalogRevision += 1;
+  catalogAttemptedAt.clear();
   runtime = {};
-}
-
-export function setModelCapabilityRegistryForTests(value: unknown): boolean {
-  const parsed = validateRegistry(value);
-  if (!parsed) return false;
-  activeRegistry = parsed;
-  activeRegistrySource = "remote";
-  notify();
-  return true;
-}
-
-export function getActiveModelCapabilityRegistryForTests(): typeof activeRegistry {
-  return clone(activeRegistry);
 }

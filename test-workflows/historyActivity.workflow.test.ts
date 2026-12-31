@@ -1,7 +1,9 @@
 import { assert } from "chai";
 import type { WorkflowTestApi } from "../src/modules/contextPanel/workflowTestTypes";
+import { usePlainChatMode } from "./helpers/plainChatMode";
 
 describe("workflow: background conversation activity", function () {
+  usePlainChatMode();
   this.timeout(60000);
   let api: WorkflowTestApi;
   let fixture: Awaited<
@@ -176,6 +178,11 @@ describe("workflow: background conversation activity", function () {
       const elapsed = summary.querySelector<HTMLElement>(
         ".llm-agent-activity-elapsed",
       )!;
+      // The moving loader leads the line while the run works.
+      assert.isTrue(
+        summary.firstElementChild!.classList.contains("llm-rose-loader"),
+      );
+      assert.isNotNull(summary.querySelector(".llm-rose-loader svg circle"));
       assert.isNotNull(elapsed, "active status displays elapsed time");
       assert.equal(words.textContent, label);
       assert.match(elapsed.textContent!, /^\d+s$/);
@@ -185,11 +192,8 @@ describe("workflow: background conversation activity", function () {
         12,
         "uses the run start rather than mount time",
       );
-      assert.isAbove(
-        words.getBoundingClientRect().width,
-        0,
-        "the active status remains visible without decorative shimmer",
-      );
+      // The loader and the current step move; the word itself stays still.
+      assert.equal(win.getComputedStyle(words)!.animationName, "none");
       assert.equal(
         win.getComputedStyle(summary, "::after")!.animationName,
         "none",

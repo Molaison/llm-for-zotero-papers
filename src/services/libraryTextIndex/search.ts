@@ -1,6 +1,9 @@
 import { isBodyEvidenceSection } from "../../shared/libraryChatEvidencePolicy";
 import { RRF_K } from "../retrieval/constants";
-import { tokenizeRetrievalQuery } from "../retrieval/retrievalTokenizer";
+import {
+  toRetrievalIndexTerm,
+  tokenizeRetrievalQuery,
+} from "../retrieval/retrievalTokenizer";
 import { MAX_QUERY_TERMS } from "./constants";
 import type { LibraryTextIndexStore, StoredChunkMeta } from "./store";
 
@@ -10,7 +13,6 @@ export type IndexCoverage = {
   unindexed: number[];
   failed: number[];
   stale: number[];
-  vectorIndexed?: number;
 };
 export type IndexedChunkHit = {
   attachmentId: number;
@@ -22,10 +24,10 @@ export type IndexedChunkHit = {
   sourceType: string;
   meta: StoredChunkMeta;
   bm25Score: number;
-  vectorScore?: number;
   hybridScore: number;
   rank: number;
   evidenceScore: number;
+  /** Surface query terms whose index term occurs in this chunk. */
   matchedTerms: string[];
 };
 export type IndexedPaperHit = {
@@ -56,6 +58,7 @@ export type LibraryTextIndexSearchResult = {
   /** Every in-scope paper with a match, before the `maxPapers` cut. */
   totalMatchingPapers: number;
   coverage: IndexCoverage;
+  /** The surface query terms (what the reader typed), not index terms. */
   queryTerms: string[];
   timings: Record<string, number>;
 };
@@ -81,7 +84,11 @@ export function scoreBm25(
   return idf * norm;
 }
 
-/** Union of the query variants' terms in first-seen order, capped at MAX_QUERY_TERMS. */
+/**
+ * Union of the query variants' surface terms in first-seen order, capped at
+ * MAX_QUERY_TERMS. Postings are keyed by index terms: look them up through
+ * `toRetrievalIndexTerm`.
+ */
 export function collectQueryTerms(queries: string[]): string[] {
   const terms: string[] = [];
   const seen = new Set<string>();
@@ -133,6 +140,15 @@ export async function searchLibraryTextIndex(
     stale: [],
   };
   const queryTerms = collectQueryTerms(params.queries);
+  // Index term → the surface terms that asked for it ("errors" → "error").
+  const surfaceByIndexTerm = new Map<string, string[]>();
+  for (const term of queryTerms) {
+    const indexTerm = toRetrievalIndexTerm(term);
+    const surfaces = surfaceByIndexTerm.get(indexTerm) || [];
+    surfaces.push(term);
+    surfaceByIndexTerm.set(indexTerm, surfaces);
+  }
+  const indexTerms = [...surfaceByIndexTerm.keys()];
   if (!queryTerms.length || !coverage.indexed) {
     timings.total = Date.now() - started;
     return {
@@ -144,57 +160,78 @@ export async function searchLibraryTextIndex(
       timings,
     };
   }
-  const [postings, df, stats] = await mark("postings", () =>
-    Promise.all([
-      params.store.getPostings(queryTerms),
-      params.store.getDocumentFrequencies(queryTerms),
+  const [postings, df, stats] = await mark("postings", async () => {
+    // During the re-posting pass (tokenizerUpgrade.ts) a document not yet
+    // re-posted still holds surface postings: ask for the surface terms too,
+    // so it keeps matching what it matched before. Re-posted documents hold
+    // no surface postings for a term whose stem differs.
+    const lookupTerms = (await params.store.isTokenizerVersionCurrent())
+      ? indexTerms
+      : [...new Set([...indexTerms, ...queryTerms])];
+    const indexedScope = [...coverageRaw.indexed];
+    return Promise.all([
+      params.store.getPostings(lookupTerms, indexedScope),
+      params.store.getDocumentFrequencies(lookupTerms),
       params.store.getCorpusStats(),
-    ]),
-  );
-  const byChunk = new Map<string, ChunkAccumulator>();
+    ]);
+  });
+  const byAttachment = new Map<number, Map<number, ChunkAccumulator>>();
   await mark("score", async () => {
+    const avgTokens = stats.avgTokens || 1;
     for (const posting of postings) {
       if (!scope.has(posting.attachmentId)) continue;
       const termDf = df.get(posting.term) || 0;
+      let chunkMap = byAttachment.get(posting.attachmentId);
+      if (!chunkMap) {
+        chunkMap = new Map<number, ChunkAccumulator>();
+        byAttachment.set(posting.attachmentId, chunkMap);
+      }
       for (const [chunkIndex, tf, tokenCount] of posting.hits) {
-        const key = `${posting.attachmentId}:${chunkIndex}`;
-        const acc = byChunk.get(key) || {
-          score: 0,
-          tokenCount,
-          terms: new Set<string>(),
-        };
+        let acc = chunkMap.get(chunkIndex);
+        if (!acc) {
+          acc = {
+            score: 0,
+            tokenCount,
+            terms: new Set<string>(),
+          };
+          chunkMap.set(chunkIndex, acc);
+        }
         acc.score += scoreBm25(
           tf,
           tokenCount,
           termDf,
           stats.chunkCount,
-          stats.avgTokens || 1,
+          avgTokens,
         );
         acc.terms.add(posting.term);
-        byChunk.set(key, acc);
       }
     }
   });
   const byPaper = new Map<number, PaperAccumulator>();
-  for (const [key, acc] of byChunk) {
-    if (acc.score <= 0) continue;
-    const [attachmentId, chunkIndex] = key.split(":").map(Number);
-    const paper = byPaper.get(attachmentId) || {
-      best: 0,
-      bestChunk: chunkIndex,
-      count: 0,
-      chunks: [],
-    };
-    paper.count += 1;
-    if (
-      acc.score > paper.best ||
-      (acc.score === paper.best && chunkIndex < paper.bestChunk)
-    ) {
-      paper.best = acc.score;
-      paper.bestChunk = chunkIndex;
+  for (const [attachmentId, chunkMap] of byAttachment) {
+    for (const [chunkIndex, acc] of chunkMap) {
+      if (acc.score <= 0) continue;
+      const paper = byPaper.get(attachmentId) || {
+        best: 0,
+        bestChunk: chunkIndex,
+        count: 0,
+        chunks: [],
+      };
+      paper.count += 1;
+      if (
+        acc.score > paper.best ||
+        (acc.score === paper.best && chunkIndex < paper.bestChunk)
+      ) {
+        paper.best = acc.score;
+        paper.bestChunk = chunkIndex;
+      }
+      paper.chunks.push({
+        chunkIndex,
+        score: acc.score,
+        terms: [...acc.terms],
+      });
+      byPaper.set(attachmentId, paper);
     }
-    paper.chunks.push({ chunkIndex, score: acc.score, terms: [...acc.terms] });
-    byPaper.set(attachmentId, paper);
   }
   const papers: IndexedPaperHit[] = [...byPaper.entries()]
     .map(([attachmentId, p]) => ({
@@ -273,7 +310,11 @@ export async function searchLibraryTextIndex(
       hybridScore: s.score,
       rank,
       evidenceScore: 1 / (RRF_K + rank),
-      matchedTerms: s.terms,
+      matchedTerms: [
+        ...new Set(
+          s.terms.flatMap((term) => surfaceByIndexTerm.get(term) || [term]),
+        ),
+      ],
     });
   }
   // Papers past `chunkPapers` have no chunk read: their parent stays null.

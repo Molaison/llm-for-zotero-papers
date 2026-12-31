@@ -1,11 +1,14 @@
-import { createElement } from "../../../../utils/domHelpers";
+import { createElement, isOnScreen } from "../../../../utils/domHelpers";
 import {
   createHistoryActivityIndicator,
+  bindHistoryOriginCard,
+  createHistoryOriginIcon,
   observeHistoryActivity,
 } from "../../historyActivity";
 import {
   formatGlobalHistoryTimestamp,
   getHistoryEntryLabelType,
+  getHistoryRowRuntimeLabel,
   groupHistoryEntriesByDay,
   type ConversationHistoryEntry,
 } from "./conversationHistoryController";
@@ -17,6 +20,12 @@ import {
   type HistorySearchResult,
 } from "./historySearchController";
 
+import { createHistoryShowMoreRow } from "../../historyShowMoreRow";
+import {
+  HISTORY_PAGE_SIZE,
+  type HistoryPage,
+} from "../../unifiedHistorySource";
+
 type TranslateFn = (label: string) => string;
 
 export const HISTORY_SEARCH_POPUP_ITEM_TAG = "div";
@@ -26,10 +35,19 @@ export const HISTORY_SEARCH_POPUP_THEME_DARK_CLASS =
 export const HISTORY_SEARCH_POPUP_THEME_LIGHT_CLASS =
   "llm-history-search-theme-light";
 
+/**
+ * Where the popup opens: centered over its parent by default, or right
+ * under `anchor` (a follower window's History button), against the window's
+ * right edge at full width.
+ */
+export type HistorySearchPopupOpenOptions = {
+  anchor?: HTMLElement | null;
+};
+
 export type HistorySearchPopupController = {
-  open: () => void;
+  open: (options?: HistorySearchPopupOpenOptions) => void;
   close: () => void;
-  toggle: () => void;
+  toggle: (options?: HistorySearchPopupOpenOptions) => void;
   isOpen: () => boolean;
   destroy: () => void;
 };
@@ -37,6 +55,8 @@ export type HistorySearchPopupController = {
 export type HistorySearchPopupControllerDeps = {
   parent: HTMLElement;
   loadEntries: () => Promise<ConversationHistoryEntry[]>;
+  /** The list before anything is typed, a page at a time (see the view). */
+  loadPage?: HistorySearchListViewDeps["loadPage"];
   loadDocument: (
     entry: ConversationHistoryEntry,
   ) => Promise<HistorySearchDocument>;
@@ -52,6 +72,12 @@ export type HistorySearchPopupControllerDeps = {
   log?: (...args: unknown[]) => void;
   resolveLabel?: (entry: ConversationHistoryEntry) => string;
   resolveScopeLabel?: (entry: ConversationHistoryEntry) => string;
+  /** Names the runtime ("Codex", "Claude") on rows of those runtimes. */
+  showRuntimeLabel?: boolean;
+  /** Search box hint; defaults to "Search history". */
+  searchPlaceholder?: string;
+  /** Conversation keys to hide from every list the popup shows. */
+  getExcludedConversationKeys?: () => ReadonlySet<number>;
 };
 
 export function shouldCloseHistorySearchPopupAfterSelection(
@@ -127,6 +153,25 @@ function parseCssColor(value: string): RgbColor | null {
     };
   }
 
+  // color-mix() surfaces compute to color(srgb r g b [/ a]), channels 0-1.
+  const srgb = normalized.match(
+    /^color\(\s*srgb\s+([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)(?:\s*\/\s*([0-9.]+%?))?\s*\)$/,
+  );
+  if (srgb) {
+    const alpha = srgb[4]?.endsWith("%")
+      ? Number.parseFloat(srgb[4]) / 100
+      : srgb[4]
+        ? Number.parseFloat(srgb[4])
+        : 1;
+    if (alpha <= 0) return null;
+    return {
+      r: Number.parseFloat(srgb[1]) * 255,
+      g: Number.parseFloat(srgb[2]) * 255,
+      b: Number.parseFloat(srgb[3]) * 255,
+      a: alpha,
+    };
+  }
+
   const rgb = normalized.match(
     /^rgba?\(\s*([0-9.]+)(?:,|\s)\s*([0-9.]+)(?:,|\s)\s*([0-9.]+)(?:\s*[,/]\s*([0-9.]+%?))?\s*\)$/,
   );
@@ -167,105 +212,154 @@ export function resolveHistorySearchPopupThemeFromColors(
   return null;
 }
 
-export function createHistorySearchPopupController(
-  deps: HistorySearchPopupControllerDeps,
-): HistorySearchPopupController {
-  const doc = deps.parent.ownerDocument;
+/**
+ * Puts the Search history theme class (chip colours) on `target`, from the
+ * first readable surface colour, else the window's dark-mode markers. The
+ * popup overlay and the embedded lists share it.
+ */
+export function applyHistorySearchThemeClass(
+  target: HTMLElement,
+  colors: readonly string[],
+): "dark" | "light" {
+  const doc = target.ownerDocument;
+  const root = doc.documentElement;
+  const body = doc.body;
+  const theme =
+    resolveHistorySearchPopupThemeFromColors(colors) ||
+    (target.closest(".window-is-dark") ||
+    root?.classList.contains("window-is-dark") ||
+    body?.classList.contains("window-is-dark") ||
+    root?.hasAttribute("lwtheme-brighttext")
+      ? "dark"
+      : "light");
+  target.classList.remove(
+    HISTORY_SEARCH_POPUP_THEME_DARK_CLASS,
+    HISTORY_SEARCH_POPUP_THEME_LIGHT_CLASS,
+  );
+  target.classList.add(
+    theme === "dark"
+      ? HISTORY_SEARCH_POPUP_THEME_DARK_CLASS
+      : HISTORY_SEARCH_POPUP_THEME_LIGHT_CLASS,
+  );
+  return theme;
+}
+
+/**
+ * Merges the view's optimistic-delete set with caller-excluded keys (for
+ * example, the conversation already open in the main chat).
+ */
+export function mergeHistorySearchHiddenKeys(
+  hiddenConversationKeys: ReadonlySet<number>,
+  excludedConversationKeys?: ReadonlySet<number> | null,
+): ReadonlySet<number> {
+  if (!excludedConversationKeys || !excludedConversationKeys.size) {
+    return hiddenConversationKeys;
+  }
+  if (!hiddenConversationKeys.size) return excludedConversationKeys;
+  return new Set<number>([
+    ...hiddenConversationKeys,
+    ...excludedConversationKeys,
+  ]);
+}
+
+export type HistorySearchListView = {
+  /** Root element the rows render into (the container that was passed in). */
+  element: HTMLElement;
+  /** Search box wired to the view, if any. */
+  input: HTMLInputElement | null;
+  /**
+   * Activates the view and renders the list. Without an argument it uses the
+   * current input value (or the empty query when there is no input). With an
+   * argument it also writes that value into the input.
+   */
+  refresh: (query?: string) => void;
+  /** Deactivates the view: cancels pending searches, empties rows and input. */
+  clear: () => void;
+  /** Whether the view is active (between refresh() and clear()/destroy()). */
+  isActive: () => boolean;
+  /** Clears the view and removes its listeners and activity observer. */
+  destroy: () => void;
+};
+
+export type HistorySearchListViewDeps = {
+  /** Element that receives the day labels and rows. */
+  container: HTMLElement;
+  /** Optional search box; omit it for a list without search (e.g. Recent). */
+  input?: HTMLInputElement | null;
+  /**
+   * Every listed chat: what a typed query searches when there is no
+   * `searchEntries`, and the list itself when there is no `loadPage`.
+   */
+  loadEntries: () => Promise<ConversationHistoryEntry[]>;
+  /**
+   * The list before anything is typed: the newest `limit` chats and how
+   * many are left. The list starts at one page and its "Show older chats"
+   * row adds a page; it starts again at one page when the view is cleared
+   * (a popup's open).
+   */
+  loadPage?: (limit: number) => Promise<HistoryPage<ConversationHistoryEntry>>;
+  loadDocument: (
+    entry: ConversationHistoryEntry,
+  ) => Promise<HistorySearchDocument>;
+  searchEntries?: (query: string) => Promise<{
+    entries: ConversationHistoryEntry[];
+    resultsByKey: Map<number, HistorySearchResult>;
+  }>;
+  onSelect: (entry: ConversationHistoryEntry) => unknown;
+  onDelete?: (entry: ConversationHistoryEntry) => void | Promise<void>;
+  /** Conversation keys to hide (merged with optimistic deletes). */
+  getExcludedConversationKeys?: () => ReadonlySet<number>;
+  translate?: TranslateFn;
+  log?: (...args: unknown[]) => void;
+  resolveLabel?: (entry: ConversationHistoryEntry) => string;
+  resolveScopeLabel?: (entry: ConversationHistoryEntry) => string;
+  /** Names the runtime ("Codex", "Claude") on rows of those runtimes. */
+  showRuntimeLabel?: boolean;
+};
+
+export const HISTORY_SEARCH_EMBEDDED_CLASS = "llm-standalone-search-embedded";
+
+/**
+ * Renders the history search list (day groups, scope chip, meta line,
+ * highlighted preview) into a given container, with delegated click and
+ * keyboard handling. The popup controller and embedded panels share it.
+ */
+export function createHistorySearchListView(
+  deps: HistorySearchListViewDeps,
+): HistorySearchListView {
+  const results = deps.container;
+  const input = deps.input || null;
+  const doc = results.ownerDocument;
   const translate: TranslateFn = deps.translate || ((label) => label);
   const log = deps.log || (() => undefined);
-
-  const overlay = createElement(doc, "div", "llm-standalone-search-overlay");
-  overlay.style.display = "none";
-
-  const popup = createElement(doc, "div", "llm-standalone-search-popup");
-  popup.setAttribute("role", "dialog");
-  popup.setAttribute("aria-modal", "true");
-  popup.setAttribute("aria-label", translate("Search history"));
-  popup.tabIndex = -1;
-  const header = createElement(doc, "div", "llm-standalone-search-header");
-  const searchIcon = createElement(
-    doc,
-    "span",
-    "llm-standalone-nav-icon llm-standalone-nav-icon-search",
-  );
-  searchIcon.setAttribute("aria-hidden", "true");
-  const input = createElement(doc, "input", "llm-standalone-search-input", {
-    type: "text",
-    placeholder: translate("Search history"),
-  }) as HTMLInputElement;
-  input.setAttribute("autocomplete", "off");
-  input.setAttribute("spellcheck", "false");
-  input.setAttribute("aria-label", translate("Search history"));
-
-  const closeButton = createElement(
-    doc,
-    "button",
-    "llm-standalone-search-close",
-    {
-      type: "button",
-      textContent: "\u00D7",
-      title: translate("Close"),
-    },
-  ) as HTMLButtonElement;
-  closeButton.setAttribute("aria-label", translate("Close"));
-  const results = createElement(doc, "div", "llm-standalone-search-results");
   const disposeHistoryActivity = observeHistoryActivity(results);
+  const disposeOriginCard = bindHistoryOriginCard(
+    doc,
+    results,
+    results.parentElement || results,
+  );
 
-  header.append(searchIcon, input, closeButton);
-  popup.append(header, results);
-  overlay.appendChild(popup);
-  deps.parent.appendChild(overlay);
-
+  let active = false;
+  let destroyed = false;
   let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   let searchSeq = 0;
   let renderedEntriesByKey = new Map<number, ConversationHistoryEntry>();
-  let invokingControl: HTMLElement | null = null;
   const hiddenConversationKeys = new Set<number>();
+  let pageLimit = HISTORY_PAGE_SIZE;
 
-  const syncThemeClass = () => {
-    overlay.classList.remove(
-      HISTORY_SEARCH_POPUP_THEME_DARK_CLASS,
-      HISTORY_SEARCH_POPUP_THEME_LIGHT_CLASS,
-    );
-    const win = doc.defaultView;
-    const root = doc.documentElement;
-    const body = doc.body;
-    const parentStyle = win?.getComputedStyle(deps.parent);
-    const popupStyle = win?.getComputedStyle(popup);
-    const rootStyle = root ? win?.getComputedStyle(root) : null;
-    const bodyStyle = body ? win?.getComputedStyle(body) : null;
-    const standaloneTheme = deps.parent
-      .closest("[data-standalone-theme]")
-      ?.getAttribute("data-standalone-theme");
-    const theme =
-      standaloneTheme === "dark" || standaloneTheme === "light"
-        ? standaloneTheme
-        : resolveHistorySearchPopupThemeFromColors([
-            popupStyle?.backgroundColor || "",
-            parentStyle?.backgroundColor || "",
-            parentStyle?.getPropertyValue("--material-sidepane") || "",
-            parentStyle?.getPropertyValue("--material-background") || "",
-            rootStyle?.getPropertyValue("--material-sidepane") || "",
-            rootStyle?.getPropertyValue("--material-background") || "",
-            bodyStyle?.backgroundColor || "",
-          ]) ||
-          (deps.parent.closest(".window-is-dark") ||
-          root?.classList.contains("window-is-dark") ||
-          body?.classList.contains("window-is-dark") ||
-          root?.hasAttribute("lwtheme-brighttext")
-            ? "dark"
-            : "light");
-    overlay.classList.add(
-      theme === "dark"
-        ? HISTORY_SEARCH_POPUP_THEME_DARK_CLASS
-        : HISTORY_SEARCH_POPUP_THEME_LIGHT_CLASS,
-    );
+  const resolveHiddenKeys = (): ReadonlySet<number> => {
+    let excluded: ReadonlySet<number> | null = null;
+    try {
+      excluded = deps.getExcludedConversationKeys?.() || null;
+    } catch (err) {
+      log("LLM: history search excluded keys failed", err);
+    }
+    return mergeHistorySearchHiddenKeys(hiddenConversationKeys, excluded);
   };
 
+  const currentQuery = () => input?.value || "";
+
   const clearResults = () => {
-    // Replacing a focused result (for example after deletion) must not leave
-    // keyboard focus on the document behind the modal.
-    if (results.contains(doc.activeElement)) input.focus();
     if (typeof (results as any).replaceChildren === "function") {
       (results as any).replaceChildren();
     } else {
@@ -279,7 +373,9 @@ export function createHistorySearchPopupController(
     if (getHistoryEntryLabelType(entry) === "orphan") {
       return translate("Orphan");
     }
-    return translate(entry.kind === "paper" ? "Paper" : "Library");
+    return entry.kind === "paper"
+      ? entry.sectionTitle || translate("Paper chat")
+      : translate("Library chat");
   };
 
   const resolveScopeLabel = (entry: ConversationHistoryEntry): string => {
@@ -289,14 +385,51 @@ export function createHistorySearchPopupController(
       return translate("Orphan");
     }
     return entry.kind === "paper"
-      ? entry.sectionTitle || translate("Paper")
-      : translate("Library");
+      ? entry.sectionTitle || translate("Paper chat")
+      : translate("Library chat");
+  };
+
+  // The list's scroll box: the results themselves or, in a side panel, the
+  // box around them. A redraw keeps the reader's place in it.
+  const findScrollBox = (): HTMLElement => {
+    for (
+      let element: HTMLElement | null = results;
+      element;
+      element = element.parentElement
+    ) {
+      if (element.scrollHeight > element.clientHeight + 1) return element;
+    }
+    return results;
   };
 
   const renderEntries = (
     entries: ConversationHistoryEntry[],
     query: string,
     searchResultsByKey = new Map<number, HistorySearchResult>(),
+    remaining = 0,
+  ) => {
+    const scrollBox = findScrollBox();
+    const scrollTop = scrollBox.scrollTop;
+    renderEntryRows(entries, query, searchResultsByKey);
+    if (!query && remaining > 0) {
+      results.appendChild(
+        createHistoryShowMoreRow(doc, {
+          remaining,
+          translate,
+          onShowMore: async () => {
+            pageLimit += HISTORY_PAGE_SIZE;
+            await runSearch(currentQuery());
+          },
+        }),
+      );
+    }
+    scrollBox.scrollTop = scrollTop;
+  };
+
+  const renderEntryRows = (
+    entries: ConversationHistoryEntry[],
+    query: string,
+    searchResultsByKey: Map<number, HistorySearchResult>,
   ) => {
     clearResults();
     renderedEntriesByKey = new Map(
@@ -334,6 +467,7 @@ export function createHistorySearchPopupController(
         item.setAttribute("role", "button");
         item.setAttribute("tabindex", "0");
         item.dataset.conversationKey = String(entry.conversationKey);
+        item.dataset.conversationSystem = entry.system;
 
         const textWrap = createElement(
           doc,
@@ -367,6 +501,18 @@ export function createHistorySearchPopupController(
           ),
           title,
         );
+        const originIcon = createHistoryOriginIcon(doc, entry, translate);
+        if (originIcon) textWrap.appendChild(originIcon);
+        const runtimeLabel = deps.showRuntimeLabel
+          ? getHistoryRowRuntimeLabel(entry.system)
+          : "";
+        if (runtimeLabel) {
+          textWrap.appendChild(
+            createElement(doc, "span", "llm-history-runtime-label", {
+              textContent: runtimeLabel,
+            }),
+          );
+        }
         if (deps.onDelete && entry.deletable) {
           const deleteButton = createElement(
             doc,
@@ -390,7 +536,9 @@ export function createHistorySearchPopupController(
           formatGlobalHistoryTimestamp(entry.lastActivityAt) ||
           entry.timestampText ||
           "";
-        const metaText = timestamp ? `${scopeLabel}，${timestamp}` : scopeLabel;
+        const metaText = timestamp
+          ? `${scopeLabel} \u00B7 ${timestamp}`
+          : scopeLabel;
         const meta = createElement(doc, "div", "llm-standalone-search-meta", {
           textContent: metaText,
         });
@@ -416,16 +564,32 @@ export function createHistorySearchPopupController(
     }
   };
 
+  const loadVisibleEntries = async () =>
+    filterHistorySearchPopupVisibleEntries(
+      sortHistorySearchPopupEntries(await deps.loadEntries()),
+      resolveHiddenKeys(),
+    );
+
   const runSearch = async (query: string) => {
     const thisSeq = ++searchSeq;
     try {
-      const allEntries = filterHistorySearchPopupVisibleEntries(
-        sortHistorySearchPopupEntries(await deps.loadEntries()),
-        hiddenConversationKeys,
-      );
-      if (thisSeq !== searchSeq || !controller.isOpen()) return;
-
       if (!query.trim()) {
+        if (deps.loadPage) {
+          const page = await deps.loadPage(pageLimit);
+          if (thisSeq !== searchSeq || !active) return;
+          renderEntries(
+            filterHistorySearchPopupVisibleEntries(
+              sortHistorySearchPopupEntries(page.entries),
+              resolveHiddenKeys(),
+            ),
+            "",
+            undefined,
+            page.remaining,
+          );
+          return;
+        }
+        const allEntries = await loadVisibleEntries();
+        if (thisSeq !== searchSeq || !active) return;
         renderEntries(allEntries, "");
         return;
       }
@@ -433,10 +597,10 @@ export function createHistorySearchPopupController(
       const normalizedQuery = normalizeHistorySearchQuery(query);
       if (deps.searchEntries) {
         const indexed = await deps.searchEntries(query);
-        if (thisSeq !== searchSeq || !controller.isOpen()) return;
+        if (thisSeq !== searchSeq || !active) return;
         const visibleIndexedEntries = filterHistorySearchPopupVisibleEntries(
           indexed.entries,
-          hiddenConversationKeys,
+          resolveHiddenKeys(),
         );
         const visibleIndexedKeys = new Set(
           visibleIndexedEntries.map((entry) => entry.conversationKey),
@@ -449,10 +613,12 @@ export function createHistorySearchPopupController(
         renderEntries(visibleIndexedEntries, query, visibleResultsByKey);
         return;
       }
+      const allEntries = await loadVisibleEntries();
+      if (thisSeq !== searchSeq || !active) return;
       const documents = new Map<number, HistorySearchDocument>();
       await Promise.all(
         allEntries.map(async (entry) => {
-          if (thisSeq !== searchSeq || !controller.isOpen()) return;
+          if (thisSeq !== searchSeq || !active) return;
           try {
             documents.set(
               entry.conversationKey,
@@ -466,7 +632,7 @@ export function createHistorySearchPopupController(
           }
         }),
       );
-      if (thisSeq !== searchSeq || !controller.isOpen()) return;
+      if (thisSeq !== searchSeq || !active) return;
 
       const rawResults = buildHistorySearchResults(
         allEntries,
@@ -480,119 +646,47 @@ export function createHistorySearchPopupController(
     }
   };
 
-  const controller: HistorySearchPopupController = {
-    open: () => {
-      if (controller.isOpen()) {
-        input.focus();
-        return;
-      }
-      invokingControl = doc.activeElement as HTMLElement | null;
-      overlay.style.display = "flex";
-      syncThemeClass();
-      input.value = "";
-      clearResults();
-      renderedEntriesByKey.clear();
-      input.focus();
-      void runSearch("");
-    },
-    close: () => {
-      const wasOpen = controller.isOpen();
-      searchSeq += 1;
-      overlay.style.display = "none";
-      input.value = "";
-      clearResults();
-      renderedEntriesByKey.clear();
-      if (searchDebounceTimer !== null) {
-        clearTimeout(searchDebounceTimer);
-        searchDebounceTimer = null;
-      }
-      if (wasOpen && invokingControl?.isConnected !== false) {
-        invokingControl?.focus?.({ preventScroll: true });
-      }
-      invokingControl = null;
-    },
-    toggle: () => {
-      if (controller.isOpen()) {
-        controller.close();
-      } else {
-        controller.open();
-      }
-    },
-    isOpen: () => overlay.style.display !== "none",
-    destroy: () => {
-      disposeHistoryActivity();
-      controller.close();
-      overlay.remove();
-    },
+  const cancelDebounce = () => {
+    if (searchDebounceTimer !== null) {
+      clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = null;
+    }
   };
 
-  closeButton.addEventListener("click", () => controller.close());
-  overlay.addEventListener("click", (event: Event) => {
-    if (event.target === overlay) controller.close();
-  });
-  input.addEventListener("input", () => {
+  const onInput = () => {
+    if (!active) return;
     if (searchDebounceTimer !== null) clearTimeout(searchDebounceTimer);
     searchDebounceTimer = setTimeout(() => {
       searchDebounceTimer = null;
-      void runSearch(input.value);
+      void runSearch(currentQuery());
     }, 300);
-  });
-  popup.addEventListener("keydown", (event: Event) => {
-    const keyboardEvent = event as KeyboardEvent;
-    if (keyboardEvent.key === "Escape") {
-      keyboardEvent.preventDefault();
-      keyboardEvent.stopPropagation();
-      controller.close();
-      return;
-    }
-    if (keyboardEvent.key !== "Tab") return;
-    const focusable = (
-      Array.from(
-        popup.querySelectorAll(
-          'button:not([disabled]), input:not([disabled]), [tabindex="0"]',
-        ),
-      ) as HTMLElement[]
-    ).filter(
-      (element) => !element.hidden && element.getClientRects().length > 0,
-    );
-    const first = focusable[0] || input;
-    const last = focusable[focusable.length - 1] || input;
-    const active = doc.activeElement;
-    if (
-      keyboardEvent.shiftKey &&
-      (active === first || !popup.contains(active))
-    ) {
-      keyboardEvent.preventDefault();
-      last.focus();
-    } else if (
-      !keyboardEvent.shiftKey &&
-      (active === last || !popup.contains(active))
-    ) {
-      keyboardEvent.preventDefault();
-      first.focus();
-    }
-  });
-  const selectResultFromTarget = (target: Element | null): boolean => {
-    const item = target?.closest(
-      ".llm-standalone-search-item",
-    ) as HTMLDivElement | null;
-    if (!item) return false;
+  };
+
+  const entryFromItem = (
+    item: HTMLElement | null,
+  ): ConversationHistoryEntry | null => {
+    if (!item) return null;
     const conversationKey = Number.parseInt(
       item.dataset.conversationKey || "",
       10,
     );
-    if (!Number.isFinite(conversationKey) || conversationKey <= 0) return false;
-    const entry = renderedEntriesByKey.get(conversationKey);
+    if (!Number.isFinite(conversationKey) || conversationKey <= 0) return null;
+    return renderedEntriesByKey.get(conversationKey) || null;
+  };
+
+  const selectResultFromTarget = (target: Element | null): boolean => {
+    const item = target?.closest(
+      ".llm-standalone-search-item",
+    ) as HTMLDivElement | null;
+    const entry = entryFromItem(item);
     if (!entry) return false;
-    void Promise.resolve(deps.onSelect(entry))
-      .then((result) => {
-        if (shouldCloseHistorySearchPopupAfterSelection(result)) {
-          controller.close();
-        }
-      })
-      .catch((err) => {
+    try {
+      void Promise.resolve(deps.onSelect(entry)).catch((err) => {
         log("LLM: history search popup selection failed", err);
       });
+    } catch (err) {
+      log("LLM: history search popup selection failed", err);
+    }
     return true;
   };
 
@@ -605,30 +699,25 @@ export function createHistorySearchPopupController(
     const item = deleteButton.closest(
       ".llm-standalone-search-item",
     ) as HTMLDivElement | null;
-    if (!item) return false;
-    const conversationKey = Number.parseInt(
-      item.dataset.conversationKey || "",
-      10,
-    );
-    if (!Number.isFinite(conversationKey) || conversationKey <= 0) return false;
-    const entry = renderedEntriesByKey.get(conversationKey);
+    const entry = entryFromItem(item);
     if (!entry || !entry.deletable) return false;
+    const conversationKey = entry.conversationKey;
     hiddenConversationKeys.add(conversationKey);
-    void runSearch(input.value);
+    void runSearch(currentQuery());
     void Promise.resolve(deps.onDelete(entry))
       .then(() => {
         hiddenConversationKeys.delete(conversationKey);
-        if (controller.isOpen()) void runSearch(input.value);
+        if (active) void runSearch(currentQuery());
       })
       .catch((err) => {
         hiddenConversationKeys.delete(conversationKey);
-        if (controller.isOpen()) void runSearch(input.value);
+        if (active) void runSearch(currentQuery());
         log("LLM: history search popup deletion failed", err);
       });
     return true;
   };
 
-  results.addEventListener("click", (event: Event) => {
+  const onResultsClick = (event: Event) => {
     if (deleteResultFromTarget(event.target as Element | null)) {
       event.preventDefault();
       event.stopPropagation();
@@ -637,8 +726,9 @@ export function createHistorySearchPopupController(
     if (!selectResultFromTarget(event.target as Element | null)) return;
     event.preventDefault();
     event.stopPropagation();
-  });
-  results.addEventListener("keydown", (event: Event) => {
+  };
+
+  const onResultsKeydown = (event: Event) => {
     const keyboardEvent = event as KeyboardEvent;
     if (keyboardEvent.key !== "Enter" && keyboardEvent.key !== " ") return;
     if (deleteResultFromTarget(event.target as Element | null)) {
@@ -649,6 +739,301 @@ export function createHistorySearchPopupController(
     if (!selectResultFromTarget(event.target as Element | null)) return;
     keyboardEvent.preventDefault();
     keyboardEvent.stopPropagation();
+  };
+
+  input?.addEventListener("input", onInput);
+  results.addEventListener("click", onResultsClick);
+  results.addEventListener("keydown", onResultsKeydown);
+
+  const view: HistorySearchListView = {
+    element: results,
+    input,
+    refresh: (query?: string) => {
+      if (destroyed) return;
+      cancelDebounce();
+      if (typeof query === "string" && input) input.value = query;
+      active = true;
+      void runSearch(typeof query === "string" ? query : currentQuery());
+    },
+    clear: () => {
+      searchSeq += 1;
+      active = false;
+      pageLimit = HISTORY_PAGE_SIZE;
+      cancelDebounce();
+      if (input) input.value = "";
+      clearResults();
+      renderedEntriesByKey.clear();
+    },
+    isActive: () => active,
+    destroy: () => {
+      if (destroyed) return;
+      view.clear();
+      destroyed = true;
+      disposeHistoryActivity();
+      disposeOriginCard();
+      input?.removeEventListener("input", onInput);
+      results.removeEventListener("click", onResultsClick);
+      results.removeEventListener("keydown", onResultsKeydown);
+    },
+  };
+  return view;
+}
+
+export type EmbeddedHistorySearchListDeps = Omit<
+  HistorySearchListViewDeps,
+  "container" | "input"
+> & {
+  parent: HTMLElement;
+  /** Render a search box above the rows (default true). */
+  showSearch?: boolean;
+  /** Where the search box goes (default: above the rows, inside the list). */
+  searchHost?: HTMLElement | null;
+};
+
+export type EmbeddedHistorySearchListView = HistorySearchListView & {
+  /** Re-reads the surface and puts the popup's theme class on the list. */
+  syncTheme: () => void;
+};
+
+/**
+ * Builds an inline (non-overlay) history list inside `parent`, reusing the
+ * popup's classes under the `llm-standalone-search-embedded` modifier and the
+ * popup's theme class, so its chips take the popup's colours.
+ * The returned view's `element` is the embedded root.
+ */
+export function createEmbeddedHistorySearchList(
+  deps: EmbeddedHistorySearchListDeps,
+): EmbeddedHistorySearchListView {
+  const { parent, showSearch = true, searchHost, ...listDeps } = deps;
+  const doc = parent.ownerDocument;
+  const translate: TranslateFn = deps.translate || ((label) => label);
+  const root = createElement(
+    doc,
+    "div",
+    `llm-standalone-search-popup ${HISTORY_SEARCH_EMBEDDED_CLASS}`,
+  );
+  let input: HTMLInputElement | null = null;
+  let header: HTMLElement | null = null;
+  if (showSearch) {
+    header = createElement(
+      doc,
+      "div",
+      `llm-standalone-search-header ${HISTORY_SEARCH_EMBEDDED_CLASS}-field`,
+    );
+    const icon = createElement(
+      doc,
+      "span",
+      "llm-standalone-nav-icon llm-standalone-nav-icon-search llm-standalone-search-icon",
+    );
+    icon.setAttribute("aria-hidden", "true");
+    input = createElement(doc, "input", "llm-standalone-search-input", {
+      type: "text",
+      placeholder: translate("Search history"),
+    }) as HTMLInputElement;
+    input.setAttribute("autocomplete", "off");
+    input.setAttribute("spellcheck", "false");
+    input.setAttribute("aria-label", translate("Search history"));
+    header.append(icon, input);
+    // Clicking the field's padding or icon focuses the input.
+    header.addEventListener("mousedown", (event: Event) => {
+      if (event.target === input) return;
+      event.preventDefault();
+      input?.focus();
+    });
+    if (searchHost) searchHost.appendChild(header);
+    else root.appendChild(header);
+  }
+  const results = createElement(doc, "div", "llm-standalone-search-results");
+  root.appendChild(results);
+  parent.appendChild(root);
+
+  // The popup's theme class, resolved from the surface the list sits on
+  // (the first opaque ancestor background), then the window's colours.
+  const syncTheme = () => {
+    const win = doc.defaultView;
+    if (!win) return;
+    const colors: string[] = [];
+    for (
+      let element: Element | null = parent;
+      element && colors.length < 8;
+      element = element.parentElement
+    ) {
+      colors.push(win.getComputedStyle(element)?.backgroundColor || "");
+    }
+    const rootStyle = doc.documentElement
+      ? win.getComputedStyle(doc.documentElement)
+      : null;
+    colors.push(
+      rootStyle?.getPropertyValue("--material-sidepane") || "",
+      rootStyle?.getPropertyValue("--material-background") || "",
+    );
+    applyHistorySearchThemeClass(root, colors);
+  };
+
+  const view = createHistorySearchListView({
+    ...listDeps,
+    container: results,
+    input,
+  });
+  return {
+    ...view,
+    element: root,
+    refresh: (query?: string) => {
+      syncTheme();
+      view.refresh(query);
+    },
+    syncTheme,
+    destroy: () => {
+      view.destroy();
+      header?.remove();
+      root.remove();
+    },
+  };
+}
+
+export function createHistorySearchPopupController(
+  deps: HistorySearchPopupControllerDeps,
+): HistorySearchPopupController {
+  const doc = deps.parent.ownerDocument;
+  const translate: TranslateFn = deps.translate || ((label) => label);
+  const log = deps.log || (() => undefined);
+
+  const overlay = createElement(doc, "div", "llm-standalone-search-overlay");
+  overlay.style.display = "none";
+
+  const popup = createElement(doc, "div", "llm-standalone-search-popup");
+  const header = createElement(doc, "div", "llm-standalone-search-header");
+  const searchPlaceholder =
+    deps.searchPlaceholder || translate("Search history");
+  const input = createElement(doc, "input", "llm-standalone-search-input", {
+    type: "text",
+    placeholder: searchPlaceholder,
+  }) as HTMLInputElement;
+  input.setAttribute("autocomplete", "off");
+  input.setAttribute("spellcheck", "false");
+  input.setAttribute("aria-label", searchPlaceholder);
+
+  const closeButton = createElement(
+    doc,
+    "button",
+    "llm-standalone-search-close",
+    {
+      type: "button",
+      textContent: "\u00D7",
+      title: translate("Close"),
+    },
+  ) as HTMLButtonElement;
+  const results = createElement(doc, "div", "llm-standalone-search-results");
+
+  header.append(input, closeButton);
+  popup.append(header, results);
+  overlay.appendChild(popup);
+  deps.parent.appendChild(overlay);
+
+  const syncThemeClass = () => {
+    const win = doc.defaultView;
+    const root = doc.documentElement;
+    const body = doc.body;
+    const parentStyle = win?.getComputedStyle(deps.parent);
+    const popupStyle = win?.getComputedStyle(popup);
+    const rootStyle = root ? win?.getComputedStyle(root) : null;
+    const bodyStyle = body ? win?.getComputedStyle(body) : null;
+    applyHistorySearchThemeClass(overlay, [
+      popupStyle?.backgroundColor || "",
+      parentStyle?.backgroundColor || "",
+      parentStyle?.getPropertyValue("--material-sidepane") || "",
+      parentStyle?.getPropertyValue("--material-background") || "",
+      rootStyle?.getPropertyValue("--material-sidepane") || "",
+      rootStyle?.getPropertyValue("--material-background") || "",
+      bodyStyle?.backgroundColor || "",
+    ]);
+  };
+
+  const listView = createHistorySearchListView({
+    container: results,
+    input,
+    loadEntries: deps.loadEntries,
+    loadPage: deps.loadPage,
+    loadDocument: deps.loadDocument,
+    searchEntries: deps.searchEntries,
+    onDelete: deps.onDelete,
+    translate,
+    log,
+    resolveLabel: deps.resolveLabel,
+    resolveScopeLabel: deps.resolveScopeLabel,
+    showRuntimeLabel: deps.showRuntimeLabel,
+    getExcludedConversationKeys: deps.getExcludedConversationKeys,
+    onSelect: (entry) =>
+      Promise.resolve(deps.onSelect(entry))
+        .then((result) => {
+          if (shouldCloseHistorySearchPopupAfterSelection(result)) {
+            controller.close();
+          }
+        })
+        .catch((err) => {
+          log("LLM: history search popup selection failed", err);
+        }),
+  });
+
+  const placePopup = (anchor: HTMLElement | null | undefined) => {
+    if (!anchor) {
+      overlay.classList.remove("llm-standalone-search-overlay-anchored");
+      overlay.style.removeProperty("padding-top");
+      return;
+    }
+    // The button sits among the actions at the right of its row, so the
+    // popup opens under that row against the window's right edge (CSS) at
+    // its full width; aligning it with the button left it a narrow strip.
+    const rect = anchor.getBoundingClientRect();
+    overlay.classList.add("llm-standalone-search-overlay-anchored");
+    overlay.style.paddingTop = `${Math.round(rect.bottom + 4)}px`;
+  };
+
+  // Taken on the document: after a click on a result or on the pop-up itself
+  // the keyboard is no longer in the search box.
+  const onEscape = (event: KeyboardEvent) => {
+    if (event.key !== "Escape" || event.defaultPrevented) return;
+    if (!isOnScreen(overlay)) return;
+    // A dialog over the pop-up closes first.
+    if (doc.querySelector(".llm-modal-overlay")) return;
+    event.preventDefault();
+    event.stopPropagation();
+    controller.close();
+  };
+
+  const controller: HistorySearchPopupController = {
+    open: (options) => {
+      doc.addEventListener("keydown", onEscape, true);
+      placePopup(options?.anchor);
+      overlay.style.display = "flex";
+      syncThemeClass();
+      listView.clear();
+      input.focus();
+      listView.refresh("");
+    },
+    close: () => {
+      doc.removeEventListener("keydown", onEscape, true);
+      overlay.style.display = "none";
+      listView.clear();
+    },
+    toggle: (options) => {
+      if (controller.isOpen()) {
+        controller.close();
+      } else {
+        controller.open(options);
+      }
+    },
+    isOpen: () => overlay.style.display !== "none",
+    destroy: () => {
+      controller.close();
+      listView.destroy();
+      overlay.remove();
+    },
+  };
+
+  closeButton.addEventListener("click", () => controller.close());
+  overlay.addEventListener("click", (event: Event) => {
+    if (event.target === overlay) controller.close();
   });
 
   return controller;

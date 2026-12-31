@@ -1,18 +1,31 @@
+import { playYearlyRecap } from "../yearlyRecap/recapWindow";
+import { getPreviewThemeKey } from "../../utils/previewTheme";
+import { didConversationTitleJustArrive } from "./conversationAutoTitle";
+import { applyStandaloneChatWidth } from "./standaloneChatWidth";
+import { attachChatWidthHandles } from "./standaloneChatWidthHandles";
 import {
   buildDefaultUpstreamGlobalConversationKey,
   config,
   GLOBAL_CONVERSATION_KEY_BASE,
+  PREFERENCES_PANE_ID,
 } from "./constants";
 import { appLogger } from "../../core/logging";
-import { isConversationKeyForKind } from "../../shared/conversationKeySpace";
+import {
+  classifyConversationKey,
+  isConversationKeyForKind,
+} from "../../shared/conversationKeySpace";
 import {
   activeContextPanels,
   unregisterContextPanel,
   activeContextPanelRawItems,
   activeGlobalConversationByLibrary,
-  activePaperConversationByPaper,
+  clearSelectedReasoningForSurface,
   selectedRuntimeModeCache,
 } from "./state";
+import {
+  setNoteBesideChat,
+  syncNoteBesideChat,
+} from "./noteEditing/openNoteContext";
 import {
   resolveConversationSystemForItem,
   resolveDisplayConversationKind,
@@ -20,35 +33,76 @@ import {
   resolveRememberedGlobalPanelItem,
   resolveConversationBaseItem,
   resolvePaperChatSourceItem,
-  resolveActiveNoteSession,
   resolvePreferredConversationSystem,
-  resolveNoteFocusSystemSwitch,
   resolveShortcutMode,
   createGlobalPortalItem,
   createPaperPortalItem,
 } from "./portalScope";
 import { isGlobalPortalItem } from "../../services/context/portalItems";
 import { resolveActiveLibraryID } from "../../utils/zoteroLibraryScope";
+import { readLibrariesOfItems } from "../../utils/zoteroLibraryItems";
 import {
   applyPanelFontScale,
-  buildPaperStateKey,
   getClaudeCodeModeEnabled,
   getLastUsedUpstreamGlobalConversationKey,
   getStandaloneSidebarWidthPref,
+  getStandalonePinnedPapersPref,
+  getStandaloneSidebarCollapsedGroupsPref,
+  getStandaloneSidebarGroupOrderPref,
+  getStandaloneSidebarSectionOptionsPref,
+  getStandaloneSidebarPinnedCollapsedPref,
   getLockedGlobalConversationKey,
-  setLastUsedUpstreamConversationMode,
-  setLastUsedUpstreamGlobalConversationKey,
-  setLockedGlobalConversationKey,
   setStandaloneSidebarWidthPref,
+  setStandalonePinnedPapersPref,
+  setStandaloneSidebarCollapsedGroupsPref,
+  setStandaloneSidebarGroupOrderPref,
+  setStandaloneSidebarSectionOptionsPref,
+  setStandaloneSidebarPinnedCollapsedPref,
 } from "./prefHelpers";
-import { buildUI } from "./buildUI";
+import {
+  clearStandaloneSelection,
+  clearTornSelection,
+  isTornSurface,
+  recall,
+  recallMode,
+  remember,
+  rememberMode,
+  type WindowSurface,
+} from "./conversationSelection";
+import {
+  clearTornSurfaceChoices,
+  startStandaloneSurfaceChoicesFromSidebar,
+  startTornSurfaceChoices,
+  demoteConversationSystemOnEverySurface,
+  surfaceChoices,
+} from "./surfaceChoices";
+import {
+  allocateTornSurface,
+  findTornWindowForConversation,
+  registerTornChatWindow,
+  setTornWindowConversation,
+  type TornChatIdentity,
+} from "./tornChatWindows";
+import {
+  TEAR_OFF_MIME,
+  classifyTearOffDragEnd,
+  decodeTornChatIdentity,
+  encodeTornChatIdentity,
+  isUsableDragPoint,
+  tearOffDropPoint,
+  type ScreenPoint,
+  type ScreenRect,
+} from "./tearOffDrag";
+import { mountPanelShell } from "./panelMount";
 import {
   createHistoryActivityIndicator,
+  bindHistoryOriginCard,
+  createHistoryOriginIcon,
   observeHistoryActivity,
 } from "./historyActivity";
+import { bindHoverCard, createHoverCard } from "./hoverCard";
 import {
   disposeSetupHandlers,
-  setupHandlers,
   type ContextPreviewRenderMetrics,
   type SetupHandlersHooks,
 } from "./setupHandlers";
@@ -56,20 +110,17 @@ import {
   ensureConversationLoaded,
   getConversationKey,
   refreshChat,
-  resetSessionTokens,
 } from "./chat";
 import { renderShortcuts } from "./shortcuts";
 import { bindTaskProgressToggle } from "./taskProgress/panel";
 import { createTaskProgressToggleButton } from "./taskProgress/toggleButton";
-import { createElement, HTML_NS } from "../../utils/domHelpers";
+import { HTML_NS } from "../../utils/domHelpers";
 import { t } from "../../utils/i18n";
 import {
   bindStandalonePanelHost,
-  canLifecycleCommitPanelConversation,
-  capturePanelOperationLease,
   clearPanelHostBinding,
-  isPanelOperationLeaseCurrent,
 } from "./panelHostOwnership";
+import { getPanelHandle } from "./panelHandle";
 import type { ConversationSystem } from "../../shared/types";
 import type { ChatRuntimeMode } from "./types";
 import {
@@ -77,18 +128,31 @@ import {
   type ConversationCatalogEntry,
 } from "../../core/conversations/repository";
 import {
-  ATTACHMENT_GC_MIN_AGE_MS,
-  collectAndDeleteUnreferencedBlobs,
-} from "../../utils/attachmentRefStore";
-import {
   chatHistory,
+  isAnyRequestPending,
+  isRequestPending,
   loadedConversationKeys,
+  subscribeRequestActivity,
   webChatIsolatedConversationKeys,
+  webChatSessionConversationKeys,
 } from "./state";
-import { loadAllConversationHistory } from "./historyLoader";
+import {
+  countAllConversationHistory,
+  loadAllConversationHistory,
+} from "./historyLoader";
+import {
+  HISTORY_PAGE_SIZE,
+  historyPageReadLimit,
+  isUnifiedHistoryRowListed,
+  listUnifiedHistoryEntries,
+  resolveUnifiedHistorySystems,
+  takeHistoryPage,
+  withActiveHistoryRow,
+  type HistoryPage,
+} from "./unifiedHistorySource";
+import { createHistoryShowMoreRow } from "./historyShowMoreRow";
 import {
   formatGlobalHistoryTimestamp,
-  groupHistoryEntriesByDay,
   isOrphanHistoryEntry,
   maybeSelectPaperHistoryTarget,
   normalizeConversationTitleSeed,
@@ -107,28 +171,22 @@ import {
 } from "./setupHandlers/controllers/historySearchController";
 import { createHistorySearchPopupController } from "./setupHandlers/controllers/historySearchPopupController";
 import { primeHistoryNavigationMode } from "./historyNavigationModeSync";
-import {
-  conversationScopeLabel,
-  resolveStandalonePaperTabLabel,
-} from "./standaloneTabLabel";
+import { bindStandaloneHeaderMenu } from "./standaloneHeaderMenu";
+import { syncSegmentedChatModeTabs } from "./segmentedChatModeTabs";
+import { switchWithChatPagePush } from "./chatModePagePush";
 import { resolveFreshConversationDraft } from "./freshConversationDraft";
-import { collapseDuplicateReusableConversationDrafts } from "./standaloneConversationResolution";
+import { decidePanelIdentityAdoption } from "./standaloneConversationSwitch";
 import {
-  createRuntimeSystemControls,
-  RUNTIME_CONVERSATION_SYSTEMS,
-  resolveRuntimeSystemToggleTarget,
-  syncRuntimeSystemControls,
-} from "./runtimeSystemControls";
+  collapseDuplicateReusableConversationDrafts,
+  isReusableConversationDraft,
+} from "./standaloneConversationResolution";
 import { buildDefaultClaudeGlobalConversationKey } from "../../claudeCode/constants";
 import {
   resolveRememberedClaudeConversationKey,
   invalidateAllClaudeHotRuntimes,
   refreshClaudeSlashCommands,
 } from "../../claudeCode/runtime";
-import {
-  retainClaudeRuntimeForBody,
-  releaseClaudeRuntimeForBody,
-} from "../../claudeCode/runtimeRetention";
+import { releaseClaudeRuntimeForBody } from "../../claudeCode/runtimeRetention";
 import {
   createClaudeProjectSkillTemplate,
   deleteClaudeProjectSkillFile,
@@ -139,66 +197,51 @@ import { initAgentSubsystem } from "../../agent";
 import {
   getConversationSystemPref,
   getStoredConversationSystemPref,
-  getLastUsedClaudeConversationMode,
-  getLastUsedClaudeGlobalConversationKey,
-  setConversationSystemPref,
-  setLastUsedClaudeConversationMode,
-} from "../../claudeCode/prefs";
+  isConversationSystemEnabled,
+  isRuntimeConversationSystemEnabled,
+} from "../../shared/conversationSystemPrefs";
 import {
-  activeClaudeGlobalConversationByLibrary,
-  activeClaudePaperConversationByPaper,
-  buildClaudeLibraryStateKey,
-  buildClaudePaperStateKey,
-} from "../../claudeCode/state";
+  assertNeverConversationSystem,
+  isRuntimeConversationSystem as isRuntimeSystem,
+  mapRuntimeConversationSystems,
+} from "../../core/conversations/conversationSystems";
 import { showStandaloneConfirmationDialog } from "./standaloneConfirmationDialog";
 import { showConversationRenameDialog } from "./conversationRenameDialog";
 import {
-  canCommitConversationRename,
   isConversationRenameEligible,
   type ConversationRenameIdentity,
 } from "./conversationRenameEligibility";
 import {
-  installStandaloneSidebarResizeBehavior,
-  installStandaloneVerticalResizeBehavior,
+  installStandaloneColumnResizeBehavior,
   scheduleStandaloneWindowFitForElement,
   STANDALONE_SIDEBAR_DEFAULT_WIDTH_PX,
+  STANDALONE_SIDEBAR_SEPARATOR_LAYOUT_WIDTH_PX,
 } from "./standaloneWindowSizing";
 import {
-  createClaudeGlobalPortalItem,
-  createClaudePaperPortalItem,
-} from "../../claudeCode/portal";
-import { loadAllClaudeConversationHistory } from "../../claudeCode/historyLoader";
+  createRuntimeGlobalPortalItem,
+  createRuntimePaperPortalItem,
+  isRuntimeGlobalPortalItem,
+} from "../../services/context/runtimePortalItems";
+import { buildDefaultAntigravityGlobalConversationKey } from "../../antigravity/conversationKeys";
+import {
+  countAllRuntimeConversationHistory,
+  loadAllRuntimeConversationHistory,
+} from "../../core/conversations/runtimeHistory";
+import { isAntigravityModeEnabled } from "../../antigravity/prefs";
 import { buildDefaultCodexGlobalConversationKey } from "../../codexAppServer/constants";
-import {
-  createCodexGlobalPortalItem,
-  createCodexPaperPortalItem,
-} from "../../codexAppServer/portal";
-import {
-  getLastUsedCodexConversationMode,
-  getLastUsedCodexGlobalConversationKey,
-  isCodexAppServerModeEnabled,
-  setLastUsedCodexConversationMode,
-  setLastUsedCodexGlobalConversationKey,
-  setLastUsedCodexPaperConversationKey,
-} from "../../codexAppServer/prefs";
-import {
-  activeCodexGlobalConversationByLibrary,
-  activeCodexPaperConversationByPaper,
-  buildCodexLibraryStateKey,
-  buildCodexPaperStateKey,
-} from "../../codexAppServer/state";
-import { loadAllCodexConversationHistory } from "../../codexAppServer/historyLoader";
+import { isCodexAppServerModeEnabled } from "../../codexAppServer/prefs";
 import { clearActiveConversationForPendingDeletion } from "./conversationDeletionActivation";
 import {
   createSerializedConversationDeletionEventQueue,
   resolveConversationDeletionSurfaceAction,
 } from "./conversationDeletionSurfaceSync";
+import { forgetRecentlyDeletedConversation } from "../../core/conversations/recentlyDeletedConversations";
 import {
-  forgetRecentlyDeletedConversation,
-  hasConversationDeletionTombstoneForKey,
-  isConversationInstanceRecentlyDeleted,
-  markConversationInstanceRecentlyDeleted,
-} from "../../core/conversations/recentlyDeletedConversations";
+  commitConversationRename,
+  markCommittedConversationDeletionTombstone,
+  queueWitnessedConversationDeletion,
+  shouldSeedConversationCatalogEntry,
+} from "./conversationLifecycle";
 import {
   pendingDeletionStore,
   type PendingConversationDeletionEntry,
@@ -209,11 +252,50 @@ import { setStatus } from "./textUtils";
 import { getRegisteredConversationScope } from "../../shared/conversationRegistry";
 import {
   createStandaloneSidebarView,
+  setStandaloneFollowerChromeHost,
   setStandaloneSidebarCollapsedChromeHost,
   setStandaloneSidebarFlyoutOpen,
+  setStandaloneSidebarMemoryEnabled,
   setStandaloneSidebarState,
 } from "./standaloneSidebarView";
+import { isMemoryEnabled, onMemoryChanged } from "../../utils/memoryFiles";
+import { openPluginPreferencesTab } from "../../utils/preferencesStartTab";
 import { installStandaloneSidebarFlyout } from "./standaloneSidebarFlyout";
+import {
+  formatStandaloneSidebarShortDate,
+  getStandaloneSidebarEntryTime,
+  getStandaloneSidebarGroupLabel,
+  getStandaloneSidebarSectionOptions,
+  groupStandaloneSidebarEntries,
+  moveStandaloneSidebarGroup,
+  sortStandaloneSidebarEntries,
+  type StandaloneSidebarGroupKey,
+  type StandaloneSidebarSortOrder,
+} from "./standaloneSidebarSort";
+import { installStandaloneSidebarGroupDrag } from "./standaloneSidebarGroupDrag";
+import { releaseInlineEdit } from "./inlineEditState";
+import { pluginStylesheetHref } from "../../utils/pluginReload";
+import { createPluginUpdateController } from "../pluginUpdate";
+import { getPluginUpdateDeps } from "../pluginUpdateAdapters";
+import { createStandaloneUpdateControl } from "./standaloneUpdateControl";
+import { registerSidePanelItemHost } from "./sidePanelItems";
+import { resolveSidePanelWorkspacePaperID } from "./standaloneSidePanelState";
+import {
+  resolvePinnedPaperDot,
+  togglePinnedPaper,
+  updateReadyPinnedPapers,
+} from "./standalonePinnedPapers";
+import {
+  createZoteroNavigationHost,
+  navigateToLibraryObject,
+} from "./agentTrace/actionCardNavigation";
+import { showShortcutInMenuItem } from "../keyboardShortcuts";
+import { formatPaperCreatorYearLabel } from "./setupHandlers/controllers/composeContextController";
+import { resolvePaperContextRefFromItem } from "../../services/paperContent/paperAttribution";
+import {
+  createStandaloneSidePanel,
+  type StandaloneSidePanelController,
+} from "./standaloneSidePanel";
 
 type StandaloneSessionState = {
   pending: boolean;
@@ -232,8 +314,277 @@ const STANDALONE_SIDEBAR_AUTO_COLLAPSE_THRESHOLD_PX =
 const STANDALONE_SIDEBAR_AUTO_EXPAND_THRESHOLD_PX = 600;
 const STANDALONE_WINDOW_FEATURES =
   "chrome,extrachrome,menubar,resizable,scrollbars,status,centerscreen,dialog=no,dependent=no";
+// A torn-off window (a follower) holds one chat and has no conversation
+// list, so it opens narrow, and keeps a minimum of its own below the
+// standalone window's.
+const TORN_WINDOW_WIDTH_PX = 420;
+const TORN_WINDOW_HEIGHT_PX = 760;
+const TORN_WINDOW_MIN_WIDTH_PX = 360;
+// Where the pointer holds the tear-off drag image, from its top-left corner.
+const TEAR_OFF_DRAG_IMAGE_GRAB_PX = 14;
+const TORN_WINDOW_MIN_HEIGHT_PX = 480;
 
-function clampStandaloneWindowSize(win: Window): void {
+/** The open-chat item that mounts `conversationKey` in `system`'s store. */
+function createGlobalPortalItemForSystem(
+  system: ConversationSystem,
+  libraryID: number,
+  conversationKey: number,
+): Zotero.Item {
+  switch (system) {
+    case "claude_code":
+    case "codex":
+    case "antigravity":
+      return createRuntimeGlobalPortalItem(system, libraryID, conversationKey);
+    case "upstream":
+      return createGlobalPortalItem(libraryID, conversationKey);
+    default:
+      return assertNeverConversationSystem(system);
+  }
+}
+
+/**
+ * The paper-chat item that mounts `conversationKey` in `system`'s store.
+ * Only upstream paper chats carry a session version.
+ */
+function createPaperPortalItemForSystem(
+  system: ConversationSystem,
+  paperItem: Zotero.Item,
+  conversationKey: number,
+  upstreamSessionVersion: number,
+): Zotero.Item {
+  switch (system) {
+    case "claude_code":
+    case "codex":
+    case "antigravity":
+      return createRuntimePaperPortalItem(system, paperItem, conversationKey);
+    case "upstream":
+      return createPaperPortalItem(
+        paperItem,
+        conversationKey,
+        upstreamSessionVersion,
+      );
+    default:
+      return assertNeverConversationSystem(system);
+  }
+}
+
+function buildTornWindowFeatures(placement?: {
+  screenX: number;
+  screenY: number;
+}): string {
+  const features = STANDALONE_WINDOW_FEATURES.split(",").filter(
+    (feature) => feature !== "centerscreen",
+  );
+  features.push(
+    `width=${TORN_WINDOW_WIDTH_PX}`,
+    `height=${TORN_WINDOW_HEIGHT_PX}`,
+  );
+  if (
+    placement &&
+    Number.isFinite(placement.screenX) &&
+    Number.isFinite(placement.screenY)
+  ) {
+    features.push(
+      `screenX=${Math.round(placement.screenX)}`,
+      `screenY=${Math.round(placement.screenY)}`,
+    );
+  }
+  return features.join(",");
+}
+
+function isFiniteRect(rect: ScreenRect): boolean {
+  return (
+    Number.isFinite(rect.left) &&
+    Number.isFinite(rect.top) &&
+    Number.isFinite(rect.width) &&
+    Number.isFinite(rect.height) &&
+    rect.width > 0 &&
+    rect.height > 0
+  );
+}
+
+/**
+ * The available area of the screen at (x, y); the source window's screen
+ * when the screen manager is missing or fails.
+ */
+function readDropScreen(x: number, y: number, sourceWin: Window): ScreenRect {
+  try {
+    const screen = (globalThis as any).Services?.screenManager?.screenForRect?.(
+      x,
+      y,
+      1,
+      1,
+    );
+    if (screen) {
+      const left = { value: 0 };
+      const top = { value: 0 };
+      const width = { value: 0 };
+      const height = { value: 0 };
+      screen.GetAvailRectDisplayPix(left, top, width, height);
+      const rect = {
+        left: Number(left.value),
+        top: Number(top.value),
+        width: Number(width.value),
+        height: Number(height.value),
+      };
+      if (isFiniteRect(rect)) return rect;
+    }
+  } catch {
+    // Fall back to the source window's screen.
+  }
+  try {
+    const screen = sourceWin.screen as Screen & {
+      availLeft?: number;
+      availTop?: number;
+    };
+    const rect = {
+      left: Number(screen.availLeft || 0),
+      top: Number(screen.availTop || 0),
+      width: Number(screen.availWidth),
+      height: Number(screen.availHeight),
+    };
+    if (isFiniteRect(rect)) return rect;
+  } catch {
+    // Use the window's own size below.
+  }
+  return {
+    left: 0,
+    top: 0,
+    width: TORN_WINDOW_WIDTH_PX,
+    height: TORN_WINDOW_HEIGHT_PX,
+  };
+}
+
+/**
+ * The paper's short name: "Creator, Year", as the composer's paper chip
+ * shows it, or its title when it has no creator.
+ */
+function resolvePaperShortLabel(paper: Zotero.Item): string {
+  const ref = resolvePaperContextRefFromItem(paper);
+  const label = ref ? formatPaperCreatorYearLabel(ref) : "";
+  if (label && label !== "Paper") return label;
+  try {
+    return String(paper.getField("title") || "").trim() || t("Paper");
+  } catch {
+    return t("Paper");
+  }
+}
+
+/**
+ * A follower window's title for the chat it holds: the chat's own title from
+ * its catalog entry, in a paper chat and a library chat alike ("Paper chat"
+ * or "Library chat" while it has none).
+ */
+export async function getFollowerTitle(
+  identity: TornChatIdentity,
+): Promise<string> {
+  const fallback =
+    identity.kind === "paper" ? t("Paper chat") : t("Library chat");
+  try {
+    const entry = await conversationRepository.getCatalogEntry({
+      system: identity.system,
+      conversationKey: identity.conversationKey,
+      kind: identity.kind === "paper" ? "paper" : "global",
+    });
+    return normalizeHistoryTitle(entry?.title || "") || fallback;
+  } catch (err) {
+    appLogger.warn("LLM: follower title lookup failed", err);
+    return fallback;
+  }
+}
+
+const UNLINKED_CARD_ID = "llmforzotero-unlinked-card";
+/** A follower's unlinked icon explains itself in a small hover card. */
+function bindUnlinkedHoverCard(doc: Document, root: HTMLElement): void {
+  const card = createHoverCard(doc, UNLINKED_CARD_ID);
+  const heading = doc.createElementNS(HTML_NS, "div") as HTMLDivElement;
+  heading.className = "llm-hover-card-title";
+  heading.textContent = t("Not linked to the PDF reader");
+  const body = doc.createElementNS(HTML_NS, "div") as HTMLDivElement;
+  body.textContent = t(
+    "This chat keeps its own context. Switching PDF tabs in Zotero does not change it.",
+  );
+  card.append(heading, body);
+  bindHoverCard(doc, root, {
+    card,
+    anchorSelector: ".llm-standalone-unlinked-icon",
+  });
+}
+
+/**
+ * A follower's kind line: "Paper chat · <short label>" with the paper's full
+ * title as its tooltip, or "Library chat · <library name>".
+ */
+export function getFollowerKindLine(
+  identity: Pick<TornChatIdentity, "kind" | "libraryID" | "paperItemID">,
+): { kind: "paper" | "library"; text: string; tooltip: string } {
+  if (identity.kind === "paper") {
+    const paper = Zotero.Items.get(
+      Math.floor(Number(identity.paperItemID || 0)),
+    ) as Zotero.Item | false;
+    if (paper) {
+      let fullTitle = "";
+      try {
+        fullTitle = String(paper.getField("title") || "");
+      } catch {
+        fullTitle = "";
+      }
+      return {
+        kind: "paper",
+        text: `${t("Paper chat")} \u00B7 ${resolvePaperShortLabel(paper)}`,
+        tooltip: fullTitle,
+      };
+    }
+    return { kind: "paper", text: t("Paper chat"), tooltip: "" };
+  }
+  let libraryName = "";
+  try {
+    libraryName = String(Zotero.Libraries.getName(identity.libraryID) || "");
+  } catch {
+    libraryName = "";
+  }
+  return {
+    kind: "library",
+    text: libraryName
+      ? `${t("Library chat")} \u00B7 ${libraryName}`
+      : t("Library chat"),
+    tooltip: "",
+  };
+}
+
+// A chat window remembers its library chat in its own selection slot only
+// (the standalone window's, or a torn-off window's). The sidebar panels keep
+// theirs, and the persisted pointers stay the sidebar's (see
+// conversationSelection.ts).
+function rememberStandaloneGlobalConversation(
+  system: ConversationSystem,
+  libraryID: number,
+  conversationKey: number,
+  surface: WindowSurface,
+): void {
+  remember({ system, libraryID, kind: "global", surface }, conversationKey);
+}
+
+// A chat window remembers its paper chat in its own selection slot only; the
+// sidebar's remembered chat for the paper is left alone.
+function rememberStandalonePaperConversation(
+  system: ConversationSystem,
+  libraryID: number,
+  paperItemID: number,
+  conversationKey: number,
+  surface: WindowSurface,
+): void {
+  remember(
+    { system, libraryID, kind: "paper", paperItemID, surface },
+    conversationKey,
+  );
+}
+
+function clampStandaloneWindowSize(
+  win: Window,
+  minWidth: number,
+  minHeight: number,
+): void {
   try {
     const currentWidth = Math.ceil(
       Number(win.outerWidth || win.innerWidth || 0),
@@ -244,8 +595,8 @@ function clampStandaloneWindowSize(win: Window): void {
     if (!Number.isFinite(currentWidth) || !Number.isFinite(currentHeight)) {
       return;
     }
-    const nextWidth = Math.max(currentWidth, STANDALONE_MIN_WIDTH_PX);
-    const nextHeight = Math.max(currentHeight, STANDALONE_MIN_HEIGHT_PX);
+    const nextWidth = Math.max(currentWidth, minWidth);
+    const nextHeight = Math.max(currentHeight, minHeight);
     if (nextWidth !== currentWidth || nextHeight !== currentHeight) {
       win.resizeTo(nextWidth, nextHeight);
     }
@@ -280,6 +631,31 @@ function setStandalonePending(pending: boolean): void {
   standaloneSessionState.pending = pending;
 }
 
+/** The year to play as soon as the chat window being opened is built. */
+let pendingRecapYear: number | null = null;
+
+/**
+ * Plays the yearly recap over the chat window `source` belongs to. From
+ * anywhere else, such as the chat beside a PDF or Settings, the chat window
+ * opens first: those are too narrow for it.
+ */
+export function openYearlyRecapInChatWindow(
+  year: number,
+  source: Document,
+): void {
+  const leader = getStandaloneSessionWindow();
+  const root = [source, leader?.document]
+    .map((doc) => doc?.getElementById("llmforzotero-standalone-chat-root"))
+    .find((node) => node?.dataset.standalone === "true");
+  if (root) {
+    root.ownerDocument?.defaultView?.focus();
+    playYearlyRecap(root, year);
+    return;
+  }
+  pendingRecapYear = year;
+  openStandaloneChat();
+}
+
 /** Returns true when the standalone chat window is open or being opened. */
 export function isStandaloneWindowActive(): boolean {
   if (standaloneSessionState.pending) return true;
@@ -290,165 +666,40 @@ export function isStandaloneWindowActive(): boolean {
 let standaloneItemChangeHandler: ((item: Zotero.Item | null) => void) | null =
   null;
 
+// Reads the open window's paper chat; set by initWindow, cleared on close.
+let standaloneActivePaperIDReader: (() => number | null) | null = null;
+
+/**
+ * The paper the open standalone window is chatting about, or null for the
+ * library chat or when no window is open.
+ */
+export function getStandaloneActivePaperItemID(): number | null {
+  try {
+    return standaloneActivePaperIDReader?.() ?? null;
+  } catch {
+    return null;
+  }
+}
+
 /** Called by index.ts onItemChange when the user switches paper tabs. */
 export function notifyStandaloneItemChanged(item: Zotero.Item | null): void {
   standaloneItemChangeHandler?.(item);
 }
 
-function isStandaloneTrackedBody(body: Element): boolean {
-  const standaloneWin = getStandaloneSessionWindow();
-  if (standaloneWin && body.ownerDocument === standaloneWin.document) {
-    return true;
-  }
-  return (body as HTMLElement).dataset?.standalone === "true";
-}
-
-function renderStandalonePlaceholdersInEmbeddedPanels(
-  excludedBody?: Element | null,
-): void {
-  const seenBodies = new Set<Element>();
-  const mainWindows = Zotero.getMainWindows?.() || [];
-  for (const win of mainWindows) {
-    const panelRoots = win?.document?.querySelectorAll?.("#llm-main") || [];
-    for (const panelRoot of panelRoots) {
-      const body = (panelRoot as Element).parentElement;
-      if (
-        !body ||
-        !body.isConnected ||
-        body === excludedBody ||
-        isStandaloneTrackedBody(body) ||
-        seenBodies.has(body)
-      ) {
-        continue;
-      }
-      renderStandalonePlaceholder(body);
-      seenBodies.add(body);
-    }
-  }
-  for (const [body] of activeContextPanels) {
-    if (
-      !(body as Element).isConnected ||
-      body === excludedBody ||
-      isStandaloneTrackedBody(body as Element) ||
-      seenBodies.has(body as Element)
-    ) {
-      continue;
-    }
-    renderStandalonePlaceholder(body as Element);
-    seenBodies.add(body as Element);
-  }
-}
-
-function restoreEmbeddedPanelsAfterStandaloneClose(
+/**
+ * The sidebar chat panels stay live while the window is open, so closing it
+ * leaves them alone. Only bodies that went away while it was open are
+ * dropped from panel tracking here.
+ */
+function releaseDisconnectedEmbeddedPanels(
   excludedBody?: Element | null,
 ): void {
   for (const [body] of activeContextPanels) {
     if (excludedBody && body === excludedBody) continue;
-    if (!(body as Element).isConnected) {
-      void releaseClaudeRuntimeForBody(body as Element);
-      unregisterContextPanel(body);
-      continue;
-    }
-    const rawItem = activeContextPanelRawItems.get(body as Element) || null;
-    const resolved = resolveInitialPanelItemState(rawItem, {
-      conversationSystem: resolveConversationSystemForItem(rawItem),
-    });
-    const hostLease = capturePanelOperationLease(body as Element);
-    if (
-      !canLifecycleCommitPanelConversation(
-        body as Element,
-        resolved.item,
-        "restore-embedded-panel",
-        hostLease,
-      )
-    ) {
-      continue;
-    }
-    buildUI(body as Element, resolved.item);
-    activeContextPanels.set(body, () => resolved.item);
-    activeContextPanelRawItems.set(body as Element, rawItem);
-    setupHandlers(body as Element, resolved.item || rawItem);
-    void (async () => {
-      try {
-        if (resolved.item) await ensureConversationLoaded(resolved.item);
-        if (!isPanelOperationLeaseCurrent(hostLease)) return;
-        await renderShortcuts(
-          body as Element,
-          resolved.item,
-          resolveShortcutMode(resolved.item),
-        );
-        if (!isPanelOperationLeaseCurrent(hostLease)) return;
-        refreshChat(body as Element, resolved.item);
-      } catch (err) {
-        appLogger.warn("LLM: side panel restore failed", err);
-      }
-    })();
+    if ((body as Element).isConnected) continue;
+    void releaseClaudeRuntimeForBody(body as Element);
+    unregisterContextPanel(body);
   }
-}
-
-/**
- * Replace a side-panel body with a placeholder message while the
- * standalone window is open.
- */
-export function renderStandalonePlaceholder(body: Element): void {
-  if (typeof (body as any).replaceChildren === "function") {
-    (body as any).replaceChildren();
-  } else {
-    body.textContent = "";
-  }
-  const doc = body.ownerDocument!;
-  const wrap = createElement(doc, "div", "llm-standalone-placeholder");
-  wrap.style.cssText =
-    "display:flex;flex-direction:column;align-items:center;justify-content:center;" +
-    "height:100%;gap:12px;padding:24px;text-align:center;color:var(--llm-slate11);";
-
-  const msg = createElement(doc, "div", "", {
-    textContent: t("Chat is open in a separate window"),
-  });
-  msg.style.cssText = "font-size:var(--llm-text-small);";
-
-  const focusBtn = createElement(doc, "button", "llm-btn llm-btn-primary", {
-    textContent: t("Focus Window"),
-    type: "button",
-  });
-  focusBtn.style.cssText =
-    "display:flex;align-items:center;justify-content:center;" +
-    "padding:6px 16px;border-radius:4px;cursor:pointer;font-size:var(--llm-text-small);" +
-    "background:var(--llm-indigo9);color:var(--llm-on-solid);border:none;";
-  focusBtn.addEventListener("click", () => {
-    getStandaloneSessionWindow()?.focus();
-  });
-
-  const closeBtn = createElement(doc, "button", "llm-btn", {
-    textContent: t("Close Window & Return Here"),
-    type: "button",
-  });
-  closeBtn.style.cssText =
-    "display:flex;align-items:center;justify-content:center;" +
-    "padding:6px 16px;border-radius:4px;cursor:pointer;font-size:var(--llm-text-small);" +
-    "background:none;color:var(--llm-slate11);border:0.5px solid var(--llm-slate7);";
-  closeBtn.addEventListener("click", () => {
-    try {
-      const win =
-        getStandaloneSessionWindow() ||
-        (addon.data.standaloneWindow as Window | undefined) ||
-        null;
-      appLogger.debug(
-        "LLM: close standalone clicked, win=",
-        Boolean(win),
-        "closed=",
-        win ? (win as any).closed : "N/A",
-      );
-      if (win && !(win as any).closed) {
-        (win as any).close();
-      }
-    } catch (err) {
-      appLogger.warn("LLM: close standalone failed", err);
-    }
-  });
-
-  wrap.append(msg, focusBtn, closeBtn);
-  body.appendChild(wrap);
 }
 
 type SidebarConv = {
@@ -458,6 +709,7 @@ type SidebarConv = {
   conversationSystem?: ConversationSystem;
   libraryID?: number;
   lastActivityAt: number;
+  createdAt?: number;
   title?: string;
   userTurnCount?: number;
   sessionVersion?: number;
@@ -465,6 +717,8 @@ type SidebarConv = {
   providerSessionId?: string;
   scopedConversationKey?: string;
   mode?: "open" | "paper";
+  /** A WebChat session row (hidden from history; never torn off). */
+  webchatSession?: boolean;
 };
 
 type StandaloneCreateConversationOptions = {
@@ -493,6 +747,12 @@ export function openStandaloneChat(options?: {
 
   const mainWin = Zotero.getMainWindow();
   if (!mainWin) return;
+
+  // A new window starts from the sidebar's selection (read below), model and
+  // backend, and keeps its own from here on; nothing a previous window chose
+  // carries over, and a later sidebar change does not move this window.
+  clearStandaloneSelection();
+  startStandaloneSurfaceChoicesFromSidebar();
 
   const sourceRawContextItem =
     options?.sourceBody && options.sourceBody.isConnected
@@ -530,19 +790,17 @@ export function openStandaloneChat(options?: {
           item: sourceItemForResolution,
           preferredSystem: preferredConversationSystem,
         })
-      : preferredConversationSystem === "codex" && isCodexAppServerModeEnabled()
-        ? "codex"
-        : preferredConversationSystem === "claude_code" &&
-            getClaudeCodeModeEnabled()
-          ? "claude_code"
-          : "upstream");
+      : isConversationSystemEnabled(preferredConversationSystem)
+        ? preferredConversationSystem
+        : "upstream");
   const resolvedSourceState = resolveInitialPanelItemState(
     sourceItemForResolution,
     {
       conversationSystem: sourceConversationSystem,
     },
   );
-  let currentConversationSystem: ConversationSystem =
+  // The window's runtime when it opens; the window keeps its own from here.
+  const currentConversationSystem: ConversationSystem =
     explicitConversationSystem ||
     resolvePreferredConversationSystem({
       item: resolvedSourceState.item,
@@ -559,7 +817,7 @@ export function openStandaloneChat(options?: {
     currentConversationSystem === "claude_code";
   const isCodexConversationSystem = () => currentConversationSystem === "codex";
   const isRuntimeConversationSystem = () =>
-    isClaudeConversationSystem() || isCodexConversationSystem();
+    isRuntimeSystem(currentConversationSystem);
   const initialLibraryID =
     Number(
       resolvedSourceState.item?.libraryID ||
@@ -570,12 +828,9 @@ export function openStandaloneChat(options?: {
     ) || 1;
 
   const libraryID = initialLibraryID > 0 ? Math.floor(initialLibraryID) : 1;
-  const initialRememberedRuntimeMode =
-    currentConversationSystem === "claude_code"
-      ? getLastUsedClaudeConversationMode(libraryID)
-      : currentConversationSystem === "codex"
-        ? getLastUsedCodexConversationMode(libraryID)
-        : null;
+  const initialRememberedRuntimeMode = isRuntimeConversationSystem()
+    ? recallMode(currentConversationSystem, libraryID, { source: "persisted" })
+    : null;
   const initialMode: "open" | "paper" =
     initialDisplayConversationKind === "global"
       ? "open"
@@ -603,6 +858,14 @@ export function openStandaloneChat(options?: {
       : sourceItem && (sourceItem as any).__llmCodexGlobalPortalItem === true
         ? Number(sourceItem.id || 0)
         : 0;
+  const sourceAntigravityGlobalKey = isRuntimeGlobalPortalItem(
+    "antigravity",
+    resolvedSourceState.item,
+  )
+    ? Number(resolvedSourceState.item?.id || 0)
+    : isRuntimeGlobalPortalItem("antigravity", sourceItem)
+      ? Number(sourceItem?.id || 0)
+      : 0;
   const sourceUpstreamGlobalKey = isGlobalPortalItem(resolvedSourceState.item)
     ? Number(resolvedSourceState.item?.id || 0)
     : isGlobalPortalItem(sourceItem)
@@ -621,54 +884,339 @@ export function openStandaloneChat(options?: {
     : isCodexConversationSystem()
       ? sourceCodexGlobalKey > 0
         ? sourceCodexGlobalKey
-        : activeCodexGlobalConversationByLibrary.get(
-            buildCodexLibraryStateKey(libraryID),
-          ) ||
-          getLastUsedCodexGlobalConversationKey(libraryID) ||
+        : recall({ system: "codex", libraryID, kind: "global" }) ||
           buildDefaultCodexGlobalConversationKey(libraryID)
-      : sourceUpstreamGlobalKey > 0
-        ? sourceUpstreamGlobalKey
-        : (lockedKey ??
-          (rememberedUpstreamGlobalKey === GLOBAL_CONVERSATION_KEY_BASE
-            ? buildDefaultUpstreamGlobalConversationKey(libraryID)
-            : rememberedUpstreamGlobalKey) ??
-          buildDefaultUpstreamGlobalConversationKey(libraryID));
-  const globalPortalItem = isClaudeConversationSystem()
-    ? createClaudeGlobalPortalItem(libraryID, conversationKey)
-    : isCodexConversationSystem()
-      ? createCodexGlobalPortalItem(libraryID, conversationKey)
-      : createGlobalPortalItem(libraryID, conversationKey);
+      : currentConversationSystem === "antigravity"
+        ? sourceAntigravityGlobalKey > 0
+          ? sourceAntigravityGlobalKey
+          : recall({ system: "antigravity", libraryID, kind: "global" }) ||
+            buildDefaultAntigravityGlobalConversationKey(libraryID)
+        : sourceUpstreamGlobalKey > 0
+          ? sourceUpstreamGlobalKey
+          : (lockedKey ??
+            (rememberedUpstreamGlobalKey === GLOBAL_CONVERSATION_KEY_BASE
+              ? buildDefaultUpstreamGlobalConversationKey(libraryID)
+              : rememberedUpstreamGlobalKey) ??
+            buildDefaultUpstreamGlobalConversationKey(libraryID));
+  const globalPortalItem = createGlobalPortalItemForSystem(
+    currentConversationSystem,
+    libraryID,
+    conversationKey,
+  );
   const initialPaperItem =
     initialMode === "paper"
       ? resolvedSourceState.item || initialBasePaperItem
       : null;
-  const initialNoteSession = resolveActiveNoteSession(resolvedSourceState.item);
-  const initialMountedItem = initialNoteSession
-    ? resolvedSourceState.item
-    : initialPaperItem || globalPortalItem;
+  const initialMountedItem = initialPaperItem || globalPortalItem;
 
   // Set flag BEFORE openDialog — keeps isStandaloneWindowActive() true
-  // throughout the entire openDialog + load cycle so any onRender calls
-  // in the sidepanel will show the placeholder.
+  // throughout the entire openDialog + load cycle.
   setStandalonePending(true);
 
-  const newWin = mainWin.openDialog(
-    `chrome://${config.addonRef}/content/standaloneChat.xhtml`,
-    "llmforzotero-standalone-chat",
-    STANDALONE_WINDOW_FEATURES,
-  ) as Window | null;
+  const newWin = openChatWindowInstance({
+    mainWin,
+    dialogName: "llmforzotero-standalone-chat",
+    features: STANDALONE_WINDOW_FEATURES,
+    windowSurface: "standalone",
+    conversationSystem: currentConversationSystem,
+    mode: initialMode,
+    mountedItem: initialMountedItem,
+    paperItem: initialPaperItem,
+    basePaperItem: initialBasePaperItem,
+    rawContextItem: sourceItemForResolution || sourceItem || initialMountedItem,
+    runtimeMode: initialRuntimeMode,
+    libraryID,
+  });
   if (!newWin) {
     setStandalonePending(false);
     return;
   }
 
-  if (options?.sourceBody && options.sourceBody.isConnected) {
-    renderStandalonePlaceholder(options.sourceBody);
-  }
-  renderStandalonePlaceholdersInEmbeddedPanels(options?.sourceBody || null);
-
   setStandaloneSessionWindow(newWin);
-  // Keep standalonePending = true until initWindow runs — see below
+  // Keep standalonePending = true until the window's initWindow runs (see
+  // openChatWindowInstance).
+}
+
+// Shows a follower's chat in the open standalone window; set by its
+// initWindow, cleared on close. Resolves true once the window shows it.
+let standaloneConversationOpener:
+  | ((identity: TornChatIdentity) => Promise<boolean>)
+  | null = null;
+
+// The chat a standalone window still opening shows once its initWindow has
+// run; a later request replaces it (the earlier one resolves false).
+let pendingLeaderConversation: {
+  identity: TornChatIdentity;
+  settle: (shown: boolean) => void;
+} | null = null;
+
+function takePendingLeaderConversation(): typeof pendingLeaderConversation {
+  const pending = pendingLeaderConversation;
+  pendingLeaderConversation = null;
+  return pending;
+}
+
+// How long a request waits for the standalone window to load.
+const PENDING_LEADER_TIMEOUT_MS = 30_000;
+const PENDING_LEADER_POLL_MS = 250;
+
+/**
+ * Settles `pending` false if the standalone window it waits for closes
+ * before it loads (its initWindow and cleanupWindow then never run), or
+ * does not load in time. Such a window also leaves the pending flag set:
+ * clear it, since no window is opening any more.
+ */
+function watchPendingLeaderConversation(
+  pending: NonNullable<typeof pendingLeaderConversation>,
+): void {
+  const deadline = Date.now() + PENDING_LEADER_TIMEOUT_MS;
+  const check = () => {
+    if (pendingLeaderConversation !== pending) return;
+    const opening = getStandaloneSessionWindow();
+    if (opening && Date.now() < deadline) {
+      void Zotero.Promise.delay(PENDING_LEADER_POLL_MS).then(check);
+      return;
+    }
+    if (!opening) setStandalonePending(false);
+    takePendingLeaderConversation()?.settle(false);
+  };
+  void Zotero.Promise.delay(PENDING_LEADER_POLL_MS).then(check);
+}
+
+/**
+ * "Open in main window": shows a follower's chat in the standalone window,
+ * opening it first when it is closed, and brings it forward. Resolves true
+ * once the standalone window shows the chat; false when it cannot (the
+ * chat's paper is gone, or the window did not open).
+ */
+export function openConversationInLeader(
+  identity: TornChatIdentity,
+): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    takePendingLeaderConversation()?.settle(false);
+    const leader = getStandaloneSessionWindow();
+    const opener = standaloneConversationOpener;
+    if (leader && !standaloneSessionState.pending) {
+      // No opener: the window failed to set itself up.
+      if (!opener) {
+        resolve(false);
+        return;
+      }
+      bringChatWindowForward(leader);
+      opener(identity).then(resolve, () => resolve(false));
+      return;
+    }
+    // The window opens on the chat's paper (or the library chat itself) and
+    // in its runtime; the opener then shows the exact chat.
+    let initialItem: Zotero.Item;
+    if (identity.kind === "paper") {
+      const paper = Zotero.Items.get(
+        Math.floor(Number(identity.paperItemID || 0)),
+      ) as Zotero.Item | false;
+      if (!paper || (paper as any).deleted) {
+        resolve(false);
+        return;
+      }
+      initialItem = paper;
+    } else {
+      const libraryID = Math.floor(Number(identity.libraryID || 0)) || 1;
+      initialItem = createGlobalPortalItemForSystem(
+        identity.system,
+        libraryID,
+        identity.conversationKey,
+      );
+    }
+    const pending = { identity, settle: resolve };
+    pendingLeaderConversation = pending;
+    // A window still opening shows the chat once its initWindow has run.
+    if (!leader) {
+      openStandaloneChat({
+        initialItem,
+        initialConversationSystem: identity.system,
+      });
+    }
+    if (!getStandaloneSessionWindow()) {
+      takePendingLeaderConversation()?.settle(false);
+      return;
+    }
+    watchPendingLeaderConversation(pending);
+  });
+}
+
+/**
+ * Open a follower window on one chat. It is another instance of the
+ * standalone window document, in its compact follower layout: it holds that
+ * chat (History, or its side panel's Open as main chat, loads another), does
+ * not follow the PDF reader or Zotero's selection, and is not the singleton
+ * the standalone window (the leader) is. Its surface "torn:<id>" starts from
+ * the leader's model and runtime choices and keeps its own from then on.
+ * A remembered-chat read it has no slot for falls back to the leader's
+ * slots, then the sidebar's (conversationSelection.ts), so a follower
+ * resolves a chat it was not given as the leader would. A chat has at most
+ * one follower: when one already shows the chat, it comes forward and is
+ * returned, and nothing opens. Returns null when the chat cannot be shown
+ * (its paper is gone, or its runtime is off) or the window does not open.
+ */
+export function openTornChatWindow(
+  identity: TornChatIdentity,
+  placement?: { screenX: number; screenY: number },
+): Window | null {
+  const mainWin = Zotero.getMainWindow();
+  if (!mainWin) return null;
+  const conversationKey = Math.floor(Number(identity.conversationKey || 0));
+  if (!Number.isFinite(conversationKey) || conversationKey <= 0) return null;
+  // One window per chat: the window that already shows it comes forward.
+  const holder = findTornWindowForConversation(conversationKey);
+  if (holder) {
+    bringChatWindowForward(holder);
+    return holder;
+  }
+  const system = identity.system;
+  if (!isConversationSystemEnabled(system)) {
+    return null;
+  }
+  let paperItem: Zotero.Item | null = null;
+  if (identity.kind === "paper") {
+    const candidate = Zotero.Items.get(
+      Math.floor(Number(identity.paperItemID || 0)),
+    ) as Zotero.Item | false;
+    if (!candidate || (candidate as any).deleted) return null;
+    paperItem = candidate;
+  }
+  const libraryID =
+    Math.floor(
+      Number(
+        paperItem?.libraryID ||
+          identity.libraryID ||
+          resolveActiveLibraryID() ||
+          1,
+      ),
+    ) || 1;
+  const mountedItem = paperItem
+    ? createPaperPortalItemForSystem(system, paperItem, conversationKey, 1)
+    : createGlobalPortalItemForSystem(system, libraryID, conversationKey);
+
+  // The window starts from the standalone window's choices and keeps its
+  // own from here on; its selection slots start on the chat it shows.
+  const surface = allocateTornSurface();
+  startTornSurfaceChoices(surface);
+  surfaceChoices.conversationSystem.set(system, surface);
+  if (paperItem) {
+    rememberStandalonePaperConversation(
+      system,
+      libraryID,
+      Number(paperItem.id),
+      conversationKey,
+      surface,
+    );
+  } else {
+    rememberStandaloneGlobalConversation(
+      system,
+      libraryID,
+      conversationKey,
+      surface,
+    );
+  }
+  rememberMode(system, libraryID, paperItem ? "paper" : "global", {
+    surface,
+  });
+
+  const newWin = openChatWindowInstance({
+    mainWin,
+    dialogName: `llmforzotero-torn-chat-${surface.slice("torn:".length)}`,
+    features: buildTornWindowFeatures(placement),
+    windowSurface: surface,
+    conversationSystem: system,
+    mode: paperItem ? "paper" : "open",
+    mountedItem,
+    paperItem: paperItem ? mountedItem : null,
+    basePaperItem: paperItem,
+    rawContextItem: paperItem || mountedItem,
+    runtimeMode: null,
+    libraryID,
+  });
+  if (!newWin) {
+    clearTornSelection(surface);
+    clearTornSurfaceChoices(surface);
+    return null;
+  }
+  // Recorded before the window loads, so a second open meanwhile finds it.
+  setTornWindowConversation(newWin, conversationKey);
+  return newWin;
+}
+
+function bringChatWindowForward(win: Window): void {
+  try {
+    win.focus();
+  } catch {
+    // The window is going away.
+  }
+}
+
+type ChatWindowInstanceParams = {
+  mainWin: NonNullable<ReturnType<typeof Zotero.getMainWindow>>;
+  dialogName: string;
+  features: string;
+  /** "standalone" for the standalone window; "torn:<id>" for a torn one. */
+  windowSurface: WindowSurface;
+  conversationSystem: ConversationSystem;
+  mode: "open" | "paper";
+  mountedItem: Zotero.Item;
+  paperItem: Zotero.Item | null;
+  basePaperItem: Zotero.Item | null;
+  rawContextItem: Zotero.Item | null;
+  runtimeMode: "agent" | "chat" | null;
+  libraryID: number;
+};
+
+/**
+ * Opens one chat window (the standalone window, or a torn-off window) and
+ * builds its shell once it loads. The standalone window's singleton
+ * bookkeeping (pending flag, session slot) stays with its caller and
+ * initWindow/cleanupWindow below; a torn-off window skips all of it, does
+ * not follow the PDF reader, and is listed in tornChatWindows.ts instead.
+ */
+function openChatWindowInstance(
+  params: ChatWindowInstanceParams,
+): Window | null {
+  const {
+    mainWin,
+    windowSurface,
+    mode: initialMode,
+    mountedItem: initialMountedItem,
+    paperItem: initialPaperItem,
+    basePaperItem: initialBasePaperItem,
+    runtimeMode: initialRuntimeMode,
+    libraryID,
+  } = params;
+  const tornSurface = isTornSurface(windowSurface) ? windowSurface : null;
+  // The standalone window (the leader) follows the PDF reader; a torn-off
+  // window (a follower) keeps its own chat and is not the standalone
+  // singleton.
+  const linkedToReader = tornSurface === null;
+  const minWindowWidth = linkedToReader
+    ? STANDALONE_MIN_WIDTH_PX
+    : TORN_WINDOW_MIN_WIDTH_PX;
+  const minWindowHeight = linkedToReader
+    ? STANDALONE_MIN_HEIGHT_PX
+    : TORN_WINDOW_MIN_HEIGHT_PX;
+  let currentConversationSystem: ConversationSystem = params.conversationSystem;
+  const isClaudeConversationSystem = () =>
+    currentConversationSystem === "claude_code";
+  const isCodexConversationSystem = () => currentConversationSystem === "codex";
+  const isRuntimeConversationSystem = () =>
+    isRuntimeSystem(currentConversationSystem);
+
+  const newWin = mainWin.openDialog(
+    `chrome://${config.addonRef}/content/standaloneChat.xhtml`,
+    params.dialogName,
+    params.features,
+  ) as Window | null;
+  if (!newWin) return null;
+  const disposeTornRegistration = tornSurface
+    ? registerTornChatWindow(newWin, tornSurface)
+    : null;
+
   let cancelled = false;
 
   // Mutable state for the standalone window
@@ -677,17 +1225,24 @@ export function openStandaloneChat(options?: {
   let activeItem: Zotero.Item = initialMountedItem;
   let currentPaperItem: Zotero.Item | null = initialPaperItem;
   let currentBasePaperItem: Zotero.Item | null = initialBasePaperItem;
-  let currentRawContextItem: Zotero.Item | null =
-    sourceItemForResolution || sourceItem || initialMountedItem;
+  let currentRawContextItem: Zotero.Item | null = params.rawContextItem;
+  // Opened from a note: the window's chats carry that note, as the sidebar
+  // beside the note does.
+  const sourceNote = (params.rawContextItem as any)?.isNote?.()
+    ? params.rawContextItem
+    : null;
   let isInWebChatMode = false;
   let currentChatHooks: SetupHandlersHooks | null = null;
   let standaloneSidebarRenderQueued = false;
+  let sidebarRowsReady = Promise.resolve();
   let standaloneMountGeneration = 0;
   let explicitNewChatInFlight = false;
   let initialRuntimeModeSeeded = false;
   let standaloneAttachmentGcTimer: number | null = null;
   let unsubscribeStandalonePendingDeletions: (() => void) | null = null;
   let disposeHistoryActivity: (() => void) | null = null;
+  let disposePluginUpdate: (() => void) | null = null;
+  let unsubscribeMemoryStatus: (() => void) | null = null;
   let themeObserver: {
     observe(target: Node, options: MutationObserverInit): void;
     disconnect(): void;
@@ -695,58 +1250,64 @@ export function openStandaloneChat(options?: {
   let darkMQ: MediaQueryList | null = null;
   let onSchemeChange: (() => void) | null = null;
   let cleanupStandalonePrefObserver: (() => void) | null = null;
-  let cleanupStandaloneVerticalResize: (() => void) | null = null;
+  let cleanupStandaloneTabFollow: (() => void) | null = null;
+  let cleanupTornPaperWatch: (() => void) | null = null;
+  // The module-level reader link this window set (the standalone window
+  // only), so closing a window clears only its own.
+  let ownItemChangeHandler: ((item: Zotero.Item | null) => void) | null = null;
+  let ownActivePaperIDReader: (() => number | null) | null = null;
+  let ownConversationOpener:
+    | ((identity: TornChatIdentity) => Promise<boolean>)
+    | null = null;
   let cleanupStandaloneSidebarResize: (() => void) | null = null;
   let cleanupStandaloneSidebarFlyout: (() => void) | null = null;
   let unbindStandaloneTaskProgressToggle: (() => void) | null = null;
   let enforceStandaloneMinimumSize: (() => void) | null = null;
+  let disposeStandaloneSidePanel: (() => void) | null = null;
+  let disposePinnedPaperActivity: (() => void) | null = null;
 
   const initWindow = () => {
-    // Now the window is loaded — safe to clear the pending flag.
-    // isStandaloneWindowActive() will still return true because
-    // addon.data.standaloneWindow is set and not closed.
-    setStandalonePending(false);
+    // A torn-off window is not the standalone singleton: it never touches
+    // the pending flag or the session slot.
+    if (linkedToReader) {
+      // Now the window is loaded — safe to clear the pending flag.
+      // isStandaloneWindowActive() will still return true because
+      // addon.data.standaloneWindow is set and not closed.
+      setStandalonePending(false);
+    }
     // Reset cancelled — the about:blank → XHTML transition in XUL may
     // fire an early unload that sets cancelled=true before load fires.
     cancelled = false;
-    // Re-store the window reference for the same reason.
-    setStandaloneSessionWindow(newWin);
+    if (linkedToReader) {
+      // Re-store the window reference for the same reason.
+      setStandaloneSessionWindow(newWin);
+    } else {
+      newWin.document?.documentElement?.setAttribute(
+        "windowtype",
+        "llmforzotero:chat",
+      );
+    }
     // Register the real unload handler now that the document is loaded.
     newWin.addEventListener("unload", cleanupWindow, { once: true });
     appLogger.debug("LLM: standalone initWindow start");
 
-    const scheduleStandaloneAttachmentGc = (delayMs = 5_000) => {
-      const clearTimer = () => {
-        if (standaloneAttachmentGcTimer === null) return;
-        newWin.clearTimeout(standaloneAttachmentGcTimer);
-        standaloneAttachmentGcTimer = null;
-      };
-      clearTimer();
-      standaloneAttachmentGcTimer = newWin.setTimeout(() => {
-        standaloneAttachmentGcTimer = null;
-        void collectAndDeleteUnreferencedBlobs(ATTACHMENT_GC_MIN_AGE_MS).catch(
-          (err) => {
-            appLogger.warn("LLM: standalone attachment GC failed", err);
-          },
-        );
-      }, delayMs);
-    };
-
     try {
       const doc = newWin.document;
-      doc.documentElement?.setAttribute(
-        "minwidth",
-        `${STANDALONE_MIN_WIDTH_PX}`,
-      );
-      doc.documentElement?.setAttribute(
-        "minheight",
-        `${STANDALONE_MIN_HEIGHT_PX}`,
-      );
+      // The →| ("Move to side panel") buttons exist only where this host is
+      // registered. Register it now, before any message renders, whether or
+      // not the side panel has been opened or even created yet; the call
+      // goes to the panel once it exists (it opens the panel if needed).
+      registerSidePanelItemHost(doc, {
+        open: (request) => standaloneSidePanel?.openItem(request),
+      });
+      doc.documentElement?.setAttribute("minwidth", `${minWindowWidth}`);
+      doc.documentElement?.setAttribute("minheight", `${minWindowHeight}`);
       if (doc.documentElement) {
-        doc.documentElement.style.minWidth = `${STANDALONE_MIN_WIDTH_PX}px`;
-        doc.documentElement.style.minHeight = `${STANDALONE_MIN_HEIGHT_PX}px`;
+        doc.documentElement.style.minWidth = `${minWindowWidth}px`;
+        doc.documentElement.style.minHeight = `${minWindowHeight}px`;
       }
-      enforceStandaloneMinimumSize = () => clampStandaloneWindowSize(newWin);
+      enforceStandaloneMinimumSize = () =>
+        clampStandaloneWindowSize(newWin, minWindowWidth, minWindowHeight);
       newWin.addEventListener("resize", enforceStandaloneMinimumSize);
       newWin.setTimeout(enforceStandaloneMinimumSize, 0);
 
@@ -768,71 +1329,6 @@ export function openStandaloneChat(options?: {
       const mainDocEl = mainWin.document.documentElement;
       let styleEl: HTMLStyleElement | null = null;
 
-      function parseCssRgbChannel(channel: string): number | null {
-        const trimmed = channel.trim();
-        if (!trimmed) return null;
-        const value = Number.parseFloat(trimmed);
-        if (!Number.isFinite(value)) return null;
-        if (trimmed.endsWith("%")) {
-          return Math.max(0, Math.min(255, (value / 100) * 255));
-        }
-        return Math.max(0, Math.min(255, value));
-      }
-
-      function parseCssRgbColor(
-        value: string,
-      ): [number, number, number] | null {
-        const trimmed = value.trim();
-        if (!trimmed) return null;
-        const hex = trimmed.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i)?.[1];
-        if (hex) {
-          const full =
-            hex.length === 3
-              ? hex
-                  .split("")
-                  .map((part) => `${part}${part}`)
-                  .join("")
-              : hex;
-          return [
-            Number.parseInt(full.slice(0, 2), 16),
-            Number.parseInt(full.slice(2, 4), 16),
-            Number.parseInt(full.slice(4, 6), 16),
-          ];
-        }
-        const rgb = trimmed.match(/^rgba?\(([^)]+)\)$/i)?.[1];
-        if (!rgb) return null;
-        const parts = rgb
-          .replace(/\s*\/\s*[^, ]+$/, "")
-          .split(/[,\s]+/)
-          .filter(Boolean);
-        if (parts.length < 3) return null;
-        const channels = parts.slice(0, 3).map(parseCssRgbChannel);
-        if (channels.some((channel) => channel === null)) return null;
-        return channels as [number, number, number];
-      }
-
-      function getCssRgbLuminance(color: [number, number, number]): number {
-        const [r, g, b] = color.map((channel) => {
-          const value = channel / 255;
-          return value <= 0.03928
-            ? value / 12.92
-            : ((value + 0.055) / 1.055) ** 2.4;
-        });
-        return 0.2126 * r + 0.7152 * g + 0.0722 * b;
-      }
-
-      function isLightStandaloneTheme(
-        style: CSSStyleDeclaration | null,
-      ): boolean {
-        const background =
-          style?.getPropertyValue("--material-background").trim() ||
-          style?.getPropertyValue("--material-sidepane").trim() ||
-          "";
-        const color = parseCssRgbColor(background);
-        if (color) return getCssRgbLuminance(color) > 0.5;
-        return !mainWin.matchMedia?.("(prefers-color-scheme: dark)")?.matches;
-      }
-
       const syncZoteroVarsToStandalone = () => {
         if (cancelled || newWin.closed) return;
         const freshStyle = mainDocEl
@@ -842,9 +1338,7 @@ export function openStandaloneChat(options?: {
           "llmforzotero-standalone-chat-root",
         ) as HTMLElement | null;
         if (rootEl) {
-          rootEl.dataset.standaloneTheme = isLightStandaloneTheme(freshStyle)
-            ? "light"
-            : "dark";
+          rootEl.dataset.standaloneTheme = getPreviewThemeKey(mainWin.document);
         }
         const decls = zoteroVars
           .map((v) => {
@@ -890,16 +1384,16 @@ export function openStandaloneChat(options?: {
       const mainCSS = doc.createElementNS(HTML_NS, "link") as HTMLLinkElement;
       mainCSS.rel = "stylesheet";
       mainCSS.type = "text/css";
-      mainCSS.href = `chrome://${config.addonRef}/content/zoteroPane.css`;
+      mainCSS.href = pluginStylesheetHref("zoteroPane.css");
       doc.documentElement?.appendChild(mainCSS);
 
       const katexCSS = doc.createElementNS(HTML_NS, "link") as HTMLLinkElement;
       katexCSS.rel = "stylesheet";
       katexCSS.type = "text/css";
-      katexCSS.href = `chrome://${config.addonRef}/content/vendor/katex/katex.min.css`;
+      katexCSS.href = pluginStylesheetHref("vendor/katex/katex.min.css");
       doc.documentElement?.appendChild(katexCSS);
 
-      const rerenderStandaloneShellAfterStylesReady = () => {
+      const syncStandaloneShellAfterStylesReady = () => {
         if (cancelled || newWin.closed) return;
         const mountedItem = activeItem;
         if (!mountedItem) return;
@@ -909,16 +1403,13 @@ export function openStandaloneChat(options?: {
         applyPanelFontScale(llmMain);
         applyPanelFontScale(root);
         const shortcutMode = standaloneMode === "open" ? "library" : "paper";
+        // The viewport resize observer reconciles layout. Redrawing the
+        // transcript here would restart an in-progress history render.
         void renderShortcuts(contentArea, mountedItem, shortcutMode);
-        refreshChat(contentArea, mountedItem);
       };
-      mainCSS.addEventListener(
-        "load",
-        rerenderStandaloneShellAfterStylesReady,
-        {
-          once: true,
-        },
-      );
+      mainCSS.addEventListener("load", syncStandaloneShellAfterStylesReady, {
+        once: true,
+      });
 
       // Mount into the root div
       const root = doc.getElementById(
@@ -927,6 +1418,10 @@ export function openStandaloneChat(options?: {
       if (!root) return;
 
       root.dataset.standalone = "true";
+      applyStandaloneChatWidth(root);
+      // The leader has the chat list and follows the PDF reader; a follower
+      // holds one chat in two compact header rows.
+      root.dataset.windowRole = linkedToReader ? "leader" : "follower";
 
       // -----------------------------------------------------------------------
       // Build the shell layout:
@@ -937,78 +1432,142 @@ export function openStandaloneChat(options?: {
       // Switch root from row to column
       root.style.flexDirection = "column";
 
-      // -- Tab group (centered at top of content area) --
+      // The mode switch sits at the centre of the main window's top row.
       const paperTab = doc.createElementNS(
         HTML_NS,
         "button",
       ) as HTMLButtonElement;
       paperTab.className = "llm-standalone-tab";
       paperTab.type = "button";
-      paperTab.textContent = t(
-        conversationScopeLabel(
-          resolveStandalonePaperTabLabel({
-            isNoteSession: Boolean(resolveActiveNoteSession(activeItem)),
-          }),
-        ),
-      );
       paperTab.dataset.tab = "paper";
-
       const openTab = doc.createElementNS(
         HTML_NS,
         "button",
       ) as HTMLButtonElement;
       openTab.className = "llm-standalone-tab";
       openTab.type = "button";
-      openTab.textContent = t("Library");
       openTab.dataset.tab = "open";
 
-      paperTab.classList.toggle("active", standaloneMode === "paper");
-      openTab.classList.toggle("active", standaloneMode === "open");
-
       const tabGroup = doc.createElementNS(HTML_NS, "div") as HTMLDivElement;
+      tabGroup.id = "llm-standalone-mode-switch";
       tabGroup.className = "llm-standalone-tab-group";
       tabGroup.setAttribute("role", "group");
-      tabGroup.setAttribute("aria-label", t("Conversation scope"));
+      tabGroup.setAttribute("aria-label", t("Chat mode"));
       tabGroup.append(paperTab, openTab);
+      const syncModeTabs = () =>
+        syncSegmentedChatModeTabs(
+          paperTab,
+          openTab,
+          standaloneMode === "paper",
+          isInWebChatMode,
+        );
+      syncModeTabs();
 
-      const standaloneRuntimeSystemControls = createRuntimeSystemControls(doc, {
-        groupClassName: "llm-standalone-runtime-system-controls",
-        buttonClassName: "llm-standalone-runtime-system-toggle",
-      });
-      const updateStandaloneSystemToggles = () => {
-        syncRuntimeSystemControls(standaloneRuntimeSystemControls, {
-          activeSystem: currentConversationSystem,
-          codexEnabled: isCodexAppServerModeEnabled(),
-          claudeEnabled: getClaudeCodeModeEnabled(),
-        });
-      };
-
-      // The leading slot is the tab row's single grid cell on the left. It
-      // holds the runtime controls; the window buttons and sidebar toggle
-      // join them whenever the sidebar is collapsed.
+      // The toolbar hosts the window controls when the history panel is closed.
+      // A follower uses this slot for its window controls, unlinked icon and title.
       const tabRowLeading = doc.createElementNS(
         HTML_NS,
         "div",
       ) as HTMLDivElement;
       tabRowLeading.className = "llm-standalone-tab-row-leading";
-      tabRowLeading.append(standaloneRuntimeSystemControls.group);
+
+      // Conversation actions and the side panel toggle share the right edge.
+      const tabRowTrailing = doc.createElementNS(
+        HTML_NS,
+        "div",
+      ) as HTMLDivElement;
+      tabRowTrailing.className = "llm-standalone-tab-row-trailing";
 
       const tabRow = doc.createElementNS(HTML_NS, "div") as HTMLDivElement;
       tabRow.className = "llm-standalone-tab-row";
-      tabRow.append(tabRowLeading, tabGroup);
+      if (linkedToReader) {
+        tabRow.classList.add("llm-standalone-mode-row");
+        tabRow.append(tabRowLeading, tabGroup, tabRowTrailing);
+      } else {
+        // A follower's actions sit in the row under this one.
+        tabRow.append(tabRowLeading);
+      }
 
       // -- Lower area: sidebar + content side by side --
       const lowerArea = doc.createElementNS(HTML_NS, "div") as HTMLDivElement;
       lowerArea.className = "llm-standalone-lower";
 
       const sidebarView = createStandaloneSidebarView(doc, t);
-      disposeHistoryActivity = observeHistoryActivity(sidebarView.list);
+      // Pinned papers (oldest first), and the papers whose answer finished
+      // while another paper was on screen. The list and its actions are set
+      // up below, once the paper switch code exists.
+      let pinnedPaperIDs = getStandalonePinnedPapersPref();
+      // The saved list may name papers of a group Zotero has not read yet;
+      // the list is drawn once Zotero has read their libraries.
+      let pinnedPapersRead = false;
+      let readyPinnedPaperIDs = new Set<number>();
+      // The main chat each paper last showed in this window.
+      const shownPaperConversationKeys = new Map<number, number>();
+      let renderPinnedPapers: () => void = () => {};
+      const disposeActivity = observeHistoryActivity(sidebarView.list);
+      const disposeOriginCard = bindHistoryOriginCard(
+        doc,
+        sidebarView.list,
+        root,
+      );
+      disposeHistoryActivity = () => {
+        disposeActivity();
+        disposeOriginCard();
+      };
+      // The plugin-update control lives in the standalone window only; torn
+      // windows close on an update.
+      if (linkedToReader) {
+        const lastSeenKey = `${config.prefsPrefix}.lastSeenVersion`;
+        const betaUpdatesKey = `${config.prefsPrefix}.betaUpdates`;
+        const updateController = createPluginUpdateController({
+          getDeps: getPluginUpdateDeps,
+          readLastSeen: () => {
+            const value = Zotero.Prefs.get(lastSeenKey, true);
+            return typeof value === "string" ? value : "";
+          },
+          writeLastSeen: (value) => Zotero.Prefs.set(lastSeenKey, value, true),
+          readBetaEnabled: () => {
+            const value = Zotero.Prefs.get(betaUpdatesKey, true);
+            return value === "on" ? true : value === "off" ? false : null;
+          },
+          writeBetaEnabled: (enabled) =>
+            Zotero.Prefs.set(betaUpdatesKey, enabled ? "on" : "off", true),
+          isReplyInFlight: isAnyRequestPending,
+          setInterval: (fn, ms) => newWin.setInterval(fn, ms),
+          clearInterval: (handle) => newWin.clearInterval(handle as number),
+        });
+        const updateControl = createStandaloneUpdateControl({
+          doc,
+          win: newWin,
+          slot: sidebarView.updateSlot,
+          anchorRow: sidebarView.footerRow,
+          controller: updateController,
+          translate: t,
+          openUrl: (url) => Zotero.launchURL(url),
+        });
+        updateController.start();
+        disposePluginUpdate = () => {
+          updateControl.dispose();
+          updateController.dispose();
+        };
+      }
       const sidebar = sidebarView.root;
       const sidebarPanel = sidebarView.panel;
       const iconSidebarToggle = sidebarView.toggleButton;
       const iconNewChat = sidebarView.newChatButton;
       const iconSearch = sidebarView.searchButton;
       const iconSkill = sidebarView.skillsButton;
+      setStandaloneSidebarMemoryEnabled(sidebarView, isMemoryEnabled());
+      unsubscribeMemoryStatus = onMemoryChanged(() =>
+        setStandaloneSidebarMemoryEnabled(sidebarView, isMemoryEnabled()),
+      );
+      sidebarView.memoryButton.addEventListener("click", () =>
+        openPluginPreferencesTab(
+          PREFERENCES_PANE_ID,
+          "customization",
+          "memory-root",
+        ),
+      );
       const iconSettings = sidebarView.preferencesButton;
       const webHistoryRefreshBtn = sidebarView.refreshButton;
       const standaloneHistoryUndo = sidebarView.undo;
@@ -1017,17 +1576,24 @@ export function openStandaloneChat(options?: {
       const sidebarList = sidebarView.list;
       const sidebarResizeHandle = sidebarView.resizeHandle;
 
-      // A collapsed sidebar renders nothing at all, so the window controls and
-      // the collapse toggle move into the tab row for as long as it is hidden,
-      // and hovering the toggle floats the sidebar back over the content.
-      setStandaloneSidebarCollapsedChromeHost(sidebarView, tabRowLeading);
-      cleanupStandaloneSidebarFlyout = installStandaloneSidebarFlyout({
-        win: newWin,
-        toggle: iconSidebarToggle,
-        panel: sidebarPanel,
-        isCollapsed: () => sidebar.dataset.sidebarState === "collapsed",
-        setOpen: (open) => setStandaloneSidebarFlyoutOpen(sidebarView, open),
-      });
+      if (linkedToReader) {
+        // A collapsed sidebar renders nothing at all, so the window controls
+        // and the collapse toggle move into the tab row for as long as it is
+        // hidden, and hovering the toggle floats the sidebar back over the
+        // content.
+        setStandaloneSidebarCollapsedChromeHost(sidebarView, tabRowLeading);
+        cleanupStandaloneSidebarFlyout = installStandaloneSidebarFlyout({
+          win: newWin,
+          toggle: iconSidebarToggle,
+          panel: sidebarPanel,
+          isCollapsed: () => sidebar.dataset.sidebarState === "collapsed",
+          setOpen: (open) => setStandaloneSidebarFlyoutOpen(sidebarView, open),
+        });
+      } else {
+        // A follower has no sidebar: its window controls live in its top
+        // row for good, without the sidebar toggle.
+        setStandaloneFollowerChromeHost(sidebarView, tabRowLeading);
+      }
 
       // Export popup — floating menu from the content-title Export action
       const exportPopup = doc.createElementNS(HTML_NS, "div") as HTMLDivElement;
@@ -1053,6 +1619,12 @@ export function openStandaloneChat(options?: {
       exportPopup.append(exportPopupCopyBtn, exportPopupNoteBtn);
 
       let standaloneSidebarEntriesByKey = new Map<number, SidebarConv>();
+      // Counts history row opens, so only the newest click mounts its chat.
+      let standaloneHistoryOpenSeq = 0;
+      // Set once the runtime switch code exists (see adoptStandaloneRuntime).
+      let adoptStandaloneRuntime: (
+        system: ConversationSystem,
+      ) => Promise<boolean> = async () => false;
 
       // -- Content area --
       const contentWrapper = doc.createElementNS(
@@ -1061,11 +1633,9 @@ export function openStandaloneChat(options?: {
       ) as HTMLDivElement;
       contentWrapper.className = "llm-standalone-content-wrapper";
 
-      const contentTitleBar = doc.createElementNS(
-        HTML_NS,
-        "div",
-      ) as HTMLDivElement;
-      contentTitleBar.className = "llm-standalone-content-title";
+      const titleIcon = doc.createElementNS(HTML_NS, "span") as HTMLSpanElement;
+      titleIcon.className = "llm-follower-kind-icon llm-standalone-title-icon";
+      titleIcon.setAttribute("aria-hidden", "true");
 
       const contentTitleText = doc.createElementNS(
         HTML_NS,
@@ -1073,15 +1643,44 @@ export function openStandaloneChat(options?: {
       ) as HTMLSpanElement;
       contentTitleText.className = "llm-standalone-content-title-text";
 
+      // A follower does not follow the PDF reader; a small unlinked icon
+      // before its title says so, in a paper chat and a library chat alike.
+      let unlinkedIcon: HTMLSpanElement | null = null;
+      if (!linkedToReader) {
+        unlinkedIcon = doc.createElementNS(HTML_NS, "span") as HTMLSpanElement;
+        unlinkedIcon.className = "llm-standalone-unlinked-icon";
+        // A hover card (built below) explains the icon; a title would add a
+        // native tooltip on top of it.
+        unlinkedIcon.tabIndex = 0;
+        unlinkedIcon.setAttribute(
+          "aria-label",
+          t("Not linked to the PDF reader"),
+        );
+        unlinkedIcon.setAttribute("aria-describedby", UNLINKED_CARD_ID);
+        root.dataset.readerLink = "unlinked";
+      }
+
+      if (unlinkedIcon) bindUnlinkedHoverCard(doc, root);
+
       const contentTitleBarSpacer = doc.createElementNS(
         HTML_NS,
         "div",
       ) as HTMLDivElement;
       contentTitleBarSpacer.className = "llm-standalone-content-title-actions";
 
-      // Shows or hides the Task progress row for the conversation on screen;
+      // Opens or closes the Task progress list in the side panel;
       // bound to the chat panel below, once the content area exists.
       const iconTaskProgress = createTaskProgressToggleButton(doc);
+
+      // Pins the paper on screen: it is listed under "Pinned papers" and
+      // keeps its side panel tabs while another paper is shown.
+      const iconPin = doc.createElementNS(
+        HTML_NS,
+        "button",
+      ) as HTMLButtonElement;
+      iconPin.className = "llm-standalone-title-action llm-standalone-icon-pin";
+      iconPin.type = "button";
+      iconPin.hidden = true;
 
       const iconExport = doc.createElementNS(
         HTML_NS,
@@ -1093,28 +1692,120 @@ export function openStandaloneChat(options?: {
       iconExport.title = t("Export");
       iconExport.setAttribute("aria-label", t("Export"));
 
-      const iconClear = doc.createElementNS(
+      const moreButton = doc.createElementNS(
         HTML_NS,
         "button",
       ) as HTMLButtonElement;
-      iconClear.className =
-        "llm-standalone-title-action llm-standalone-icon-clear";
-      iconClear.type = "button";
-      iconClear.title = t("Delete conversation");
-      iconClear.setAttribute("aria-label", t("Delete conversation"));
-      contentTitleBarSpacer.append(iconTaskProgress, iconExport, iconClear);
-      contentTitleBar.append(contentTitleText, contentTitleBarSpacer);
+      moreButton.type = "button";
+      moreButton.className = "llm-standalone-title-action llm-standalone-more";
+      if (!linkedToReader) moreButton.classList.add("llm-follower-more");
+      moreButton.title = t("More actions");
+      moreButton.setAttribute("aria-label", moreButton.title);
+      moreButton.setAttribute("aria-haspopup", "menu");
+      moreButton.setAttribute("aria-expanded", "false");
+      // A follower's own header buttons. Open in main window goes after the
+      // side panel toggle (below, once the side panel exists).
+      let iconFollowerHistory: HTMLButtonElement | null = null;
+      let iconFollowerOpenMain: HTMLButtonElement | null = null;
+      // The follower's kind line under its title: an icon, then "Paper chat
+      // · Klaus et al., 2017" or "Library chat · My Library".
+      let followerKindLine: HTMLDivElement | null = null;
+      // The second row under the divider: the kind line at the left, the four
+      // actions at the right.
+      let followerKindRow: HTMLDivElement | null = null;
+      let followerActions: HTMLDivElement | null = null;
+      // The main window's second row: the chat's title, a button that opens
+      // the chat's menu (the follower's More menu, plus Rename).
+      let contentTitleBar: HTMLDivElement | null = null;
+      let titleTrigger: HTMLSpanElement | null = null;
+      if (linkedToReader) {
+        contentTitleBarSpacer.append(iconPin, iconTaskProgress, iconExport);
+        contentTitleBar = doc.createElementNS(HTML_NS, "div") as HTMLDivElement;
+        contentTitleBar.className = "llm-standalone-content-title";
+        // A span, not a button: the title inside it is also the drag source
+        // that tears the chat off, and a button never starts a drag.
+        titleTrigger = doc.createElementNS(HTML_NS, "span") as HTMLSpanElement;
+        titleTrigger.className = "llm-standalone-title-trigger";
+        titleTrigger.tabIndex = 0;
+        titleTrigger.setAttribute("role", "button");
+        titleTrigger.setAttribute("aria-haspopup", "menu");
+        titleTrigger.setAttribute("aria-expanded", "false");
+        titleTrigger.append(titleIcon, contentTitleText);
+        contentTitleBar.append(titleTrigger);
+        // The chat's actions share the top row's right end with the side
+        // panel toggle (added below, once the side panel exists).
+        tabRowTrailing.append(contentTitleBarSpacer);
+      } else {
+        const createFollowerAction = (className: string, label: string) => {
+          const button = doc.createElementNS(
+            HTML_NS,
+            "button",
+          ) as HTMLButtonElement;
+          button.className = `llm-standalone-title-action ${className}`;
+          button.type = "button";
+          button.title = label;
+          button.setAttribute("aria-label", label);
+          return button;
+        };
+        iconFollowerHistory = createFollowerAction(
+          "llm-follower-history",
+          t("History"),
+        );
+        iconFollowerHistory.setAttribute("aria-haspopup", "dialog");
+        iconFollowerOpenMain = createFollowerAction(
+          "llm-follower-open-main",
+          t("Open in main window"),
+        );
+        // One row. Left: the window buttons, the unlinked icon and the chat's
+        // title. Right: History, then the side panel toggle and Open in main
+        // window (added below, once the side panel exists), then More. Task
+        // progress, Export and Delete live in the More menu and keep no
+        // button in the page: the menu runs the buttons' own handlers. The
+        // kind line sits under the row, at the top left of the chat.
+        contentTitleText.classList.add("llm-follower-title");
+        const titleLine = doc.createElementNS(HTML_NS, "div") as HTMLDivElement;
+        titleLine.className = "llm-follower-title-line";
+        if (unlinkedIcon) titleLine.append(unlinkedIcon);
+        titleLine.append(contentTitleText);
+        followerKindLine = doc.createElementNS(
+          HTML_NS,
+          "div",
+        ) as HTMLDivElement;
+        followerKindLine.className = "llm-follower-kind-line";
+        // The icon and text are filled in by syncFollowerTitle, inside a
+        // button for a paper chat and a plain span for a library chat.
+        followerKindRow = doc.createElementNS(HTML_NS, "div") as HTMLDivElement;
+        followerKindRow.className = "llm-follower-kind-row";
+        followerActions = doc.createElementNS(HTML_NS, "div") as HTMLDivElement;
+        followerActions.className = "llm-follower-actions";
+        followerActions.append(iconFollowerHistory);
+        followerKindRow.append(followerKindLine, followerActions);
+        tabRowLeading.append(titleLine);
+      }
+
+      // The chat's menu opens from the title in the main window and from
+      // More in a follower.
+      const headerMenuAnchor: HTMLElement = titleTrigger || moreButton;
 
       const contentArea = doc.createElementNS(HTML_NS, "div") as HTMLDivElement;
       contentArea.className = "llm-standalone-content";
       contentArea.dataset.standalone = "true";
+      // A torn window declares its surface before its panel binds, so
+      // anything that reads the body first already sees its own surface.
+      if (tornSurface) contentArea.dataset.selectionSurface = tornSurface;
       unbindStandaloneTaskProgressToggle = bindTaskProgressToggle(
         contentArea,
         iconTaskProgress,
       );
 
-      contentWrapper.append(tabRow, contentTitleBar, contentArea);
-      lowerArea.append(sidebar, contentWrapper);
+      contentWrapper.append(tabRow);
+      if (contentTitleBar) contentWrapper.append(contentTitleBar);
+      if (followerKindRow) contentWrapper.append(followerKindRow);
+      contentWrapper.append(contentArea);
+      attachChatWidthHandles(contentWrapper);
+      // A follower has no chat list: its sidebar is never shown.
+      if (linkedToReader) lowerArea.append(sidebar);
+      lowerArea.append(contentWrapper);
 
       // -- Skills overlay (popup for managing agent skills) --
       const skillOverlay = doc.createElementNS(
@@ -1200,38 +1891,72 @@ export function openStandaloneChat(options?: {
 
       skillCtxMenu.append(skillCtxShowInFs, skillCtxRestore, skillCtxDelete);
 
+      // Chat row context menu (right-click), styled like the skills menu.
+      const convCtxMenu = doc.createElementNS(HTML_NS, "div") as HTMLDivElement;
+      convCtxMenu.className =
+        "llm-standalone-skill-ctx-menu llm-standalone-conv-ctx-menu";
+      convCtxMenu.setAttribute("role", "menu");
+      convCtxMenu.style.display = "none";
+
+      const convCtxOpenInWindow = doc.createElementNS(
+        HTML_NS,
+        "button",
+      ) as HTMLButtonElement;
+      convCtxOpenInWindow.className = "llm-standalone-skill-ctx-item";
+      convCtxOpenInWindow.type = "button";
+      convCtxOpenInWindow.setAttribute("role", "menuitem");
+      convCtxOpenInWindow.dataset.action = "open-in-new-window";
+      convCtxOpenInWindow.textContent = t("Open in New Window");
+      convCtxMenu.append(convCtxOpenInWindow);
+
       root.append(lowerArea, exportPopup, skillOverlay, skillCtxMenu);
-      cleanupStandaloneVerticalResize = installStandaloneVerticalResizeBehavior(
-        newWin,
-        contentArea,
-        {
-          minWindowHeight: STANDALONE_MIN_HEIGHT_PX,
-        },
-      );
-      cleanupStandaloneSidebarResize = installStandaloneSidebarResizeBehavior(
+      // Its one item opens a torn-off window, which only the standalone
+      // window offers.
+      if (linkedToReader) root.append(convCtxMenu);
+      // Set once the side panel exists (below); the History pane leaves it
+      // its width.
+      let standaloneSidePanel: StandaloneSidePanelController | null = null;
+      // -- Sidebar state management --
+      let userManualSidebarState: "expanded" | "collapsed" | null = null;
+
+      const setSidebarState = (state: "expanded" | "collapsed") => {
+        setStandaloneSidebarState(sidebarView, state);
+        // The side panel's room depends on the History pane's width.
+        standaloneSidePanel?.relayout();
+      };
+
+      const setManualSidebarState = (state: "expanded" | "collapsed") => {
+        userManualSidebarState = state;
+        setSidebarState(state);
+      };
+
+      const toggleSidebar = () => {
+        const current = sidebar.dataset.sidebarState || "expanded";
+        const next = current === "expanded" ? "collapsed" : "expanded";
+        setManualSidebarState(next);
+      };
+
+      const standaloneSidebarResize = installStandaloneColumnResizeBehavior(
         newWin,
         lowerArea,
         sidebarPanel,
         sidebarResizeHandle,
         {
           initialWidth: getStandaloneSidebarWidthPref(),
+          minimumWidthElement: linkedToReader
+            ? sidebarView.headerControls
+            : undefined,
           onWidthCommit: setStandaloneSidebarWidthPref,
+          onCollapse: linkedToReader
+            ? () => setManualSidebarState("collapsed")
+            : undefined,
+          // The panel's width, less what the window is about to gain for it.
+          getReservedWidth: () =>
+            (standaloneSidePanel?.getOccupiedWidth() || 0) -
+            (standaloneSidePanel?.getPendingWindowWidthChange() || 0),
         },
       );
-
-      // -- Sidebar state management --
-      let userManualSidebarState: "expanded" | "collapsed" | null = null;
-
-      const setSidebarState = (state: "expanded" | "collapsed") => {
-        setStandaloneSidebarState(sidebarView, state);
-      };
-
-      const toggleSidebar = () => {
-        const current = sidebar.dataset.sidebarState || "expanded";
-        const next = current === "expanded" ? "collapsed" : "expanded";
-        userManualSidebarState = next;
-        setSidebarState(next);
-      };
+      cleanupStandaloneSidebarResize = standaloneSidebarResize.dispose;
 
       // -----------------------------------------------------------------------
       // Helpers
@@ -1271,17 +1996,6 @@ export function openStandaloneChat(options?: {
         }
       };
 
-      const syncPaperTabLabel = () => {
-        paperTab.textContent = t(
-          conversationScopeLabel(
-            resolveStandalonePaperTabLabel({
-              isWebChat: isInWebChatMode,
-              isNoteSession: Boolean(resolveActiveNoteSession(activeItem)),
-            }),
-          ),
-        );
-      };
-
       const getCurrentLibraryScopeID = (): number => {
         const activeLibraryID = Number(activeItem?.libraryID || 0);
         if (Number.isFinite(activeLibraryID) && activeLibraryID > 0) {
@@ -1316,6 +2030,411 @@ export function openStandaloneChat(options?: {
           : getCurrentLibraryScopeID();
       };
 
+      // -----------------------------------------------------------------------
+      // Tear-off: drag a chat row (or the chat title) out of the standalone
+      // window, or pick "Open in New Window" on a row, to open the chat in a
+      // torn-off window. Only the standalone window is a source: a torn-off
+      // window never opens another. Never for WebChat (its mode, rows and
+      // session chats) or for note chats.
+      // -----------------------------------------------------------------------
+      // The chat as one a follower can hold, or null (WebChat, note chats,
+      // a paper that is gone).
+      const chatIdentityFor = (candidate: {
+        system: ConversationSystem;
+        conversationKey: number;
+        kind: "paper" | "global";
+        libraryID: number;
+        paperItemID?: number;
+      }): TornChatIdentity | null => {
+        if (cancelled || newWin.closed || isInWebChatMode) return null;
+        const key = Math.floor(Number(candidate.conversationKey || 0));
+        if (!Number.isFinite(key) || key <= 0) return null;
+        if (
+          webChatSessionConversationKeys.has(key) ||
+          webChatIsolatedConversationKeys.has(key)
+        ) {
+          return null;
+        }
+        if (!isConversationKeyForKind(candidate.system, candidate.kind, key)) {
+          return null;
+        }
+        const libraryID = Math.floor(Number(candidate.libraryID || 0));
+        if (!Number.isFinite(libraryID) || libraryID <= 0) return null;
+        if (candidate.kind === "global") {
+          return {
+            system: candidate.system,
+            conversationKey: key,
+            kind: "global",
+            libraryID,
+          };
+        }
+        const paperItemID = Math.floor(Number(candidate.paperItemID || 0));
+        if (!Number.isFinite(paperItemID) || paperItemID <= 0) return null;
+        const paper = Zotero.Items.get(paperItemID) as Zotero.Item | false;
+        if (!paper || (paper as any).deleted || (paper as any).isNote?.()) {
+          return null;
+        }
+        return {
+          system: candidate.system,
+          conversationKey: key,
+          kind: "paper",
+          libraryID,
+          paperItemID,
+        };
+      };
+      const tearOffIdentityFor = (
+        candidate: Parameters<typeof chatIdentityFor>[0],
+      ): TornChatIdentity | null =>
+        linkedToReader ? chatIdentityFor(candidate) : null;
+
+      const tearOffIdentityForEntry = (
+        conv: SidebarConv,
+      ): TornChatIdentity | null => {
+        if (conv.webchatSession === true) return null;
+        const listedKind =
+          conv.kind ||
+          (conv.mode === "open"
+            ? "global"
+            : conv.mode === "paper"
+              ? "paper"
+              : null);
+        const kind: "paper" | "global" =
+          listedKind || (standaloneMode === "open" ? "global" : "paper");
+        return tearOffIdentityFor({
+          system: conv.conversationSystem || currentConversationSystem,
+          conversationKey: conv.conversationKey,
+          kind,
+          libraryID: Number(conv.libraryID || 0) || getCurrentLibraryScopeID(),
+          paperItemID:
+            kind === "paper"
+              ? Number(conv.paperItemID || 0) ||
+                Number(currentBasePaperItem?.id || 0)
+              : undefined,
+        });
+      };
+
+      // The chat on screen, while a paper or library chat is mounted.
+      const shownChatIdentity = (): TornChatIdentity | null => {
+        if (standaloneMode === "paper") {
+          if (!currentBasePaperItem) return null;
+          return chatIdentityFor({
+            system: currentConversationSystem,
+            conversationKey: activeConversationKey,
+            kind: "paper",
+            libraryID: getLibraryIDForPaperItem(currentBasePaperItem),
+            paperItemID: Number(currentBasePaperItem.id || 0),
+          });
+        }
+        return chatIdentityFor({
+          system: currentConversationSystem,
+          conversationKey: activeConversationKey,
+          kind: "global",
+          libraryID: getCurrentLibraryScopeID(),
+        });
+      };
+      const tearOffIdentityForTitle = (): TornChatIdentity | null =>
+        linkedToReader ? shownChatIdentity() : null;
+
+      // The tear-off drag under way. Its source region is the node that
+      // gets the drag's `drag` and `dragend` events (dataTransfer.addElement),
+      // one the list's renders never replace: the chat list for a row, the
+      // title row for the title.
+      let activeTearOffDrag: {
+        identity: TornChatIdentity;
+        getIdentity: () => TornChatIdentity | null;
+        region: HTMLElement;
+        droppedOnSource: boolean;
+        lastDragPoint: ScreenPoint | null;
+      } | null = null;
+
+      // The picture under the pointer during a tear-off drag: a small window
+      // with the unlinked icon and the title its follower opens with. Kept
+      // rendered off-screen, since a drag image must be laid out.
+      let tearOffDragImage: HTMLDivElement | null = null;
+      let tearOffDragImageTitle: HTMLSpanElement | null = null;
+      const renderTearOffDragImage = (title: string): HTMLDivElement => {
+        if (!tearOffDragImage || !tearOffDragImage.isConnected) {
+          tearOffDragImage = doc.createElementNS(
+            HTML_NS,
+            "div",
+          ) as HTMLDivElement;
+          tearOffDragImage.className = "llm-tear-off-drag-image";
+          tearOffDragImage.setAttribute("aria-hidden", "true");
+          const bar = doc.createElementNS(HTML_NS, "div") as HTMLDivElement;
+          bar.className = "llm-tear-off-drag-image-bar";
+          const icon = doc.createElementNS(HTML_NS, "span") as HTMLSpanElement;
+          icon.className = "llm-standalone-unlinked-icon";
+          tearOffDragImageTitle = doc.createElementNS(
+            HTML_NS,
+            "span",
+          ) as HTMLSpanElement;
+          tearOffDragImageTitle.className = "llm-tear-off-drag-image-title";
+          bar.append(icon, tearOffDragImageTitle);
+          tearOffDragImage.append(bar);
+          root.append(tearOffDragImage);
+        }
+        tearOffDragImageTitle!.textContent = title;
+        return tearOffDragImage;
+      };
+
+      // The follower's title, known while dragstart runs (the drag image is
+      // taken right after it): the chat's listed title, else the label the
+      // drag started on.
+      const tearOffDragTitle = (
+        identity: TornChatIdentity,
+        source: HTMLElement,
+      ): string => {
+        const listed = standaloneSidebarEntriesByKey.get(
+          identity.conversationKey,
+        );
+        if (identity.kind === "paper") {
+          return normalizeHistoryTitle(listed?.title || "") || t("Paper chat");
+        }
+        const label =
+          source.querySelector(".llm-standalone-conv-title") || source;
+        return (
+          normalizeHistoryTitle(listed?.title || "") ||
+          normalizeHistoryTitle(label.textContent || "") ||
+          t("Library chat")
+        );
+      };
+
+      /**
+       * A finished tear-off drag: opens the torn-off window where the drag
+       * ended, unless it was cancelled, dropped back on its own source
+       * region, or no point says where it ended.
+       */
+      const finishTearOffDrag = (
+        event: DragEvent,
+        identity: TornChatIdentity,
+        drag: { droppedOnSource: boolean; lastDragPoint: ScreenPoint | null },
+        source: "row" | "title",
+      ): Window | null => {
+        const transfer = event.dataTransfer;
+        let userCancelled = false;
+        try {
+          userCancelled = Boolean((transfer as any)?.mozUserCancelled);
+        } catch {
+          userCancelled = false;
+        }
+        const screenX = Number(event.screenX);
+        const screenY = Number(event.screenY);
+        const point = tearOffDropPoint(screenX, screenY, drag.lastDragPoint);
+        const dropScreen = readDropScreen(
+          point?.screenX ?? 0,
+          point?.screenY ?? 0,
+          newWin,
+        );
+        const decision = classifyTearOffDragEnd({
+          userCancelled,
+          droppedOnSource: drag.droppedOnSource,
+          screenX,
+          screenY,
+          lastDragPoint: drag.lastDragPoint,
+          dropScreen,
+          windowSize: {
+            width: TORN_WINDOW_WIDTH_PX,
+            height: TORN_WINDOW_HEIGHT_PX,
+          },
+          grabOffset: {
+            x: TEAR_OFF_DRAG_IMAGE_GRAB_PX,
+            y: TEAR_OFF_DRAG_IMAGE_GRAB_PX,
+          },
+        });
+        // Kept for live checks of real desktop drags (no chat text).
+        appLogger.debug("LLM: tear-off dragend", {
+          source,
+          userCancelled,
+          droppedOnSource: drag.droppedOnSource,
+          screenX,
+          screenY,
+          lastDragPoint: drag.lastDragPoint,
+          dropEffect: String(transfer?.dropEffect || ""),
+          dropScreen,
+          decision,
+        });
+        if (decision.kind !== "open") return null;
+        return openTornChatWindow(identity, {
+          screenX: decision.screenX,
+          screenY: decision.screenY,
+        });
+      };
+
+      // Makes `region` a tear-off source region: it takes back its own
+      // drag (so a release there opens nothing), records where the drag
+      // goes, and finishes it. Installed once per region.
+      const installTearOffRegion = (region: HTMLElement) => {
+        const isOwnDrag = (event: DragEvent): boolean =>
+          Boolean(
+            activeTearOffDrag &&
+            activeTearOffDrag.region === region &&
+            Array.from(event.dataTransfer?.types || []).includes(TEAR_OFF_MIME),
+          );
+        const accept = (event: DragEvent) => {
+          if (!isOwnDrag(event)) return;
+          event.preventDefault();
+          if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+        };
+        region.addEventListener("dragenter", accept);
+        region.addEventListener("dragover", accept);
+        region.addEventListener("drop", (event: DragEvent) => {
+          if (!isOwnDrag(event)) return;
+          event.preventDefault();
+          activeTearOffDrag!.droppedOnSource = true;
+        });
+        region.addEventListener("drag", (event: DragEvent) => {
+          const drag = activeTearOffDrag;
+          if (!drag || drag.region !== region) return;
+          const screenX = Number(event.screenX);
+          const screenY = Number(event.screenY);
+          if (isUsableDragPoint(screenX, screenY)) {
+            drag.lastDragPoint = { screenX, screenY };
+          }
+        });
+        region.addEventListener("dragend", (event: DragEvent) => {
+          const drag = activeTearOffDrag;
+          if (!drag || drag.region !== region) return;
+          activeTearOffDrag = null;
+          let carried: TornChatIdentity | null = null;
+          try {
+            carried = decodeTornChatIdentity(
+              event.dataTransfer?.getData(TEAR_OFF_MIME) || "",
+            );
+          } catch {
+            carried = null;
+          }
+          // The chat must still be one that may be torn off.
+          if (!drag.getIdentity()) return;
+          finishTearOffDrag(
+            event,
+            carried || drag.identity,
+            drag,
+            region === sidebarList ? "row" : "title",
+          );
+        });
+      };
+
+      // Makes `source` a tear-off drag source for the chat `getIdentity`
+      // names at the moment the drag starts; `region` is its source region.
+      const installTearOffDragSource = (
+        source: HTMLElement,
+        getIdentity: () => TornChatIdentity | null,
+        region: HTMLElement,
+      ) => {
+        source.addEventListener("dragstart", (event: DragEvent) => {
+          activeTearOffDrag = null;
+          const identity = getIdentity();
+          const transfer = event.dataTransfer;
+          if (!identity || !transfer) {
+            event.preventDefault();
+            return;
+          }
+          // Only the plugin's own type: no text or URL a desktop or another
+          // app could turn into a file.
+          transfer.clearData();
+          transfer.setData(TEAR_OFF_MIME, encodeTornChatIdentity(identity));
+          transfer.effectAllowed = "move";
+          try {
+            // A release outside every window is the gesture, not a failure:
+            // no image sliding back.
+            (transfer as any).mozShowFailAnimation = false;
+          } catch {
+            /* chrome-only; the drag works without it */
+          }
+          try {
+            // `drag` and `dragend` go to the region, which outlives the row.
+            (transfer as any).addElement?.(region);
+          } catch {
+            /* they bubble up from the source instead */
+          }
+          try {
+            transfer.setDragImage(
+              renderTearOffDragImage(tearOffDragTitle(identity, source)),
+              TEAR_OFF_DRAG_IMAGE_GRAB_PX,
+              TEAR_OFF_DRAG_IMAGE_GRAB_PX,
+            );
+          } catch {
+            /* the default image */
+          }
+          activeTearOffDrag = {
+            identity,
+            getIdentity,
+            region,
+            droppedOnSource: false,
+            lastDragPoint: null,
+          };
+        });
+      };
+
+      // A torn-off window's title is never draggable, so on macOS it stays
+      // part of the top row that moves the window.
+      const syncTitleTearOff = () => {
+        openTab.draggable =
+          standaloneMode === "open" && Boolean(tearOffIdentityForTitle());
+        if (tearOffIdentityForTitle()) {
+          contentTitleText.setAttribute("draggable", "true");
+        } else {
+          contentTitleText.removeAttribute("draggable");
+        }
+      };
+      if (linkedToReader && contentTitleBar) {
+        installTearOffRegion(sidebarList);
+        installTearOffRegion(tabRow);
+        installTearOffRegion(contentTitleBar);
+        installTearOffDragSource(
+          openTab,
+          () => (standaloneMode === "open" ? tearOffIdentityForTitle() : null),
+          tabRow,
+        );
+        installTearOffDragSource(
+          contentTitleText,
+          tearOffIdentityForTitle,
+          contentTitleBar,
+        );
+      }
+
+      let convCtxEntry: SidebarConv | null = null;
+      const hideConvCtxMenu = () => {
+        convCtxMenu.style.display = "none";
+        convCtxEntry = null;
+      };
+      sidebarList.addEventListener("contextmenu", (e: Event) => {
+        const row = (e.target as Element | null)?.closest?.(
+          ".llm-standalone-conv-item",
+        ) as HTMLElement | null;
+        if (!row || !sidebarList.contains(row)) return;
+        hideConvCtxMenu();
+        const entry = standaloneSidebarEntriesByKey.get(
+          Number(row.dataset.conversationKey || 0),
+        );
+        if (!entry || !tearOffIdentityForEntry(entry)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const me = e as MouseEvent;
+        convCtxEntry = entry;
+        convCtxMenu.style.display = "flex";
+        const menuW = convCtxMenu.offsetWidth || 160;
+        const menuH = convCtxMenu.offsetHeight || 40;
+        let x = me.clientX + 4;
+        let y = me.clientY + 4;
+        if (x + menuW > (doc.documentElement?.clientWidth ?? 9999))
+          x = me.clientX - menuW;
+        if (y + menuH > (doc.documentElement?.clientHeight ?? 9999))
+          y = me.clientY - menuH;
+        convCtxMenu.style.left = `${Math.max(0, x)}px`;
+        convCtxMenu.style.top = `${Math.max(0, y)}px`;
+      });
+      convCtxOpenInWindow.addEventListener("click", () => {
+        const entry = convCtxEntry;
+        hideConvCtxMenu();
+        const identity = entry ? tearOffIdentityForEntry(entry) : null;
+        if (identity) openTornChatWindow(identity);
+      });
+      doc.addEventListener("mousedown", (e: Event) => {
+        if (convCtxMenu.style.display === "none") return;
+        if (!convCtxMenu.contains(e.target as Node)) hideConvCtxMenu();
+      });
+
       const ensureConversationCatalogEntry = async (params: {
         conversationKey?: number;
         libraryID: number;
@@ -1342,32 +2461,13 @@ export function openStandaloneChat(options?: {
         const key = Number(params.conversationKey || 0);
         if (
           key > 0 &&
-          pendingDeletionStore.isConversationPendingDeletion(key)
+          !(await shouldSeedConversationCatalogEntry({
+            system: currentConversationSystem,
+            kind: params.kind,
+            conversationKey: key,
+          }))
         ) {
           return null;
-        }
-        if (key > 0) {
-          const identityWitness =
-            await conversationRepository.getCatalogIdentityWitness({
-              system: currentConversationSystem,
-              kind: params.kind,
-              conversationKey: key,
-            });
-          if (
-            identityWitness?.instanceID &&
-            isConversationInstanceRecentlyDeleted(
-              key,
-              identityWitness.instanceID,
-            )
-          ) {
-            return null;
-          }
-          if (
-            !identityWitness &&
-            (await hasConversationDeletionTombstoneForKey(key))
-          ) {
-            return null;
-          }
         }
         return ensureConversationCatalogEntry(params);
       };
@@ -1380,6 +2480,7 @@ export function openStandaloneChat(options?: {
         kind: entry.kind,
         libraryID: entry.libraryID,
         lastActivityAt: entry.lastActivityAt || entry.createdAt || 0,
+        createdAt: entry.createdAt || undefined,
         title: entry.title,
         userTurnCount: entry.userTurnCount,
         sessionVersion: entry.sessionVersion,
@@ -1388,6 +2489,7 @@ export function openStandaloneChat(options?: {
         scopedConversationKey: entry.scopedConversationKey,
         conversationSystem: entry.system,
         mode: entry.kind === "paper" ? "paper" : "open",
+        ...(entry.webchatSession === true ? { webchatSession: true } : {}),
       });
 
       // -----------------------------------------------------------------------
@@ -1396,36 +2498,15 @@ export function openStandaloneChat(options?: {
       const updateStandaloneWebChatUI = (isWebChat: boolean) => {
         if (cancelled) return;
         isInWebChatMode = isWebChat;
-        updateStandaloneSystemToggles();
 
-        // Tab labels
-        if (isWebChat) {
-          syncPaperTabLabel();
-          paperTab.classList.add("active");
-          openTab.classList.remove("active");
-          // Force paper tab active since webchat uses that slot
-          if (standaloneMode !== "paper") {
-            standaloneMode = "paper";
-          }
-        } else {
-          // Restore the paper-slot label, not the currently mounted panel item.
-          syncPaperTabLabel();
-          paperTab.classList.toggle("active", standaloneMode === "paper");
-          openTab.classList.toggle("active", standaloneMode === "open");
-        }
-
-        // Delete/Exit action — show "Exit" text only in WebChat.
-        const deleteOrExitLabel = isWebChat
-          ? t("Exit webchat and return to previous model")
-          : t("Delete conversation");
-        iconClear.title = deleteOrExitLabel;
-        iconClear.setAttribute("aria-label", deleteOrExitLabel);
-        iconClear.textContent = isWebChat ? t("Exit") : "";
-        iconClear.classList.toggle("llm-standalone-icon-exit", isWebChat);
+        if (isWebChat) standaloneMode = "paper";
+        syncModeTabs();
 
         // Keep original paper title — webchat mode is already indicated by tabs/mode chip
         updateContentTitle();
         webHistoryRefreshBtn.style.display = isWebChat ? "inline-flex" : "none";
+
+        renderPinnedPapers();
 
         // Sidebar: populate with webchat history, or restore local history
         if (isWebChat) {
@@ -1510,7 +2591,7 @@ export function openStandaloneChat(options?: {
               getWebChatHistorySiteSyncEntry(snapshot, targetHostname),
             );
           } catch {
-            historyFetchFailed = true;
+            /* relay not reachable */
           }
 
           if (
@@ -1666,73 +2747,200 @@ export function openStandaloneChat(options?: {
       // -----------------------------------------------------------------------
       // Mount chat UI into contentArea
       // -----------------------------------------------------------------------
-      const updateContentTitle = () => {
-        if (standaloneMode === "paper" && currentBasePaperItem) {
-          try {
-            const title =
-              (currentBasePaperItem as any).getField?.("title") || "";
-            contentTitleText.textContent = title || "Paper chat";
-          } catch {
-            contentTitleText.textContent = "Paper chat";
+      // A follower's title is the chat's own, read from its catalog entry
+      // (the newest read wins; the last title read for each chat shows
+      // meanwhile), and its kind line names the paper or the library.
+      let followerTitleSeq = 0;
+      let followerKindPaperID = 0;
+      // Shows a chat's own paper (a follower's, or the paper chat on screen)
+      // in the main window's library tab.
+      const showPaperInLibrary = async (itemID: number) => {
+        if (itemID <= 0 || cancelled || newWin.closed) return;
+        try {
+          const mainTabs = (Zotero.getMainWindow() as any)?.Zotero_Tabs;
+          if (mainTabs && mainTabs.selectedID !== "zotero-pane") {
+            mainTabs.select("zotero-pane");
           }
-        } else {
-          contentTitleText.textContent = "Library chat";
+          await navigateToLibraryObject(
+            { kind: "item", itemId: itemID, label: "" },
+            createZoteroNavigationHost(),
+          );
+          if (mainTabs && mainTabs.selectedID !== "zotero-pane") {
+            mainTabs.select("zotero-pane");
+          }
+        } catch (err) {
+          appLogger.warn("LLM: show paper in library failed", err);
         }
       };
+      followerKindLine?.addEventListener("click", (event: Event) => {
+        const target = event.target as Element | null;
+        if (!target?.closest?.(".llm-follower-kind-link")) return;
+        void showPaperInLibrary(followerKindPaperID);
+      });
+      const followerChatTitles = new Map<number, string>();
+      const syncFollowerTitle = () => {
+        const seq = ++followerTitleSeq;
+        const conversationKey = activeConversationKey;
+        const paper =
+          standaloneMode === "paper" && currentBasePaperItem
+            ? currentBasePaperItem
+            : null;
+        const identity: TornChatIdentity = paper
+          ? {
+              system: currentConversationSystem,
+              conversationKey,
+              kind: "paper",
+              libraryID: getLibraryIDForPaperItem(paper),
+              paperItemID: Number(paper.id || 0),
+            }
+          : {
+              system: currentConversationSystem,
+              conversationKey,
+              kind: "global",
+              libraryID: getCurrentLibraryScopeID(),
+            };
+        const kindLine = getFollowerKindLine(identity);
+        if (followerKindLine) {
+          // A paper chat's line is a button that shows the paper in the
+          // library; a library chat's is plain text. Rebuilt on every sync so
+          // an in-place switch changes both the target and the role.
+          const isPaper = kindLine.kind === "paper";
+          followerKindPaperID = paper ? Number(paper.id || 0) : 0;
+          const main = doc.createElementNS(
+            HTML_NS,
+            isPaper ? "button" : "span",
+          ) as HTMLButtonElement | HTMLSpanElement;
+          main.className = "llm-follower-kind-main";
+          const icon = doc.createElementNS(HTML_NS, "span") as HTMLSpanElement;
+          icon.className = "llm-follower-kind-icon";
+          icon.dataset.kind = kindLine.kind;
+          const text = doc.createElementNS(HTML_NS, "span") as HTMLSpanElement;
+          text.className = "llm-follower-kind-text";
+          text.textContent = kindLine.text;
+          if (isPaper) {
+            const label = t("Show in library");
+            (main as HTMLButtonElement).type = "button";
+            main.classList.add("llm-follower-kind-link");
+            main.title = kindLine.tooltip
+              ? `${label}: ${kindLine.tooltip}`
+              : label;
+            main.setAttribute("aria-label", label);
+          }
+          main.append(icon, text);
+          followerKindLine.replaceChildren(main);
+          followerKindLine.dataset.kind = kindLine.kind;
+        }
+        const shown =
+          followerChatTitles.get(conversationKey) ||
+          (paper ? t("Paper chat") : t("Library chat"));
+        contentTitleText.textContent = shown;
+        contentTitleText.title = shown;
+        void getFollowerTitle(identity).then((title) => {
+          if (cancelled || newWin.closed || seq !== followerTitleSeq) return;
+          followerChatTitles.set(conversationKey, title);
+          contentTitleText.textContent = title;
+          contentTitleText.title = title;
+        });
+      };
 
+      const updateContentTitle = () => {
+        if (!linkedToReader) {
+          // Every switch in a torn-off window passes here (mount, in-place
+          // switch, the panel's own switch), so the registry follows it.
+          setTornWindowConversation(newWin, activeConversationKey);
+          syncFollowerTitle();
+        } else {
+          let title = "";
+          if (standaloneMode === "paper" && currentBasePaperItem) {
+            try {
+              title = String(currentBasePaperItem.getField("title") || "");
+            } catch {
+              /* The paper can disappear during a reader switch. */
+            }
+          } else if (standaloneMode === "open") {
+            const entry = standaloneSidebarEntriesByKey.get(
+              activeConversationKey,
+            );
+            if (
+              entry?.kind === "global" &&
+              entry.conversationSystem === currentConversationSystem &&
+              entry.libraryID === getCurrentLibraryScopeID() &&
+              !isReusableConversationDraft({ summary: entry })
+            ) {
+              title = normalizeHistoryTitle(entry.title);
+            }
+          }
+          titleIcon.dataset.kind =
+            standaloneMode === "paper" ? "paper" : "library";
+          contentTitleText.textContent = title;
+          contentTitleText.title = title;
+          if (titleTrigger) titleTrigger.hidden = !title;
+        }
+        syncTitleTearOff();
+        syncPinButton();
+      };
+
+      const syncPinButton = () => {
+        const paperID =
+          standaloneMode === "paper"
+            ? Number(currentBasePaperItem?.id || 0)
+            : 0;
+        iconPin.hidden = paperID <= 0;
+        const pinned = paperID > 0 && pinnedPaperIDs.includes(paperID);
+        iconPin.setAttribute("aria-pressed", pinned ? "true" : "false");
+        const label = pinned ? t("Unpin this paper") : t("Pin this paper");
+        iconPin.title = label;
+        iconPin.setAttribute("aria-label", label);
+      };
+
+      // The window's own runtime (never the sidebar's saved one) decides the
+      // portal item, unless a history row names its own runtime.
       const buildStandalonePortalItem = (params: {
         mode: "open" | "paper";
         conversationKey: number;
         paperItem?: Zotero.Item | null;
         sessionVersion?: number;
+        system?: ConversationSystem;
       }): Zotero.Item | null => {
+        const system = params.system || currentConversationSystem;
         if (params.mode === "open") {
-          return isClaudeConversationSystem()
-            ? (createClaudeGlobalPortalItem(
-                getCurrentLibraryScopeID(),
-                params.conversationKey,
-              ) as Zotero.Item)
-            : isCodexConversationSystem()
-              ? (createCodexGlobalPortalItem(
-                  getCurrentLibraryScopeID(),
-                  params.conversationKey,
-                ) as Zotero.Item)
-              : createGlobalPortalItem(
-                  getCurrentLibraryScopeID(),
-                  params.conversationKey,
-                );
+          return createGlobalPortalItemForSystem(
+            system,
+            getCurrentLibraryScopeID(),
+            params.conversationKey,
+          );
         }
         if (!params.paperItem) return null;
-        return isClaudeConversationSystem()
-          ? (createClaudePaperPortalItem(
-              params.paperItem,
-              params.conversationKey,
-            ) as Zotero.Item)
-          : isCodexConversationSystem()
-            ? (createCodexPaperPortalItem(
-                params.paperItem,
-                params.conversationKey,
-              ) as Zotero.Item)
-            : createPaperPortalItem(
-                params.paperItem,
-                params.conversationKey,
-                params.sessionVersion || 1,
-              );
+        return createPaperPortalItemForSystem(
+          system,
+          params.paperItem,
+          params.conversationKey,
+          params.sessionVersion || 1,
+        );
       };
 
       const scheduleStandaloneSidebarRender = () => {
         if (cancelled || standaloneSidebarRenderQueued) return;
         standaloneSidebarRenderQueued = true;
-        newWin.setTimeout(() => {
-          standaloneSidebarRenderQueued = false;
-          void renderSidebar();
-        }, 0);
+        sidebarRowsReady = new Promise<void>((resolve) => {
+          newWin.setTimeout(() => {
+            standaloneSidebarRenderQueued = false;
+            resolve(renderSidebar());
+            // A library chat's first question names it.
+            if (!linkedToReader) syncFollowerTitle();
+          }, 0);
+        });
       };
+
+      // Timing for the debug log of each conversation switch.
+      const standaloneNowMs = (): number =>
+        newWin.performance?.now?.() ?? Date.now();
 
       const mountChatPanel = (
         nextItem: Zotero.Item,
         rawContextItem?: Zotero.Item | null,
       ) => {
+        const mountStartedAt = standaloneNowMs();
         const mountGeneration = ++standaloneMountGeneration;
         const isCurrentMount = () =>
           !cancelled &&
@@ -1741,6 +2949,7 @@ export function openStandaloneChat(options?: {
         const resolvedState = resolveInitialPanelItemState(nextItem, {
           conversationSystem: currentConversationSystem,
           conversationMode: standaloneMode === "open" ? "global" : "paper",
+          surface: windowSurface,
         });
         const mountedItem = resolvedState.item || nextItem;
         const rawItemForPanel =
@@ -1775,64 +2984,25 @@ export function openStandaloneChat(options?: {
             const paperItemID = Number(currentBasePaperItem.id || 0);
             if (paperItemID > 0) {
               const paperLibraryID = getCurrentPaperLibraryID();
-              if (isClaudeConversationSystem()) {
-                activeClaudePaperConversationByPaper.set(
-                  buildClaudePaperStateKey(paperLibraryID, paperItemID),
-                  activeConversationKey,
-                );
-              } else if (isCodexConversationSystem()) {
-                activeCodexPaperConversationByPaper.set(
-                  buildCodexPaperStateKey(paperLibraryID, paperItemID),
-                  activeConversationKey,
-                );
-                setLastUsedCodexPaperConversationKey(
-                  paperLibraryID,
-                  paperItemID,
-                  activeConversationKey,
-                );
-              } else {
-                activePaperConversationByPaper.set(
-                  buildPaperStateKey(paperLibraryID, paperItemID),
-                  activeConversationKey,
-                );
-              }
+              rememberStandalonePaperConversation(
+                currentConversationSystem,
+                paperLibraryID,
+                paperItemID,
+                activeConversationKey,
+                windowSurface,
+              );
+              shownPaperConversationKeys.set(
+                paperItemID,
+                activeConversationKey,
+              );
+              readyPinnedPaperIDs.delete(paperItemID);
             }
           }
 
           clearContent();
           updateContentTitle();
+          renderPinnedPapers();
 
-          buildUI(contentArea, mountedItem);
-
-          // The shared header owns the one visible conversation menu. Keep
-          // standalone-only tools in that menu, inside contentArea so existing
-          // ID-based handlers retain their original lookup boundary.
-          const sharedTools = contentArea.querySelector(
-            ".llm-conversation-tools-body",
-          );
-          if (sharedTools) {
-            iconTaskProgress.textContent = t("Task progress");
-            sharedTools.prepend(iconTaskProgress);
-            const innerRuntime = sharedTools.querySelector<HTMLElement>(
-              ".llm-panel-runtime-system-controls",
-            );
-            if (innerRuntime) innerRuntime.hidden = true;
-            sharedTools.append(standaloneRuntimeSystemControls.group);
-          }
-
-          // The left tab represents the preserved paper-side slot, so do not
-          // derive its label from a mounted global portal item.
-          syncPaperTabLabel();
-
-          const llmMain = contentArea.querySelector(
-            "#llm-main",
-          ) as HTMLElement | null;
-          if (llmMain) llmMain.dataset.standalone = "true";
-
-          bindStandalonePanelHost(contentArea, mountedItem);
-          activeContextPanels.set(contentArea, () => activeItem);
-          activeContextPanelRawItems.set(contentArea, rawItemForPanel);
-          void retainClaudeRuntimeForBody(contentArea, mountedItem);
           let standaloneInputFitRequestId = 0;
           const cancelPendingStandaloneInputFit = () => {
             standaloneInputFitRequestId += 1;
@@ -1861,6 +3031,48 @@ export function openStandaloneChat(options?: {
               if (cancelled) return;
               scheduleStandaloneSidebarRender();
             },
+            onConversationIdentityChanged: (panelItem, panelKey) => {
+              if (cancelled || newWin.closed) return;
+              if (
+                decidePanelIdentityAdoption(activeConversationKey, panelKey) ===
+                "ignore"
+              ) {
+                return;
+              }
+              // The panel switched by itself (its own New chat button or a
+              // deleted chat's fallback). Follow it. This only sets window
+              // state and redraws views; it never asks the panel to switch,
+              // so it cannot loop back into this hook.
+              const leftKey = activeConversationKey;
+              activeConversationKey = panelKey;
+              activeItem = panelItem;
+              if (standaloneMode === "paper" && currentBasePaperItem) {
+                const paperItemID = Number(currentBasePaperItem.id || 0);
+                if (paperItemID > 0) {
+                  rememberStandalonePaperConversation(
+                    currentConversationSystem,
+                    getCurrentPaperLibraryID(),
+                    paperItemID,
+                    panelKey,
+                    windowSurface,
+                  );
+                }
+              }
+              updateContentTitle();
+              syncModeTabs();
+              const leftEntry = standaloneSidebarEntriesByKey.get(leftKey);
+              if (
+                !markStandaloneSidebarActiveRow(panelKey) ||
+                (leftEntry && !(Number(leftEntry.userTurnCount) > 0))
+              ) {
+                scheduleStandaloneSidebarRender();
+              }
+              try {
+                standaloneSidePanel?.onMainMounted();
+              } catch (err) {
+                appLogger.warn("LLM: standalone side panel follow failed", err);
+              }
+            },
             onDefaultContextRendered: scheduleStandaloneInputFit,
             onContextPreviewRendered:
               scheduleStandaloneInputFitAfterContextPreviewRender,
@@ -1872,12 +3084,35 @@ export function openStandaloneChat(options?: {
               if (cancelled || newWin.closed) return;
               return await createStandaloneOpenConversationForContext();
             },
+            // The runtime badge menu: the window owns its runtime, and the
+            // sidebar's stays as it is.
+            requestConversationSystem: (system) => {
+              if (cancelled || newWin.closed) return;
+              void switchConversationSystem(system, { forceFresh: true });
+            },
           };
-          setupHandlers(contentArea, mountedItem as any, chatHooks);
+          const llmMain = mountPanelShell({
+            body: contentArea,
+            renderItem: mountedItem,
+            beforeRegister: (panelRoot) => {
+              // The left tab represents the preserved paper-side slot, so do
+              // not derive its label from a mounted global portal item.
+              syncModeTabs();
+              if (panelRoot) panelRoot.dataset.standalone = "true";
+              bindStandalonePanelHost(contentArea, mountedItem, windowSurface);
+            },
+            // Live: the standalone window re-points activeItem in place.
+            getMountedItem: () => activeItem,
+            rawItem: rawItemForPanel,
+            retainFor: mountedItem,
+            setupItem: mountedItem,
+            hooks: chatHooks,
+          });
           // Store hooks reference so webchat load handlers can call clearWebChatNewChatIntent
           currentChatHooks = chatHooks;
 
-          refreshChat(contentArea, mountedItem);
+          setNoteBesideChat(contentArea, sourceNote);
+          syncNoteBesideChat(contentArea);
           applyPanelFontScale(llmMain);
           applyPanelFontScale(root);
           const shortcutMode = standaloneMode === "open" ? "library" : "paper";
@@ -1885,25 +3120,481 @@ export function openStandaloneChat(options?: {
         } catch (err) {
           appLogger.warn("LLM: standalone mountChatPanel sync failed", err);
         }
+        // The side panel follows the main chat (mode, paper, conversation).
+        try {
+          standaloneSidePanel?.onMainMounted();
+        } catch (err) {
+          appLogger.warn("LLM: standalone side panel follow failed", err);
+        }
+        const mountSyncMs = standaloneNowMs() - mountStartedAt;
 
         void (async () => {
           try {
             if (!isCurrentMount()) return;
-            await ensureConversationLoaded(mountedItem);
+            await ensureConversationLoaded(mountedItem, {
+              body: contentArea,
+            });
             if (!isCurrentMount()) return;
+            // Draw once, after provisioning has settled the conversation key.
             refreshChat(contentArea, mountedItem);
             // Refresh sidebar after conversation is confirmed loaded
             scheduleStandaloneSidebarRender();
+            appLogger.debug("LLM: standalone conversation shown", {
+              path: "remount",
+              conversationKey: activeConversationKey,
+              syncMs: Math.round(mountSyncMs * 10) / 10,
+              totalMs:
+                Math.round((standaloneNowMs() - mountStartedAt) * 10) / 10,
+            });
           } catch (err) {
             appLogger.warn("LLM: standalone mount async failed", err);
           }
         })();
       };
 
+      /**
+       * Marks `conversationKey`'s row in the History list as the active one,
+       * without reading the list again. Returns false when the list has no
+       * row for it (the list content changed: render it again).
+       */
+      const markStandaloneSidebarActiveRow = (
+        conversationKey: number,
+      ): boolean => {
+        let found = false;
+        for (const row of Array.from(
+          sidebarList.querySelectorAll(".llm-standalone-conv-item"),
+        ) as HTMLElement[]) {
+          const isActive =
+            Number(row.dataset.conversationKey || 0) === conversationKey;
+          row.classList.toggle("active", isActive);
+          if (isActive) found = true;
+        }
+        return found;
+      };
+
+      /**
+       * Shows `nextItem`'s conversation in the mounted panel. When the panel
+       * can move there in place (same runtime, mode, library and paper; see
+       * standaloneConversationSwitch.ts), it keeps its DOM, listeners and
+       * controllers and swaps only the conversation, which it draws once.
+       * Otherwise, or when the in-place switch is refused, this is the full
+       * remount (mountChatPanel).
+       *
+       * In place, the window's History list is not read again: the switch
+       * marks the active row, and renders the list again only when the row
+       * is missing or the chat being left was an empty draft (the list
+       * collapses duplicate drafts around the active chat). Chat-list
+       * changes still reach the list through the panel's history hook.
+       *
+       * The window's state moves at once, as with a mount. The promise
+       * settles once the panel shows the conversation (in place, or rebuilt
+       * after a refused switch), or a newer switch took over; it never
+       * rejects. Callers that act on the panel's conversation next (adding
+       * context to it) wait for it.
+       */
+      const showStandaloneConversation = (
+        nextItem: Zotero.Item,
+        rawContextItem?: Zotero.Item | null,
+      ): Promise<void> => {
+        const startedAt = standaloneNowMs();
+        const resolvedState = resolveInitialPanelItemState(nextItem, {
+          conversationSystem: currentConversationSystem,
+          conversationMode: standaloneMode === "open" ? "global" : "paper",
+          surface: windowSurface,
+        });
+        const targetItem = resolvedState.item || nextItem;
+        const handle = getPanelHandle(contentArea);
+        const decision = handle?.resolveConversationSwitch(targetItem) || {
+          inPlace: false as const,
+          reason: "no-panel" as const,
+        };
+        if (!handle || !decision.inPlace) {
+          appLogger.debug("LLM: standalone conversation switch remounts", {
+            reason: decision.inPlace ? "no-panel" : decision.reason,
+          });
+          mountChatPanel(nextItem, rawContextItem);
+          return Promise.resolve();
+        }
+        try {
+          return switchStandaloneConversationInPlace(
+            handle,
+            targetItem,
+            rawContextItem,
+            startedAt,
+          );
+        } catch (err) {
+          // A throw before the switch started leaves the window half-moved;
+          // a rebuild puts it back in one consistent state.
+          appLogger.warn("LLM: standalone in-place switch failed", err);
+          mountChatPanel(nextItem, rawContextItem);
+          return Promise.resolve();
+        }
+      };
+      const switchStandaloneConversationInPlace = (
+        handle: NonNullable<ReturnType<typeof getPanelHandle>>,
+        targetItem: Zotero.Item,
+        rawContextItem: Zotero.Item | null | undefined,
+        startedAt: number,
+      ): Promise<void> => {
+        const switchGeneration = ++standaloneMountGeneration;
+        const isCurrentSwitch = () =>
+          !cancelled &&
+          !newWin.closed &&
+          switchGeneration === standaloneMountGeneration;
+        // Callers may already have moved activeConversationKey; the chat
+        // being left is the one the panel shows.
+        const shownItem = activeContextPanels.get(contentArea)?.() || null;
+        const previousKey = shownItem ? getConversationKey(shownItem) : 0;
+        const rawItemForPanel =
+          rawContextItem ||
+          currentRawContextItem ||
+          resolveConversationBaseItem(targetItem) ||
+          targetItem;
+        // The window's own state, as mountChatPanel writes it. The runtime is
+        // unchanged: an in-place switch never changes it.
+        currentRawContextItem = rawItemForPanel;
+        activeItem = targetItem;
+        activeConversationKey = getConversationKey(targetItem);
+        if (standaloneMode === "paper" && currentBasePaperItem) {
+          const paperItemID = Number(currentBasePaperItem.id || 0);
+          if (paperItemID > 0) {
+            rememberStandalonePaperConversation(
+              currentConversationSystem,
+              getCurrentPaperLibraryID(),
+              paperItemID,
+              activeConversationKey,
+              windowSurface,
+            );
+          }
+        }
+        updateContentTitle();
+        syncModeTabs();
+        // As a mount does, bind the host to the item shown. The new binding
+        // also retires the panel leases taken for the chat being left, so a
+        // request still running there keeps saving but no longer draws here.
+        bindStandalonePanelHost(contentArea, targetItem, windowSurface);
+        activeContextPanelRawItems.set(contentArea, rawItemForPanel);
+        const leftEntry = standaloneSidebarEntriesByKey.get(previousKey);
+        if (
+          !markStandaloneSidebarActiveRow(activeConversationKey) ||
+          (leftEntry && !(Number(leftEntry.userTurnCount) > 0))
+        ) {
+          scheduleStandaloneSidebarRender();
+        }
+        const remountInstead = (reason: string, err?: unknown) => {
+          if (!isCurrentSwitch()) return;
+          (err ? appLogger.warn : appLogger.debug)(
+            "LLM: standalone in-place switch refused",
+            { reason, error: err },
+          );
+          mountChatPanel(targetItem, rawItemForPanel);
+        };
+        return handle.switchConversationInPlace(targetItem).then(
+          (switched) => {
+            if (!isCurrentSwitch()) return;
+            const panelItem = activeContextPanels.get(contentArea)?.() || null;
+            if (
+              !switched ||
+              !panelItem ||
+              getConversationKey(panelItem) !== activeConversationKey
+            ) {
+              remountInstead(switched ? "other-conversation" : "refused");
+              return;
+            }
+            activeItem = panelItem;
+            try {
+              standaloneSidePanel?.onMainMounted();
+            } catch (err) {
+              appLogger.warn("LLM: standalone side panel follow failed", err);
+            }
+            appLogger.debug("LLM: standalone conversation shown", {
+              path: "in-place",
+              conversationKey: activeConversationKey,
+              totalMs: Math.round((standaloneNowMs() - startedAt) * 10) / 10,
+            });
+          },
+          (err) => remountInstead("error", err),
+        );
+      };
+
       // -----------------------------------------------------------------------
       // Sidebar rendering — supports both open chat and paper chat
       // -----------------------------------------------------------------------
+      // The runtimes whose chats the window's lists show: the built-in one and
+      // the ones on in Preferences; a note session shows only its own.
+      const getStandaloneHistorySystems = (): ConversationSystem[] =>
+        resolveUnifiedHistorySystems({
+          activeSystem: currentConversationSystem,
+          runtimeEnabled: mapRuntimeConversationSystems(
+            isRuntimeConversationSystemEnabled,
+          ),
+          singleSystem: false,
+        });
+
+      // Agent / Codex / Claude sections: their order, which are folded, each
+      // one's own sort and dates, and the list last drawn (so a change
+      // redraws without a reload).
+      let sidebarGroupOrder = getStandaloneSidebarGroupOrderPref();
+      const sidebarCollapsedGroups = new Set(
+        getStandaloneSidebarCollapsedGroupsPref(),
+      );
+      const sidebarSectionOptions = getStandaloneSidebarSectionOptionsPref();
+      let lastSidebarConversations: SidebarConv[] | null = null;
+      // Each section reads (and each reload re-reads) only the chats it
+      // shows: one page, then one more per "Show older chats". The limits
+      // start again at one page on the other tab or another paper;
+      // `sidebarSectionRemaining` is how many each section leaves out.
+      const sidebarSectionLimits = new Map<StandaloneSidebarGroupKey, number>();
+      let sidebarSectionRemaining = new Map<
+        StandaloneSidebarGroupKey,
+        number
+      >();
+      let sidebarPageScope = "";
+      const sidebarSectionLimit = (key: StandaloneSidebarGroupKey) =>
+        sidebarSectionLimits.get(key) ?? HISTORY_PAGE_SIZE;
+      // The section whose sort button opened the shared sort menu.
+      let sidebarSortMenuKey: StandaloneSidebarGroupKey | null = null;
+      const sidebarSortButtonFor = (key: StandaloneSidebarGroupKey | null) =>
+        key
+          ? (sidebarList.querySelector(
+              `.llm-standalone-conv-group[data-group-key="${key}"] .llm-standalone-conv-group-sort`,
+            ) as HTMLButtonElement | null)
+          : null;
+      const syncSidebarSortControls = (key: StandaloneSidebarGroupKey) => {
+        const options = getStandaloneSidebarSectionOptions(
+          sidebarSectionOptions,
+          key,
+        );
+        for (const [order, item] of sidebarView.historySortItems) {
+          item.setAttribute("aria-checked", String(order === options.sort));
+        }
+        sidebarView.historyShowDatesItem.setAttribute(
+          "aria-checked",
+          String(options.showDates),
+        );
+      };
+      const setSidebarSortMenuOpen = (
+        open: boolean,
+        key: StandaloneSidebarGroupKey | null = sidebarSortMenuKey,
+      ) => {
+        const menu = sidebarView.historySortMenu;
+        sidebarSortButtonFor(sidebarSortMenuKey)?.setAttribute(
+          "aria-expanded",
+          "false",
+        );
+        if (!open || !key) {
+          menu.hidden = true;
+          sidebarSortMenuKey = null;
+          return;
+        }
+        const button = sidebarSortButtonFor(key);
+        if (!button) return;
+        sidebarSortMenuKey = key;
+        syncSidebarSortControls(key);
+        menu.hidden = false;
+        button.setAttribute("aria-expanded", "true");
+        const panelRect = sidebarPanel.getBoundingClientRect();
+        const buttonRect = button.getBoundingClientRect();
+        menu.style.top = `${Math.round(buttonRect.bottom - panelRect.top + 4)}px`;
+        menu.style.right = `${Math.max(
+          4,
+          Math.round(panelRect.right - buttonRect.right),
+        )}px`;
+        sidebarView.historySortItems
+          .get(
+            getStandaloneSidebarSectionOptions(sidebarSectionOptions, key).sort,
+          )
+          ?.focus();
+      };
+      const redrawSidebarSections = (focusKey?: StandaloneSidebarGroupKey) => {
+        if (isInWebChatMode) return;
+        if (!lastSidebarConversations) {
+          scheduleStandaloneSidebarRender();
+          return;
+        }
+        renderSidebarItems(lastSidebarConversations);
+        if (focusKey) {
+          (
+            sidebarList.querySelector(
+              `.llm-standalone-conv-group[data-group-key="${focusKey}"]`,
+            ) as HTMLElement | null
+          )?.focus();
+        }
+      };
+      sidebarView.historySortMenu.addEventListener("click", (event) => {
+        event.stopPropagation();
+        const key = sidebarSortMenuKey;
+        const item = (event.target as Element | null)?.closest?.(
+          ".llm-standalone-history-sort-item",
+        ) as HTMLButtonElement | null;
+        if (!item || !key) return;
+        const options = {
+          ...getStandaloneSidebarSectionOptions(sidebarSectionOptions, key),
+        };
+        if (item.dataset.sortOrder) {
+          options.sort = item.dataset.sortOrder as StandaloneSidebarSortOrder;
+        } else if (item.dataset.sortToggle === "dates") {
+          options.showDates = !options.showDates;
+        }
+        sidebarSectionOptions.set(key, options);
+        setStandaloneSidebarSectionOptionsPref(sidebarSectionOptions);
+        if (item.dataset.sortOrder) {
+          // Another order is another page of chats: read it.
+          setSidebarSortMenuOpen(false);
+          void renderSidebar().then(() => sidebarSortButtonFor(key)?.focus());
+        } else {
+          // Keep the menu open on its toggle, over the redrawn list.
+          redrawSidebarSections();
+          setSidebarSortMenuOpen(true, key);
+          sidebarView.historyShowDatesItem.focus();
+        }
+      });
+      sidebarView.historySortMenu.addEventListener("keydown", (event) => {
+        if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+        event.preventDefault();
+        const items = Array.from(
+          sidebarView.historySortMenu.querySelectorAll(
+            ".llm-standalone-history-sort-item",
+          ),
+        ) as HTMLButtonElement[];
+        const index = items.indexOf(doc.activeElement as HTMLButtonElement);
+        const step = event.key === "ArrowDown" ? 1 : -1;
+        items[(index + step + items.length) % items.length]?.focus();
+      });
+      doc.addEventListener("mousedown", (event) => {
+        const target = event.target as Element | null;
+        if (
+          target &&
+          (sidebarView.historySortMenu.contains(target) ||
+            target.closest?.(".llm-standalone-conv-group-sort"))
+        ) {
+          return;
+        }
+        setSidebarSortMenuOpen(false);
+      });
+
+      // Section labels: click (or Enter) folds the section, the sort button
+      // at the end sets its order, and dragging a label (or Alt+Up/Down)
+      // moves the section.
+      const toggleSidebarGroup = (key: StandaloneSidebarGroupKey) => {
+        if (sidebarCollapsedGroups.has(key)) sidebarCollapsedGroups.delete(key);
+        else sidebarCollapsedGroups.add(key);
+        setStandaloneSidebarCollapsedGroupsPref(
+          Array.from(sidebarCollapsedGroups),
+        );
+        redrawSidebarSections(key);
+      };
+      // A section's "+": a new chat in the window's own mode works like the
+      // new chat button; another mode switches the window to it, fresh.
+      const startSidebarSectionChat = (key: StandaloneSidebarGroupKey) => {
+        if (cancelled || newWin.closed) return;
+        if (key === currentConversationSystem) {
+          iconNewChat.click();
+          return;
+        }
+        void switchConversationSystem(key, { forceFresh: true });
+      };
+      const createSidebarGroupHeader = (
+        key: StandaloneSidebarGroupKey,
+        count: number,
+      ): HTMLDivElement => {
+        const label = t(getStandaloneSidebarGroupLabel(key));
+        const header = doc.createElementNS(HTML_NS, "div") as HTMLDivElement;
+        header.className = "llm-standalone-conv-group";
+        header.dataset.groupKey = key;
+        header.dataset.historySection = key;
+        header.tabIndex = 0;
+        header.setAttribute("role", "button");
+        const collapsed = sidebarCollapsedGroups.has(key);
+        header.setAttribute("aria-expanded", String(!collapsed));
+        if (collapsed) header.dataset.collapsed = "true";
+        header.title = t(
+          collapsed
+            ? "Click to expand, drag to reorder"
+            : "Click to collapse, drag to reorder",
+        );
+        header.addEventListener("click", () => toggleSidebarGroup(key));
+        header.addEventListener("keydown", (event) => {
+          if (event.target !== header) return;
+          if (event.key !== "Enter" && event.key !== " ") return;
+          event.preventDefault();
+          toggleSidebarGroup(key);
+        });
+        const name = doc.createElementNS(HTML_NS, "span") as HTMLSpanElement;
+        name.className = "llm-standalone-conv-group-name";
+        name.textContent = label;
+        const chevron = doc.createElementNS(HTML_NS, "span") as HTMLSpanElement;
+        chevron.className = "llm-standalone-conv-group-chevron";
+        chevron.setAttribute("aria-hidden", "true");
+        const countSpan = doc.createElementNS(
+          HTML_NS,
+          "span",
+        ) as HTMLSpanElement;
+        countSpan.className = "llm-standalone-conv-group-count";
+        countSpan.textContent = String(count);
+        const sortButton = doc.createElementNS(
+          HTML_NS,
+          "button",
+        ) as HTMLButtonElement;
+        sortButton.className = "llm-standalone-conv-group-sort";
+        sortButton.type = "button";
+        sortButton.title = t("Sort");
+        sortButton.setAttribute("aria-label", `${t("Sort")}: ${label}`);
+        sortButton.setAttribute("aria-haspopup", "menu");
+        sortButton.setAttribute("aria-expanded", "false");
+        sortButton.addEventListener("click", (event) => {
+          event.stopPropagation();
+          setSidebarSortMenuOpen(sidebarSortMenuKey !== key, key);
+        });
+        // "+" starts a new chat in this section's mode.
+        const newButton = doc.createElementNS(
+          HTML_NS,
+          "button",
+        ) as HTMLButtonElement;
+        newButton.className = "llm-standalone-conv-group-new";
+        newButton.type = "button";
+        newButton.title = `${t("New chat")}: ${label}`;
+        newButton.setAttribute("aria-label", `${t("New chat")}: ${label}`);
+        newButton.addEventListener("click", (event) => {
+          event.stopPropagation();
+          startSidebarSectionChat(key);
+        });
+        header.setAttribute(
+          "aria-label",
+          `${label} (${count}). ${t("Alt+Up or Alt+Down to reorder")}`,
+        );
+        header.append(name, countSpan, chevron, sortButton, newButton);
+        return header;
+      };
+      installStandaloneSidebarGroupDrag({
+        list: sidebarList,
+        onMove: (key, toIndex) => {
+          const visible = Array.from(
+            sidebarList.querySelectorAll(".llm-standalone-conv-group"),
+          ).map(
+            (el) => (el as HTMLElement).dataset.groupKey,
+          ) as StandaloneSidebarGroupKey[];
+          sidebarGroupOrder = moveStandaloneSidebarGroup(
+            sidebarGroupOrder,
+            key as StandaloneSidebarGroupKey,
+            toIndex,
+            visible,
+          );
+          setStandaloneSidebarGroupOrderPref(sidebarGroupOrder);
+          redrawSidebarSections(key as StandaloneSidebarGroupKey);
+        },
+      });
+
       const renderSidebarItems = (conversations: SidebarConv[]) => {
+        // A redraw (a reload, a fold, "Show older chats") keeps the
+        // reader's place in the list.
+        const scrollTop = sidebarList.scrollTop;
+        renderSidebarItemRows(conversations);
+        sidebarList.scrollTop = scrollTop;
+      };
+      const renderSidebarItemRows = (conversations: SidebarConv[]) => {
+        setSidebarSortMenuOpen(false);
+        lastSidebarConversations = conversations;
         clearSidebarList();
         const visibleConversations =
           collapseDuplicateReusableConversationDrafts({
@@ -1919,6 +3610,8 @@ export function openStandaloneChat(options?: {
           conversations.map((conv) => [conv.conversationKey, conv]),
         );
 
+        if (linkedToReader && standaloneMode === "open") updateContentTitle();
+
         if (visibleConversations.length === 0) {
           const emptyMsg = doc.createElementNS(
             HTML_NS,
@@ -1930,19 +3623,48 @@ export function openStandaloneChat(options?: {
           return;
         }
 
-        const groups = groupHistoryEntriesByDay(visibleConversations, {
-          translate: t,
-        });
-        for (const group of groups) {
-          const dayLabel = doc.createElementNS(
+        const now = Date.now();
+        const sections = groupStandaloneSidebarEntries(
+          visibleConversations,
+          sidebarGroupOrder,
+          currentConversationSystem,
+        );
+        for (const section of sections) {
+          const sectionOptions = getStandaloneSidebarSectionOptions(
+            sidebarSectionOptions,
+            section.key,
+          );
+          // A "Title (A-Z)" section read every chat (the database cannot
+          // sort titles the way the list does) and draws a page of them;
+          // another section read only its page.
+          const sorted = sortStandaloneSidebarEntries(
+            section.items,
+            sectionOptions.sort,
+          );
+          const drawn =
+            sectionOptions.sort === "title"
+              ? sorted.slice(0, sidebarSectionLimit(section.key))
+              : sorted;
+          const remaining =
+            sectionOptions.sort === "title"
+              ? sorted.length - drawn.length
+              : sidebarSectionRemaining.get(section.key) || 0;
+          if (section.key) {
+            sidebarList.appendChild(
+              createSidebarGroupHeader(section.key, drawn.length + remaining),
+            );
+            if (sidebarCollapsedGroups.has(section.key)) continue;
+          }
+          // The section's rows sit in one box, so its guide line can show
+          // while the mouse is over the section.
+          const sectionRowsBox = doc.createElementNS(
             HTML_NS,
             "div",
           ) as HTMLDivElement;
-          dayLabel.className = "llm-standalone-day-label";
-          dayLabel.textContent = group.label;
-          sidebarList.appendChild(dayLabel);
-
-          for (const conv of group.items) {
+          sectionRowsBox.className = "llm-standalone-conv-section-rows";
+          sectionRowsBox.dataset.historySection = section.key;
+          sidebarList.appendChild(sectionRowsBox);
+          for (const conv of drawn) {
             const btn = doc.createElementNS(HTML_NS, "div") as HTMLDivElement;
             btn.className = "llm-standalone-conv-item";
             if (conv.conversationKey === activeConversationKey) {
@@ -1951,6 +3673,8 @@ export function openStandaloneChat(options?: {
             btn.setAttribute("role", "button");
             btn.tabIndex = 0;
             btn.dataset.conversationKey = String(conv.conversationKey);
+            btn.dataset.conversationSystem =
+              conv.conversationSystem || currentConversationSystem;
             if (conv.sessionVersion !== undefined) {
               btn.dataset.sessionVersion = String(conv.sessionVersion);
             }
@@ -1959,6 +3683,9 @@ export function openStandaloneChat(options?: {
               "span",
             ) as HTMLSpanElement;
             titleSpan.className = "llm-standalone-conv-title";
+            if (didConversationTitleJustArrive(conv.conversationKey)) {
+              titleSpan.classList.add("llm-chat-title-arrived");
+            }
             titleSpan.textContent = conv.title || t("Untitled chat");
             const renameBtn = doc.createElementNS(
               HTML_NS,
@@ -1985,19 +3712,169 @@ export function openStandaloneChat(options?: {
                 t("Working"),
               ),
               titleSpan,
-              renameBtn,
-              deleteBtn,
             );
+            const originIcon = createHistoryOriginIcon(
+              doc,
+              {
+                system: conv.conversationSystem || currentConversationSystem,
+                conversationKey: conv.conversationKey,
+                lastActivityAt: conv.lastActivityAt,
+              },
+              t,
+            );
+            if (originIcon) btn.appendChild(originIcon);
+            // The section label names the runtime, so rows carry no tag.
+            if (sectionOptions.showDates) {
+              const time = getStandaloneSidebarEntryTime(
+                conv,
+                sectionOptions.sort,
+              );
+              const dateText = formatStandaloneSidebarShortDate(time, {
+                now,
+                translate: t,
+              });
+              if (dateText) {
+                const dateSpan = doc.createElementNS(
+                  HTML_NS,
+                  "span",
+                ) as HTMLSpanElement;
+                dateSpan.className = "llm-standalone-conv-date";
+                dateSpan.textContent = dateText;
+                dateSpan.title = new Date(time).toLocaleString();
+                btn.appendChild(dateSpan);
+              }
+            }
+            btn.append(renameBtn, deleteBtn);
             btn.title = conv.title || t("Untitled chat");
-            sidebarList.appendChild(btn);
+            if (tearOffIdentityForEntry(conv)) {
+              btn.setAttribute("draggable", "true");
+              installTearOffDragSource(
+                btn,
+                () => tearOffIdentityForEntry(conv),
+                sidebarList,
+              );
+            }
+            sectionRowsBox.appendChild(btn);
+          }
+          if (remaining > 0) {
+            const key = section.key;
+            sectionRowsBox.appendChild(
+              createHistoryShowMoreRow(doc, {
+                remaining,
+                section: key,
+                translate: t,
+                onShowMore: async () => {
+                  sidebarSectionLimits.set(
+                    key,
+                    sidebarSectionLimit(key) + HISTORY_PAGE_SIZE,
+                  );
+                  if (sectionOptions.sort === "title") {
+                    redrawSidebarSections();
+                    return;
+                  }
+                  await renderSidebar();
+                },
+              }),
+            );
           }
         }
       };
 
+      // A follower has no chat list. It only makes sure the chat it shows
+      // has a catalog entry, as the list's render does, once per chat.
+      let followerSeededConversationKey = 0;
+      const seedFollowerConversation = async () => {
+        const key = activeConversationKey;
+        if (key <= 0 || key === followerSeededConversationKey) return;
+        followerSeededConversationKey = key;
+        try {
+          if (standaloneMode === "open") {
+            await ensureActiveConversationCatalogEntry({
+              conversationKey: key,
+              libraryID: getCurrentLibraryScopeID(),
+              kind: "global",
+            });
+          } else if (currentBasePaperItem) {
+            await ensureActiveConversationCatalogEntry({
+              conversationKey: key,
+              libraryID: Number(currentBasePaperItem.libraryID || libraryID),
+              kind: "paper",
+              paperItemID: Number(currentBasePaperItem.id || 0),
+            });
+          }
+        } catch (err) {
+          appLogger.warn("LLM: follower catalog seed failed", err);
+        }
+      };
+
+      // Each runtime section's page of one scope (the library's chats, or a
+      // paper's), in the section's own order, and how many each leaves out.
+      const readSidebarSections = async (scope: {
+        libraryID: number;
+        scope: "global" | "paper";
+        paperItemID?: number;
+      }): Promise<{
+        conversations: SidebarConv[];
+        remaining: Map<StandaloneSidebarGroupKey, number>;
+      }> => {
+        const pageScope = [
+          scope.scope,
+          scope.libraryID,
+          scope.paperItemID || 0,
+        ].join(":");
+        if (pageScope !== sidebarPageScope) {
+          sidebarPageScope = pageScope;
+          sidebarSectionLimits.clear();
+        }
+        const remaining = new Map<StandaloneSidebarGroupKey, number>();
+        const reads = await Promise.all(
+          getStandaloneHistorySystems().map(async (system) => {
+            const key = system as StandaloneSidebarGroupKey;
+            const sort = getStandaloneSidebarSectionOptions(
+              sidebarSectionOptions,
+              key,
+            ).sort;
+            const page = await listUnifiedHistoryEntries({
+              ...scope,
+              systems: [system],
+              activeSystem: currentConversationSystem,
+              limit: sort === "title" ? null : sidebarSectionLimit(key),
+              order: sort === "created" ? "created" : "recent",
+            });
+            const rows =
+              system === currentConversationSystem
+                ? await withActiveHistoryRow(page, {
+                    system,
+                    kind: scope.scope,
+                    conversationKey: activeConversationKey,
+                  })
+                : page.entries;
+            // The open chat, added past the page, is shown: not "more".
+            remaining.set(
+              key,
+              Math.max(0, page.remaining - (rows.length - page.entries.length)),
+            );
+            return rows;
+          }),
+        );
+        return {
+          conversations: reads.flat().map(toSidebarConversation),
+          remaining,
+        };
+      };
+
+      // The newest render owns the list: one whose rows finish loading after a
+      // newer render started (the user switched tab meanwhile) is dropped.
+      let sidebarRenderSeq = 0;
       const renderSidebar = async () => {
         if (cancelled) return;
         // In webchat mode, sidebar is managed by renderWebChatSidebar() — skip local rendering
         if (isInWebChatMode) return;
+        if (!linkedToReader) {
+          await seedFollowerConversation();
+          return;
+        }
+        const mySeq = ++sidebarRenderSeq;
         appLogger.debug(
           "LLM: standalone renderSidebar",
           "mode=" + standaloneMode,
@@ -2015,17 +3892,13 @@ export function openStandaloneChat(options?: {
                 kind: "global",
               });
             }
-            const conversations = (
-              await conversationRepository.listCatalogEntries({
-                system: currentConversationSystem,
-                kind: "global",
-                libraryID: currentLibraryID,
-                limit: 50,
-                includeEmpty: true,
-              })
-            ).map(toSidebarConversation);
-            if (cancelled) return;
-            renderSidebarItems(conversations);
+            const read = await readSidebarSections({
+              libraryID: currentLibraryID,
+              scope: "global",
+            });
+            if (cancelled || mySeq !== sidebarRenderSeq) return;
+            sidebarSectionRemaining = read.remaining;
+            renderSidebarItems(read.conversations);
           } else {
             if (!currentBasePaperItem) {
               appLogger.debug(
@@ -2050,18 +3923,14 @@ export function openStandaloneChat(options?: {
               kind: "paper",
               paperItemID: paperID,
             });
-            const conversations = (
-              await conversationRepository.listCatalogEntries({
-                system: currentConversationSystem,
-                kind: "paper",
-                libraryID: paperLibID,
-                paperItemID: paperID,
-                limit: 50,
-                includeEmpty: true,
-              })
-            ).map(toSidebarConversation);
-            if (cancelled) return;
-            renderSidebarItems(conversations);
+            const read = await readSidebarSections({
+              libraryID: paperLibID,
+              scope: "paper",
+              paperItemID: paperID,
+            });
+            if (cancelled || mySeq !== sidebarRenderSeq) return;
+            sidebarSectionRemaining = read.remaining;
+            renderSidebarItems(read.conversations);
           }
         } catch (err) {
           appLogger.warn("LLM: standalone sidebar render failed", err);
@@ -2136,6 +4005,7 @@ export function openStandaloneChat(options?: {
           (id) => Zotero.Items.get(id) as Zotero.Item | null,
         );
         return {
+          system: entry.conversationSystem || currentConversationSystem,
           kind: isPaper ? "paper" : "global",
           sourceState,
           section: isPaper ? "paper" : "open",
@@ -2161,48 +4031,55 @@ export function openStandaloneChat(options?: {
         };
       };
 
-      const loadAllStandaloneSearchEntries = async (): Promise<
-        ConversationHistoryEntry[]
-      > => {
+      // The chats of the listed runtimes in this library, newest first: the
+      // first `limit` (null: every chat) and how many are left. The Search
+      // history popup and the side panel's History tab read a page; the
+      // Miscellaneous scan reads every chat. Empty chats of other runtimes
+      // are left out.
+      const loadStandaloneSearchPage = async (
+        limit: number | null,
+      ): Promise<HistoryPage<ConversationHistoryEntry>> => {
         const libraryID = getCurrentLibraryScopeID();
-        const limit = 100;
-        let entries: SidebarConv[];
-        if (isClaudeConversationSystem()) {
-          entries = (
-            await loadAllClaudeConversationHistory({ libraryID, limit })
+        const activeSystem = currentConversationSystem;
+        const readLimit = historyPageReadLimit(limit);
+        const countSystemEntries = (system: ConversationSystem) =>
+          limit === null
+            ? Promise.resolve(0)
+            : isRuntimeSystem(system)
+              ? countAllRuntimeConversationHistory(system, {
+                  libraryID,
+                  includeEmpty: system === activeSystem,
+                })
+              : countAllConversationHistory({ libraryID });
+        const loadSystemEntries = async (
+          system: ConversationSystem,
+        ): Promise<SidebarConv[]> => {
+          if (isRuntimeSystem(system)) {
+            const summaries = await loadAllRuntimeConversationHistory(system, {
+              libraryID,
+              limit: readLimit,
+              includeEmpty: system === activeSystem,
+            });
+            return summaries.map((entry) => ({
+              conversationKey: entry.conversationKey,
+              conversationID: entry.conversationID,
+              conversationSystem: system,
+              libraryID,
+              lastActivityAt: entry.lastActivityAt,
+              title: entry.title,
+              userTurnCount: entry.userTurnCount,
+              paperItemID: entry.paperItemID,
+              providerSessionId: entry.providerSessionId,
+              scopedConversationKey: entry.scopedConversationKey,
+              mode: entry.kind === "paper" ? "paper" : "open",
+            }));
+          }
+          return (
+            await loadAllConversationHistory({ libraryID, limit: readLimit })
           ).map((entry) => ({
             conversationKey: entry.conversationKey,
             conversationID: entry.conversationID,
-            libraryID,
-            lastActivityAt: entry.lastActivityAt,
-            title: entry.title,
-            userTurnCount: entry.userTurnCount,
-            paperItemID: entry.paperItemID,
-            providerSessionId: entry.providerSessionId,
-            scopedConversationKey: entry.scopedConversationKey,
-            mode: entry.kind === "paper" ? "paper" : "open",
-          }));
-        } else if (isCodexConversationSystem()) {
-          entries = (
-            await loadAllCodexConversationHistory({ libraryID, limit })
-          ).map((entry) => ({
-            conversationKey: entry.conversationKey,
-            conversationID: entry.conversationID,
-            libraryID,
-            lastActivityAt: entry.lastActivityAt,
-            title: entry.title,
-            userTurnCount: entry.userTurnCount,
-            paperItemID: entry.paperItemID,
-            providerSessionId: entry.providerSessionId,
-            scopedConversationKey: entry.scopedConversationKey,
-            mode: entry.kind === "paper" ? "paper" : "open",
-          }));
-        } else {
-          entries = (
-            await loadAllConversationHistory({ libraryID, limit })
-          ).map((entry) => ({
-            conversationKey: entry.conversationKey,
-            conversationID: entry.conversationID,
+            conversationSystem: "upstream" as const,
             libraryID,
             lastActivityAt: entry.lastActivityAt,
             title: entry.title,
@@ -2211,15 +4088,87 @@ export function openStandaloneChat(options?: {
             paperItemID: entry.paperItemID,
             mode: entry.mode,
           }));
-        }
-        return entries
-          .map(toStandaloneHistoryEntry)
-          .filter(
+        };
+        const perSystem = await Promise.all(
+          getStandaloneHistorySystems().map(async (system) => {
+            try {
+              const [entries, total] = await Promise.all([
+                loadSystemEntries(system),
+                countSystemEntries(system),
+              ]);
+              return { entries, total };
+            } catch (err) {
+              appLogger.warn("LLM: standalone history rows failed", {
+                system,
+                error: err,
+              });
+              return { entries: [] as SidebarConv[], total: 0 };
+            }
+          }),
+        );
+        const sorted = perSystem
+          .flatMap((read) => read.entries)
+          .filter((entry) =>
+            isUnifiedHistoryRowListed(
+              {
+                system: entry.conversationSystem || activeSystem,
+                userTurnCount: entry.userTurnCount,
+              },
+              activeSystem,
+            ),
+          )
+          .sort((a, b) => {
+            if (b.lastActivityAt !== a.lastActivityAt) {
+              return b.lastActivityAt - a.lastActivityAt;
+            }
+            return b.conversationKey - a.conversationKey;
+          })
+          .map(toStandaloneHistoryEntry);
+        const page = takeHistoryPage(
+          sorted,
+          limit,
+          perSystem.reduce((sum, read) => sum + read.total, 0),
+        );
+        return {
+          entries: page.entries.filter(
             (entry) =>
               !pendingDeletionStore.isConversationPendingDeletion(
                 entry.conversationKey,
               ),
-          );
+          ),
+          remaining: page.remaining,
+        };
+      };
+
+      // Every chat of the listed runtimes in this library, however many.
+      const loadAllStandaloneSearchEntries = async (): Promise<
+        ConversationHistoryEntry[]
+      > => (await loadStandaloneSearchPage(null)).entries;
+
+      // One chat of this library by its key, as the history list would show
+      // it, however old it is; null for a chat the list would leave out,
+      // such as one with no saved turn.
+      const loadStandaloneHistoryEntry = async (
+        conversationKey: number,
+      ): Promise<ConversationHistoryEntry | null> => {
+        const target = classifyConversationKey(conversationKey);
+        if (!target) return null;
+        const summary = await conversationRepository.getCatalogEntry({
+          system: target.system,
+          kind: target.kind,
+          conversationKey,
+        });
+        if (
+          !summary ||
+          summary.webchatSession === true ||
+          summary.libraryID !== getCurrentLibraryScopeID() ||
+          !getStandaloneHistorySystems().includes(summary.system) ||
+          !(Number(summary.userTurnCount) > 0) ||
+          pendingDeletionStore.isConversationPendingDeletion(conversationKey)
+        ) {
+          return null;
+        }
+        return toStandaloneHistoryEntry(toSidebarConversation(summary));
       };
 
       const loadStandaloneSearchDocument = async (
@@ -2228,10 +4177,9 @@ export function openStandaloneChat(options?: {
         const fingerprint = createHistorySearchDocumentFingerprint(entry);
         const cached = searchDocCache.get(entry.conversationKey);
         if (cached?.fingerprint === fingerprint) return cached.document;
-        const messages = await conversationRepository.loadMessages({
-          system: currentConversationSystem,
+        const messages = await conversationRepository.loadMessageTexts({
+          system: entry.system,
           conversationKey: entry.conversationKey,
-          limit: 200,
         });
         const document = createHistorySearchDocument(entry, messages);
         searchDocCache.set(entry.conversationKey, { fingerprint, document });
@@ -2264,9 +4212,75 @@ export function openStandaloneChat(options?: {
         }
       };
 
+      // One window per chat: in a torn-off window, picking a chat another
+      // torn-off window shows brings that window forward, and this one stays
+      // as it is. True when it did.
+      const bringForwardOtherTornWindow = (
+        conversationKey: number,
+      ): boolean => {
+        if (linkedToReader) return false;
+        const holder = findTornWindowForConversation(conversationKey);
+        if (!holder || holder === newWin) return false;
+        bringChatWindowForward(holder);
+        return true;
+      };
+
+      // A history row, or a follower's chat (see showFollowerChat): the
+      // fields a switch reads. selectInZotero: false leaves showing the
+      // paper in Zotero to the caller.
       const selectStandaloneSearchEntry = async (
-        entry: ConversationHistoryEntry,
+        entry: Pick<
+          ConversationHistoryEntry,
+          | "system"
+          | "kind"
+          | "sourceState"
+          | "conversationKey"
+          | "libraryID"
+          | "paperItemID"
+          | "sessionVersion"
+        >,
+        options?: { selectInZotero?: boolean },
       ): Promise<boolean> => {
+        // This window did not switch (the side panel keeps its tab).
+        if (bringForwardOtherTornWindow(entry.conversationKey)) return false;
+        // A row of another runtime opens in that runtime: the window adopts
+        // it (leaving WebChat first) right before it mounts the row's chat.
+        // The sidebar's runtime stays as it is.
+        const targetSystem = entry.system;
+        if (
+          targetSystem !== currentConversationSystem &&
+          !getStandaloneHistorySystems().includes(targetSystem)
+        ) {
+          return false;
+        }
+        // The open claims its sequence number once every refusal check has
+        // passed, before its first await, so a refused click never cancels an
+        // earlier open and a later click always wins over this one. A
+        // follower claims the chat in the registry then too, so an open of
+        // the chat elsewhere meanwhile finds this window (one window per
+        // chat); an open that fails gives the claim back, unless a later
+        // open has made its own.
+        let openSeq = 0;
+        const claimOpen = () => {
+          openSeq = ++standaloneHistoryOpenSeq;
+          if (!linkedToReader) {
+            setTornWindowConversation(newWin, entry.conversationKey);
+          }
+        };
+        const releaseClaim = () => {
+          if (!linkedToReader && openSeq === standaloneHistoryOpenSeq) {
+            setTornWindowConversation(newWin, activeConversationKey);
+          }
+        };
+        const isNewestOpen = () =>
+          openSeq === standaloneHistoryOpenSeq && !cancelled && !newWin.closed;
+        const adoptTargetRuntime = async (): Promise<boolean> => {
+          if (!isNewestOpen()) return false;
+          // Read at this moment: an earlier open may have moved the window.
+          if (targetSystem === currentConversationSystem) return true;
+          const adopted = await adoptStandaloneRuntime(targetSystem);
+          return adopted && isNewestOpen();
+        };
         try {
           if (entry.kind === "paper") {
             if (isOrphanHistoryEntry(entry)) {
@@ -2319,21 +4333,31 @@ export function openStandaloneChat(options?: {
               conversationKey: entry.conversationKey,
               paperItem,
               sessionVersion: sv,
+              system: targetSystem,
             });
             if (!portalItem) return false;
             const targetModeSnapshot = primeHistoryNavigationMode({
-              system: currentConversationSystem,
+              system: targetSystem,
               libraryID:
                 Number(entry.libraryID || 0) ||
                 Number(paperItem.libraryID || 0) ||
                 getCurrentLibraryScopeID(),
+              surface: windowSurface,
               mode: "paper",
               conversationKey: entry.conversationKey,
               paperItemID: paperItem.id,
             });
             let mounted = false;
+            claimOpen();
             try {
-              if (navigationDecision === "select-target-paper") {
+              // The standalone window shows the row's paper in Zotero too and
+              // follows it there; a torn-off window only makes it its own
+              // paper and leaves Zotero as it is.
+              if (
+                linkedToReader &&
+                options?.selectInZotero !== false &&
+                navigationDecision === "select-target-paper"
+              ) {
                 const selected = await maybeSelectStandaloneHistoryPaperItem(
                   navigationDecision,
                   paperItem,
@@ -2351,41 +4375,50 @@ export function openStandaloneChat(options?: {
                   }
                   return false;
                 }
+                if (!isNewestOpen()) return false;
               }
+              if (!(await adoptTargetRuntime())) return false;
               standaloneMode = "paper";
               currentPaperItem = paperItem;
               currentBasePaperItem = paperItem;
               currentRawContextItem = paperItem;
-              paperTab.classList.add("active");
-              openTab.classList.remove("active");
-              syncPaperTabLabel();
-              mountChatPanel(portalItem, paperItem);
+              syncModeTabs();
+              await showStandaloneConversation(portalItem, paperItem);
               mounted = true;
             } finally {
-              if (!mounted) targetModeSnapshot.restore();
+              if (!mounted) {
+                targetModeSnapshot.restore();
+                releaseClaim();
+              }
             }
           } else {
             const portalItem = buildStandalonePortalItem({
               mode: "open",
               conversationKey: entry.conversationKey,
+              system: targetSystem,
             });
             if (!portalItem) return false;
             const targetModeSnapshot = primeHistoryNavigationMode({
-              system: currentConversationSystem,
+              system: targetSystem,
               libraryID:
                 Number(entry.libraryID || 0) || getCurrentLibraryScopeID(),
+              surface: windowSurface,
               mode: "global",
               conversationKey: entry.conversationKey,
             });
             let mounted = false;
+            claimOpen();
             try {
+              if (!(await adoptTargetRuntime())) return false;
               standaloneMode = "open";
-              paperTab.classList.remove("active");
-              openTab.classList.add("active");
-              mountChatPanel(portalItem);
+              syncModeTabs();
+              await showStandaloneConversation(portalItem);
               mounted = true;
             } finally {
-              if (!mounted) targetModeSnapshot.restore();
+              if (!mounted) {
+                targetModeSnapshot.restore();
+                releaseClaim();
+              }
             }
           }
           return true;
@@ -2395,32 +4428,156 @@ export function openStandaloneChat(options?: {
         }
       };
 
-      const searchPopupController = createHistorySearchPopupController({
-        parent: root,
+      // The list sources the Search history popup and the side panel's
+      // History list share.
+      const standaloneHistoryListSources = {
+        showRuntimeLabel: true,
         loadEntries: loadAllStandaloneSearchEntries,
+        loadPage: (limit: number) => loadStandaloneSearchPage(limit),
         loadDocument: loadStandaloneSearchDocument,
-        onSelect: selectStandaloneSearchEntry,
+        translate: t,
+        log: (...args: unknown[]) =>
+          appLogger.warn("LLM: standalone history list", args),
+        resolveLabel: (entry: ConversationHistoryEntry) =>
+          isOrphanHistoryEntry(entry)
+            ? t("Orphan")
+            : entry.kind === "paper"
+              ? resolvePaperLabel(entry.paperItemID)
+              : t("Library chat"),
+        resolveScopeLabel: (entry: ConversationHistoryEntry) =>
+          entry.kind === "paper"
+            ? resolvePaperSearchScopeLabel(entry.paperItemID, entry.sourceState)
+            : t("Library chat"),
+      };
+
+      const searchPopupController = createHistorySearchPopupController({
+        ...standaloneHistoryListSources,
+        parent: root,
+        // Another window taking the chat also answers the pick: the popup
+        // closes.
+        onSelect: (entry) =>
+          bringForwardOtherTornWindow(entry.conversationKey) ||
+          selectStandaloneSearchEntry(entry),
         onDelete: async (entry) => {
           await queueStandaloneHistoryDeletion(
             toStandaloneDeletionEntry(entry),
           );
         },
-        translate: t,
-        log: (...args) => appLogger.warn("LLM: standalone search popup", args),
-        resolveLabel: (entry) =>
-          isOrphanHistoryEntry(entry)
-            ? t("Orphan")
-            : t(entry.kind === "paper" ? "Paper" : "Library"),
-        resolveScopeLabel: (entry) =>
-          entry.kind === "paper"
-            ? resolvePaperSearchScopeLabel(entry.paperItemID, entry.sourceState)
-            : t("Library"),
       });
 
+      const resolveStandaloneHistoryEntryPaper = (
+        entry: ConversationHistoryEntry,
+      ): Zotero.Item | null =>
+        entry.kind === "paper" && !isOrphanHistoryEntry(entry)
+          ? resolveHistoryEntryPaperBaseItem(
+              entry,
+              (id) => Zotero.Items.get(id) as Zotero.Item | null,
+            )
+          : null;
+
+      const readPixelStyleVariable = (name: string): number => {
+        const value = Number.parseFloat(
+          lowerArea.style.getPropertyValue(name) || "",
+        );
+        return Number.isFinite(value) && value > 0 ? value : 0;
+      };
+
+      // Third column: History (read-only past chats) and a temporary side
+      // chat that follows the main chat's paper or library. A torn-off
+      // window's is read only: no side chats, and "Open as main chat" loads
+      // the chat into this window (or brings forward the window holding it).
+      standaloneSidePanel = createStandaloneSidePanel({
+        win: newWin,
+        lowerArea,
+        mainBody: contentArea,
+        toggleHost: followerActions || tabRowTrailing,
+        readOnly: !linkedToReader,
+        getMainContext: () => ({
+          mode: standaloneMode,
+          conversationKey: activeConversationKey,
+          basePaperItem:
+            standaloneMode === "paper" ? currentBasePaperItem : null,
+          libraryID: getCurrentLibraryScopeID(),
+          conversationSystem: currentConversationSystem,
+        }),
+        historyList: standaloneHistoryListSources,
+        loadHistoryEntry: loadStandaloneHistoryEntry,
+        buildHistoryEntryItem: (entry) => {
+          if (entry.kind !== "paper") {
+            return buildStandalonePortalItem({
+              mode: "open",
+              conversationKey: entry.conversationKey,
+              system: entry.system,
+            });
+          }
+          const paperItem = resolveStandaloneHistoryEntryPaper(entry);
+          if (!paperItem) return null;
+          const sessionVersion = Number(entry.sessionVersion || 0);
+          return buildStandalonePortalItem({
+            mode: "paper",
+            conversationKey: entry.conversationKey,
+            paperItem,
+            sessionVersion: sessionVersion > 0 ? sessionVersion : 1,
+            system: entry.system,
+          });
+        },
+        resolveHistoryEntryPaper: resolveStandaloneHistoryEntryPaper,
+        openAsMainChat: selectStandaloneSearchEntry,
+        minWindowWidth,
+        getReservedLeftWidth: () =>
+          !linkedToReader || sidebar.dataset.sidebarState === "collapsed"
+            ? 0
+            : readPixelStyleVariable("--llm-standalone-sidebar-panel-width") +
+              STANDALONE_SIDEBAR_SEPARATOR_LAYOUT_WIDTH_PX,
+        onLayoutChanged: () => {
+          applyAutoSidebarStateForCurrentWidth();
+          standaloneSidebarResize.relayout();
+          standaloneSidePanel?.relayout();
+        },
+        // Every paper keeps its tabs until the window closes; a paper that
+        // is gone (deleted) gives them up.
+        shouldKeepWorkspace: (key) => {
+          const paperID = resolveSidePanelWorkspacePaperID(key);
+          return paperID > 0 ? Boolean(Zotero.Items.get(paperID)) : true;
+        },
+      });
+      disposeStandaloneSidePanel = () => {
+        standaloneSidePanel?.dispose();
+        standaloneSidePanel = null;
+      };
+
       iconSearch.addEventListener("click", () => {
-        iconSearch.focus({ preventScroll: true });
         searchPopupController.toggle();
       });
+      // A follower's History lists every chat, under its own button; the
+      // side panel toggle comes first in the top row, then Open in main
+      // window.
+      if (iconFollowerHistory) {
+        const historyButton = iconFollowerHistory;
+        historyButton.addEventListener("click", () => {
+          searchPopupController.toggle({ anchor: historyButton });
+        });
+      }
+      if (iconFollowerOpenMain) {
+        const openMainButton = iconFollowerOpenMain;
+        followerActions?.append(openMainButton);
+        followerActions?.append(moreButton);
+        // The chat moves to the standalone window (opened if closed), and
+        // this window closes once that window shows it; otherwise it stays.
+        openMainButton.addEventListener("click", () => {
+          const identity = shownChatIdentity();
+          if (!identity || openMainButton.disabled) return;
+          openMainButton.disabled = true;
+          void openConversationInLeader(identity).then((shown) => {
+            if (cancelled || newWin.closed) return;
+            if (shown) {
+              newWin.close();
+              return;
+            }
+            openMainButton.disabled = false;
+          });
+        });
+      }
 
       // ----------------------------------------------------------------
       // Skills popup — open/close/render/interactions
@@ -2546,8 +4703,8 @@ export function openStandaloneChat(options?: {
             // a stronger amber cue so the user notices they should restore.
             if (entry.source === "customized") {
               item.style.borderColor = entry.managedBlockOutdated
-                ? "var(--llm-amber11)"
-                : "var(--llm-indigo9)";
+                ? "#d97706"
+                : "var(--color-accent, #2563eb)";
             }
 
             const icon = doc.createElementNS(
@@ -2566,7 +4723,10 @@ export function openStandaloneChat(options?: {
             item.append(icon, label);
 
             // Tooltip summarizes source + available actions
-            const tooltipLines = [entry.description || entry.filename, ""];
+            const tooltipLines = [
+              t(entry.description || "") || entry.filename,
+              "",
+            ];
             if (entry.source === "system") {
               tooltipLines.push(`Shipped built-in (v${entry.version ?? 0})`);
             } else if (entry.source === "customized") {
@@ -2678,14 +4838,39 @@ export function openStandaloneChat(options?: {
         if (e.target === skillOverlay) closeSkillPopup();
       });
 
-      // Escape key — attached at document level so it works regardless of focus
-      doc.addEventListener("keydown", (e: Event) => {
-        if (skillOverlay.style.display === "none") return;
-        if ((e as KeyboardEvent).key === "Escape") {
-          e.preventDefault();
+      // Escape closes this window's own menus and pop-ups, one per press. It
+      // is taken on the document, before the chat acts on it, so it works
+      // wherever the keyboard is.
+      const closeInnermostWindowLayer = (): boolean => {
+        if (skillCtxMenu.style.display !== "none") {
+          skillCtxMenu.style.display = "none";
+        } else if (convCtxMenu.style.display !== "none") {
+          hideConvCtxMenu();
+        } else if (!sidebarView.historySortMenu.hidden) {
+          const key = sidebarSortMenuKey;
+          setSidebarSortMenuOpen(false);
+          sidebarSortButtonFor(key)?.focus();
+        } else if (exportPopup.style.display !== "none") {
+          exportPopup.style.display = "none";
+        } else if (skillOverlay.style.display !== "none") {
           closeSkillPopup();
+        } else {
+          return false;
         }
-      });
+        return true;
+      };
+      doc.addEventListener(
+        "keydown",
+        (e: KeyboardEvent) => {
+          if (e.key !== "Escape" || e.defaultPrevented) return;
+          // A dialog over the pop-up closes first.
+          if (doc.querySelector(".llm-modal-overlay")) return;
+          if (!closeInnermostWindowLayer()) return;
+          e.preventDefault();
+          e.stopPropagation();
+        },
+        true,
+      );
 
       // Context menu: Show in file system
       skillCtxShowInFs.addEventListener("click", async () => {
@@ -2802,7 +4987,11 @@ export function openStandaloneChat(options?: {
       doc.addEventListener("mousedown", (e: Event) => {
         const target = e.target as HTMLElement;
         if (exportPopup.style.display !== "none") {
-          if (!exportPopup.contains(target) && !iconExport.contains(target)) {
+          if (
+            !exportPopup.contains(target) &&
+            !iconExport.contains(target) &&
+            !headerMenuAnchor.contains(target)
+          ) {
             exportPopup.style.display = "none";
           }
         }
@@ -2868,6 +5057,22 @@ export function openStandaloneChat(options?: {
         ) {
           return;
         }
+        // Like the panel, refuse before the dialog opens, with the panel's
+        // messages; the commit re-checks both after the user confirms.
+        if (isOrphanHistoryEntry(toStandaloneHistoryEntry(entry))) {
+          setStandaloneHistoryStatus(
+            t("This chat's source item was deleted"),
+            "warning",
+          );
+          return;
+        }
+        if (isRequestPending(target.conversationKey)) {
+          setStandaloneHistoryStatus(
+            t("History is unavailable while generating"),
+            "ready",
+          );
+          return;
+        }
         const currentTitle = normalizeHistoryTitle(entry.title || "");
         const rawTitle = await showConversationRenameDialog(doc, {
           title: t("Rename chat"),
@@ -2882,46 +5087,25 @@ export function openStandaloneChat(options?: {
           return;
         }
         try {
-          let currentEntry = standaloneSidebarEntriesByKey.get(
-            target.conversationKey,
-          );
-          if (
-            !canCommitConversationRename({
-              target,
-              current: currentEntry
-                ? getStandaloneRenameIdentity(currentEntry)
-                : null,
-              pendingDelete: pendingDeletionStore.isConversationPendingDeletion(
-                target.conversationKey,
-              ),
-            })
-          ) {
-            return;
-          }
-          const summary = await conversationRepository.getCatalogEntry(target);
-          currentEntry = standaloneSidebarEntriesByKey.get(
-            target.conversationKey,
-          );
-          if (
-            !summary ||
-            summary.kind !== target.kind ||
-            !canCommitConversationRename({
-              target,
-              current: currentEntry
-                ? getStandaloneRenameIdentity(currentEntry)
-                : null,
-              pendingDelete: pendingDeletionStore.isConversationPendingDeletion(
-                target.conversationKey,
-              ),
-            })
-          ) {
-            return;
-          }
-          await conversationRepository.setCatalogTitle({
-            ...target,
-            expectedGeneration: renameGeneration,
+          const renamed = await commitConversationRename({
+            target,
             title,
+            expectedGeneration: renameGeneration,
+            findCurrentEntry: () =>
+              standaloneSidebarEntriesByKey.get(target.conversationKey),
+            toIdentity: getStandaloneRenameIdentity,
+            // The panel's guards, each read from the window's own state. A
+            // sidebar row has no pending-delete flag of its own; the commit
+            // checks the pending-deletion store for every surface.
+            isOrphan: (currentEntry) =>
+              isOrphanHistoryEntry(toStandaloneHistoryEntry(currentEntry)),
+            isRequestPending: (conversationKey) =>
+              isRequestPending(conversationKey),
+            // The window does not hand its sidebar to another owner, so it
+            // stays current until it closes.
+            isStillCurrent: () => !cancelled,
           });
+          if (!renamed) return;
           searchDocCache.delete(target.conversationKey);
           if (cancelled) return;
           await renderSidebar();
@@ -2980,34 +5164,24 @@ export function openStandaloneChat(options?: {
         const entryMode =
           entry.mode || (entry.kind === "global" ? "open" : "paper");
         standaloneMode = entryMode === "open" ? "open" : "paper";
-        paperTab.classList.toggle("active", standaloneMode === "paper");
-        openTab.classList.toggle("active", standaloneMode === "open");
+        syncModeTabs();
         activeConversationKey = key;
         if (standaloneMode === "open") {
           const currentLibraryID = Number(
             entry.libraryID || getCurrentLibraryScopeID(),
           );
-          if (isClaudeConversationSystem()) {
-            activeClaudeGlobalConversationByLibrary.set(
-              buildClaudeLibraryStateKey(currentLibraryID),
-              key,
-            );
-          } else if (isCodexConversationSystem()) {
-            activeCodexGlobalConversationByLibrary.set(
-              buildCodexLibraryStateKey(currentLibraryID),
-              key,
-            );
-            setLastUsedCodexGlobalConversationKey(currentLibraryID, key);
-          } else {
-            activeGlobalConversationByLibrary.set(currentLibraryID, key);
-            setLastUsedUpstreamGlobalConversationKey(currentLibraryID, key);
-          }
+          rememberStandaloneGlobalConversation(
+            currentConversationSystem,
+            currentLibraryID,
+            key,
+            windowSurface,
+          );
           const newItem = buildStandalonePortalItem({
             mode: "open",
             conversationKey: key,
           });
           if (!newItem) return false;
-          mountChatPanel(newItem);
+          await showStandaloneConversation(newItem);
           return true;
         }
         if (!currentBasePaperItem) return false;
@@ -3019,7 +5193,7 @@ export function openStandaloneChat(options?: {
         });
         currentPaperItem = currentBasePaperItem;
         if (!newItem) return false;
-        mountChatPanel(newItem);
+        await showStandaloneConversation(newItem);
         return true;
       };
 
@@ -3094,22 +5268,9 @@ export function openStandaloneChat(options?: {
       ): Promise<void> => {
         if (event.entry.kind !== "conversation") return;
         const entry = event.entry;
-        // The store drops the entry before it notifies, so this tombstone is
-        // the only thing keeping renderSidebar from re-seeding the dead key.
-        // Only a REAL deletion tombstones the key; a dropped intent leaves the
-        // conversation alive and it must stay seedable.
-        if (
-          (event.type === "completed" || event.type === "finalized") &&
-          !event.dropped &&
-          entry.instanceID
-        ) {
-          markConversationInstanceRecentlyDeleted(
-            entry.conversationKey,
-            entry.instanceID,
-            Date.now(),
-            entry.identityDigest,
-          );
-        }
+        // The standalone window tombstones when its serialized handler reaches
+        // this event, before renderSidebar can re-seed the dead key.
+        markCommittedConversationDeletionTombstone(event);
         const registered =
           activeConversationKey > 0
             ? await getRegisteredConversationScope(activeConversationKey)
@@ -3128,7 +5289,15 @@ export function openStandaloneChat(options?: {
               : null,
           surrendered: standaloneSurrenderedDeletions.has(entry.id),
           dropped: Boolean(event.dropped),
+          holdsOneChat: !linkedToReader,
         });
+        if (action.type === "close") {
+          // A follower holds one chat: it keeps it, with its panel's Undo,
+          // while Undo is possible, and closes once the deletion is final. It
+          // never falls back to another chat (which another window may hold).
+          newWin.close();
+          return;
+        }
         if (action.type === "leave") {
           const surfaceEntry = toStandaloneDeletionSurfaceEntry(entry);
           const left =
@@ -3169,6 +5338,7 @@ export function openStandaloneChat(options?: {
             void enqueueStandaloneConversationDeletionEvent(() =>
               handleStandaloneConversationDeletionEvent(event),
             );
+            standaloneSidePanel?.onConversationDeletionChanged();
             return;
           }
           scheduleStandaloneSidebarRender();
@@ -3199,7 +5369,7 @@ export function openStandaloneChat(options?: {
         conversationID: entry.conversationID,
         conversationKey: entry.conversationKey,
         kind: entry.kind,
-        conversationSystem: currentConversationSystem,
+        conversationSystem: entry.system,
         libraryID: entry.libraryID || getCurrentLibraryScopeID(),
         lastActivityAt: entry.lastActivityAt,
         title: entry.title,
@@ -3251,7 +5421,23 @@ export function openStandaloneChat(options?: {
         }
       };
 
+      // Like the panel, never delete a conversation that is generating:
+      // queueing the deletion fences the send's writes, so an Undo would
+      // restore the chat with an answer that streamed but was never saved.
+      const rejectStandaloneDeletionWhileGenerating = (
+        conversationKey: number,
+      ): boolean => {
+        if (!isRequestPending(conversationKey)) return false;
+        setStandaloneHistoryStatus(
+          t("Cannot delete while generating"),
+          "ready",
+        );
+        return true;
+      };
+
       const queueStandaloneHistoryDeletion = async (rawEntry: SidebarConv) => {
+        const rawKey = Number(rawEntry.conversationKey || 0);
+        if (rawKey && rejectStandaloneDeletionWhileGenerating(rawKey)) return;
         const entry = await hydrateStandaloneHistoryDeletionEntry(rawEntry);
         const key = Number(entry.conversationKey || 0);
         if (!key) return;
@@ -3271,39 +5457,35 @@ export function openStandaloneChat(options?: {
           // Persist the write-ahead intent before moving an active window.
           // The queued event performs the move after the row is durable, so a
           // crash cannot strand the user in a new chat without an obligation.
-          // Same identity witness the panel path captures: without it the
-          // durable intent is retained and later moved to identity quarantine.
-          const identityWitness =
-            await conversationRepository.getCatalogIdentityWitness({
-              system: deletionConversationSystem,
-              kind: conversationKind,
+          // The pending-deletion check above runs before the witness read;
+          // the final check refuses a send that started in the meantime.
+          const queueResult = await queueWitnessedConversationDeletion({
+            intent: {
+              conversationKind,
+              conversationID: entry.conversationID,
               conversationKey: key,
-            });
-          const queued = await pendingDeletionStore.queueConversationDeletion({
-            conversationKind,
-            instanceID: identityWitness?.instanceID || "",
-            conversationID:
-              identityWitness?.conversationID || entry.conversationID,
-            catalogCreatedAt: identityWitness?.catalogCreatedAt || 0,
-            conversationKey: key,
-            libraryID:
-              Number(entry.libraryID || 0) ||
-              (entry.kind === "paper"
-                ? getCurrentPaperLibraryID()
-                : getCurrentLibraryScopeID()),
-            system: deletionConversationSystem,
-            paperItemID: entry.paperItemID,
-            providerSessionId: entry.providerSessionId || undefined,
-            title: entry.title || "",
-            wasActive: isActive,
+              libraryID:
+                Number(entry.libraryID || 0) ||
+                (entry.kind === "paper"
+                  ? getCurrentPaperLibraryID()
+                  : getCurrentLibraryScopeID()),
+              system: deletionConversationSystem,
+              paperItemID: entry.paperItemID,
+              providerSessionId: entry.providerSessionId || undefined,
+              title: entry.title || "",
+              wasActive: isActive,
+            },
+            finalCheck: () => !rejectStandaloneDeletionWhileGenerating(key),
           });
-          if (!queued) {
+          if (queueResult.status === "refused") return;
+          if (queueResult.status === "failed") {
             setStandaloneHistoryStatus(
               t("Failed to queue deletion. Check logs."),
               "error",
             );
             return;
           }
+          const queued = queueResult.entry;
           if (isActive) {
             // We already stepped off this chat above; remember where we came
             // from so an undo or an abandoned deletion can put the user back.
@@ -3381,53 +5563,61 @@ export function openStandaloneChat(options?: {
           return;
         const key = Number(target.dataset.conversationKey);
         if (!key || key === activeConversationKey) return;
+        const openSeq = ++standaloneHistoryOpenSeq;
+        const rowSystem =
+          standaloneSidebarEntriesByKey.get(key)?.conversationSystem ||
+          currentConversationSystem;
 
-        activeConversationKey = key;
+        const openRow = () => {
+          activeConversationKey = key;
+          markStandaloneSidebarActiveRow(key);
 
-        // Update active class
-        const conversationItems = Array.from(
-          sidebarList.querySelectorAll(".llm-standalone-conv-item"),
-        ) as HTMLElement[];
-        for (const el of conversationItems) {
-          el.classList.remove("active");
-        }
-        target.classList.add("active");
-
-        if (standaloneMode === "open") {
-          const currentLibraryID = getCurrentLibraryScopeID();
-          if (isClaudeConversationSystem()) {
-            activeClaudeGlobalConversationByLibrary.set(
-              buildClaudeLibraryStateKey(currentLibraryID),
+          if (standaloneMode === "open") {
+            const currentLibraryID = getCurrentLibraryScopeID();
+            rememberStandaloneGlobalConversation(
+              currentConversationSystem,
+              currentLibraryID,
               key,
+              windowSurface,
             );
-          } else if (isCodexConversationSystem()) {
-            activeCodexGlobalConversationByLibrary.set(
-              buildCodexLibraryStateKey(currentLibraryID),
-              key,
-            );
-            setLastUsedCodexGlobalConversationKey(currentLibraryID, key);
-          } else {
-            activeGlobalConversationByLibrary.set(currentLibraryID, key);
-            setLastUsedUpstreamGlobalConversationKey(currentLibraryID, key);
-          }
-          const newItem = buildStandalonePortalItem({
-            mode: "open",
-            conversationKey: key,
-          });
-          if (newItem) mountChatPanel(newItem);
-        } else {
-          if (currentBasePaperItem) {
-            const sessionVersion = Number(target.dataset.sessionVersion || "0");
             const newItem = buildStandalonePortalItem({
-              mode: "paper",
+              mode: "open",
               conversationKey: key,
-              paperItem: currentBasePaperItem,
-              sessionVersion,
             });
-            currentPaperItem = currentBasePaperItem;
-            if (newItem) mountChatPanel(newItem);
+            if (newItem) void showStandaloneConversation(newItem);
+          } else {
+            if (currentBasePaperItem) {
+              const sessionVersion = Number(
+                target.dataset.sessionVersion || "0",
+              );
+              const newItem = buildStandalonePortalItem({
+                mode: "paper",
+                conversationKey: key,
+                paperItem: currentBasePaperItem,
+                sessionVersion,
+              });
+              currentPaperItem = currentBasePaperItem;
+              if (newItem) void showStandaloneConversation(newItem);
+            }
           }
+        };
+
+        if (rowSystem === currentConversationSystem) {
+          openRow();
+          return;
         }
+        // A row of another runtime: the window adopts that runtime first.
+        void adoptStandaloneRuntime(rowSystem).then((adopted) => {
+          if (
+            !adopted ||
+            openSeq !== standaloneHistoryOpenSeq ||
+            cancelled ||
+            newWin.closed
+          ) {
+            return;
+          }
+          openRow();
+        });
       });
 
       sidebarList.addEventListener("keydown", (e: Event) => {
@@ -3522,42 +5712,23 @@ export function openStandaloneChat(options?: {
         });
       };
 
-      const mountStandaloneOpenConversation = (
+      const mountStandaloneOpenConversation = async (
         conversationKey: number,
-      ): boolean => {
+      ): Promise<boolean> => {
         const normalizedKey = Number.isFinite(conversationKey)
           ? Math.floor(conversationKey)
           : 0;
         if (normalizedKey <= 0 || cancelled) return false;
         standaloneMode = "open";
-        paperTab.classList.remove("active");
-        openTab.classList.add("active");
+        syncModeTabs();
         activeConversationKey = normalizedKey;
         const currentLibraryID = getCurrentLibraryScopeID();
-        if (isClaudeConversationSystem()) {
-          activeClaudeGlobalConversationByLibrary.set(
-            buildClaudeLibraryStateKey(currentLibraryID),
-            normalizedKey,
-          );
-        } else if (isCodexConversationSystem()) {
-          activeCodexGlobalConversationByLibrary.set(
-            buildCodexLibraryStateKey(currentLibraryID),
-            normalizedKey,
-          );
-          setLastUsedCodexGlobalConversationKey(
-            currentLibraryID,
-            normalizedKey,
-          );
-        } else {
-          activeGlobalConversationByLibrary.set(
-            currentLibraryID,
-            normalizedKey,
-          );
-          setLastUsedUpstreamGlobalConversationKey(
-            currentLibraryID,
-            normalizedKey,
-          );
-        }
+        rememberStandaloneGlobalConversation(
+          currentConversationSystem,
+          currentLibraryID,
+          normalizedKey,
+          windowSurface,
+        );
         const nextItem = buildStandalonePortalItem({
           mode: "open",
           conversationKey: normalizedKey,
@@ -3565,8 +5736,8 @@ export function openStandaloneChat(options?: {
         if (!nextItem) {
           return false;
         }
-        mountChatPanel(nextItem);
         scheduleStandaloneSidebarRender();
+        await showStandaloneConversation(nextItem);
         return true;
       };
 
@@ -3585,7 +5756,7 @@ export function openStandaloneChat(options?: {
           }
           if (cancelled) return false;
           await touchStandaloneEmptyDraftActivity(conversationKey, "global");
-          return mountStandaloneOpenConversation(conversationKey);
+          return await mountStandaloneOpenConversation(conversationKey);
         };
 
       const restoreStandaloneOpenConversation = async (
@@ -3599,6 +5770,7 @@ export function openStandaloneChat(options?: {
             ? resolveRememberedGlobalPanelItem(
                 getCurrentLibraryScopeID(),
                 currentConversationSystem,
+                windowSurface,
               )
             : null;
         const conversationKey = rememberedItem
@@ -3607,7 +5779,7 @@ export function openStandaloneChat(options?: {
         if (!conversationKey || cancelled) {
           return false;
         }
-        return mountStandaloneOpenConversation(conversationKey);
+        return await mountStandaloneOpenConversation(conversationKey);
       };
 
       // Icon strip handlers — new chat
@@ -3631,30 +5803,18 @@ export function openStandaloneChat(options?: {
             if (!newKey || cancelled) return;
             await touchStandaloneEmptyDraftActivity(newKey, "global");
             activeConversationKey = newKey;
-            if (isClaudeConversationSystem()) {
-              activeClaudeGlobalConversationByLibrary.set(
-                buildClaudeLibraryStateKey(currentLibraryID),
-                newKey,
-              );
-            } else if (isCodexConversationSystem()) {
-              activeCodexGlobalConversationByLibrary.set(
-                buildCodexLibraryStateKey(currentLibraryID),
-                newKey,
-              );
-              setLastUsedCodexGlobalConversationKey(currentLibraryID, newKey);
-            } else {
-              activeGlobalConversationByLibrary.set(currentLibraryID, newKey);
-              setLastUsedUpstreamGlobalConversationKey(
-                currentLibraryID,
-                newKey,
-              );
-            }
+            rememberStandaloneGlobalConversation(
+              currentConversationSystem,
+              currentLibraryID,
+              newKey,
+              windowSurface,
+            );
             const newItem = buildStandalonePortalItem({
               mode: "open",
               conversationKey: newKey,
             });
             if (!newItem) return;
-            mountChatPanel(newItem);
+            await showStandaloneConversation(newItem);
             await renderSidebar();
           } else {
             if (currentBasePaperItem) {
@@ -3671,7 +5831,7 @@ export function openStandaloneChat(options?: {
               if (!newItem) return;
               activeConversationKey = newKey;
               currentPaperItem = currentBasePaperItem;
-              mountChatPanel(newItem);
+              await showStandaloneConversation(newItem);
               await renderSidebar();
             }
           }
@@ -3691,21 +5851,32 @@ export function openStandaloneChat(options?: {
         ) as HTMLElement | null;
         if (btn) btn.click();
       });
+      // The export popup opens under `anchor`, flush with its right edge, or
+      // with its left edge under the title.
+      const openExportPopup = (anchor: HTMLElement) => {
+        showShortcutInMenuItem(exportPopupNoteBtn, "saveChatNote");
+        const iconRect = anchor.getBoundingClientRect();
+        exportPopup.style.position = "fixed";
+        if (anchor === titleTrigger) {
+          exportPopup.style.left = `${Math.round(iconRect.left)}px`;
+          exportPopup.style.right = "auto";
+        } else {
+          exportPopup.style.left = "auto";
+          exportPopup.style.right = `${Math.max(
+            8,
+            Math.round(newWin.innerWidth - iconRect.right),
+          )}px`;
+        }
+        exportPopup.style.top = `${Math.round(iconRect.bottom + 4)}px`;
+        exportPopup.style.display = "flex";
+      };
       iconExport.addEventListener("click", (e: Event) => {
         e.stopPropagation();
         if (exportPopup.style.display !== "none") {
           exportPopup.style.display = "none";
           return;
         }
-        const iconRect = iconExport.getBoundingClientRect();
-        exportPopup.style.position = "fixed";
-        exportPopup.style.left = "auto";
-        exportPopup.style.right = `${Math.max(
-          8,
-          Math.round(newWin.innerWidth - iconRect.right),
-        )}px`;
-        exportPopup.style.top = `${Math.round(iconRect.bottom + 4)}px`;
-        exportPopup.style.display = "flex";
+        openExportPopup(iconExport);
       });
       exportPopupCopyBtn.addEventListener("click", () => {
         exportPopup.style.display = "none";
@@ -3721,11 +5892,47 @@ export function openStandaloneChat(options?: {
         ) as HTMLElement | null;
         if (innerBtn) innerBtn.click();
       });
-      iconClear.addEventListener("click", () => {
-        const btn = contentArea.querySelector(
-          "#llm-clear",
-        ) as HTMLElement | null;
-        if (btn) btn.click();
+      bindStandaloneHeaderMenu({
+        root,
+        button: headerMenuAnchor,
+        leader: linkedToReader,
+        pin: iconPin,
+        progress: iconTaskProgress,
+        exportButton: iconExport,
+        // The main window's title names the chat on screen: a library chat
+        // renames, a paper chat shows its paper in the library. A follower
+        // keeps its own kind line for that.
+        rename: () => {
+          if (!linkedToReader) return null;
+          const entry =
+            standaloneMode === "open"
+              ? standaloneSidebarEntriesByKey.get(activeConversationKey)
+              : undefined;
+          return entry ? () => void renameStandaloneHistoryEntry(entry) : null;
+        },
+        showInLibrary: () => {
+          if (!linkedToReader) return null;
+          const paperID =
+            standaloneMode === "paper"
+              ? Number(currentBasePaperItem?.id || 0)
+              : 0;
+          return paperID > 0 ? () => void showPaperInLibrary(paperID) : null;
+        },
+        canOpenWindow: () => Boolean(tearOffIdentityForTitle()),
+        openWindow: () => {
+          const identity = tearOffIdentityForTitle();
+          if (identity) openTornChatWindow(identity);
+        },
+        closeExport: () => {
+          exportPopup.style.display = "none";
+        },
+        exportChat: () => openExportPopup(headerMenuAnchor),
+        deleteLabel: () =>
+          isInWebChatMode
+            ? t("Exit webchat and return to previous model")
+            : t("Delete conversation"),
+        deleteChat: () =>
+          contentArea.querySelector<HTMLElement>("#llm-clear")?.click(),
       });
 
       // -----------------------------------------------------------------------
@@ -3746,124 +5953,29 @@ export function openStandaloneChat(options?: {
           if (switchSeq !== systemSwitchSeq || cancelled || newWin.closed)
             return;
         }
-        const activeNoteSession = resolveActiveNoteSession(activeItem);
-        const activeNoteItem = activeNoteSession ? activeItem : null;
-        if (activeNoteSession && activeNoteItem) {
-          const resolvedNextSystem = resolveNoteFocusSystemSwitch({
-            nextSystem,
-            codexAvailable: isCodexAppServerModeEnabled(),
-            claudeAvailable: getClaudeCodeModeEnabled(),
-          });
-          if (!resolvedNextSystem) return;
-          if (resolvedNextSystem === currentConversationSystem) return;
-          setConversationSystemPref(resolvedNextSystem);
-          currentConversationSystem = resolvedNextSystem;
-          if (options?.forceFresh === true) {
-            if (activeNoteSession.conversationKind === "global") {
-              const newKey =
-                await resolveFreshStandaloneGlobalConversation(true);
-              if (switchSeq !== systemSwitchSeq || !newKey) return;
-              await touchStandaloneEmptyDraftActivity(newKey, "global");
-              if (switchSeq !== systemSwitchSeq) return;
-              const libraryID = activeNoteSession.libraryID;
-              if (resolvedNextSystem === "claude_code") {
-                activeClaudeGlobalConversationByLibrary.set(
-                  buildClaudeLibraryStateKey(libraryID),
-                  newKey,
-                );
-              } else if (resolvedNextSystem === "codex") {
-                activeCodexGlobalConversationByLibrary.set(
-                  buildCodexLibraryStateKey(libraryID),
-                  newKey,
-                );
-                setLastUsedCodexGlobalConversationKey(libraryID, newKey);
-              } else {
-                activeGlobalConversationByLibrary.set(libraryID, newKey);
-                setLastUsedUpstreamGlobalConversationKey(libraryID, newKey);
-              }
-              activeConversationKey = newKey;
-            } else {
-              const paperItem =
-                currentBasePaperItem ||
-                resolveConversationBaseItem(activeNoteItem);
-              const { conversationKey: newKey } =
-                await resolveStandalonePaperConversation(true, paperItem);
-              if (switchSeq !== systemSwitchSeq || !newKey || !paperItem)
-                return;
-              await touchStandaloneEmptyDraftActivity(newKey, "paper");
-              if (switchSeq !== systemSwitchSeq) return;
-              const libraryID = getLibraryIDForPaperItem(paperItem);
-              const paperItemID = Number(paperItem.id || 0);
-              if (resolvedNextSystem === "claude_code") {
-                activeClaudePaperConversationByPaper.set(
-                  buildClaudePaperStateKey(libraryID, paperItemID),
-                  newKey,
-                );
-              } else if (resolvedNextSystem === "codex") {
-                activeCodexPaperConversationByPaper.set(
-                  buildCodexPaperStateKey(libraryID, paperItemID),
-                  newKey,
-                );
-                setLastUsedCodexPaperConversationKey(
-                  libraryID,
-                  paperItemID,
-                  newKey,
-                );
-              } else {
-                activePaperConversationByPaper.set(
-                  buildPaperStateKey(libraryID, paperItemID),
-                  newKey,
-                );
-              }
-              activeConversationKey = newKey;
-            }
-          }
-          if (switchSeq !== systemSwitchSeq || cancelled || newWin.closed)
-            return;
-          activeConversationKey = getConversationKey(activeNoteItem);
-          mountChatPanel(activeNoteItem);
-          scheduleStandaloneSidebarRender();
-          updateStandaloneSystemToggles();
-          return;
-        }
         const currentSystem = currentConversationSystem;
         if (nextSystem === currentSystem) return;
         const forceFresh = options?.forceFresh === true;
-        setConversationSystemPref(nextSystem);
+        surfaceChoices.conversationSystem.set(nextSystem, windowSurface);
         currentConversationSystem = nextSystem;
-        updateStandaloneSystemToggles();
         if (standaloneMode === "open") {
           const libraryID = getCurrentLibraryScopeID();
           const mountOpenConversation = (conversationKey: number) => {
             if (switchSeq !== systemSwitchSeq) return;
-            const nextItem =
-              nextSystem === "claude_code"
-                ? createClaudeGlobalPortalItem(libraryID, conversationKey)
-                : nextSystem === "codex"
-                  ? createCodexGlobalPortalItem(libraryID, conversationKey)
-                  : createGlobalPortalItem(libraryID, conversationKey);
+            const nextItem = createGlobalPortalItemForSystem(
+              nextSystem,
+              libraryID,
+              conversationKey,
+            );
             activeConversationKey = conversationKey;
-            if (nextSystem === "claude_code") {
-              activeClaudeGlobalConversationByLibrary.set(
-                buildClaudeLibraryStateKey(libraryID),
-                conversationKey,
-              );
-            } else if (nextSystem === "codex") {
-              activeCodexGlobalConversationByLibrary.set(
-                buildCodexLibraryStateKey(libraryID),
-                conversationKey,
-              );
-              setLastUsedCodexGlobalConversationKey(libraryID, conversationKey);
-            } else {
-              activeGlobalConversationByLibrary.set(libraryID, conversationKey);
-              setLastUsedUpstreamGlobalConversationKey(
-                libraryID,
-                conversationKey,
-              );
-            }
+            rememberStandaloneGlobalConversation(
+              nextSystem,
+              libraryID,
+              conversationKey,
+              windowSurface,
+            );
             mountChatPanel(nextItem as Zotero.Item);
             scheduleStandaloneSidebarRender();
-            updateStandaloneSystemToggles();
           };
 
           if (forceFresh) {
@@ -3880,6 +5992,7 @@ export function openStandaloneChat(options?: {
           const rememberedItem = resolveRememberedGlobalPanelItem(
             libraryID,
             nextSystem,
+            windowSurface,
           );
           const targetKey = rememberedItem
             ? getConversationKey(rememberedItem)
@@ -3890,11 +6003,15 @@ export function openStandaloneChat(options?: {
           }
           return;
         }
-        const nextRawItem =
-          getSelectedZoteroItem() || currentBasePaperItem || currentPaperItem;
+        // A torn-off window stays on its own paper, never the one Zotero
+        // shows.
+        const nextRawItem = linkedToReader
+          ? getSelectedZoteroItem() || currentBasePaperItem || currentPaperItem
+          : currentBasePaperItem || currentPaperItem || currentRawContextItem;
         const resolved = resolveInitialPanelItemState(nextRawItem, {
           conversationSystem: nextSystem,
           conversationMode: "paper",
+          surface: windowSurface,
         });
         currentRawContextItem = nextRawItem || currentRawContextItem;
         currentBasePaperItem = resolved.basePaperItem || currentBasePaperItem;
@@ -3908,18 +6025,17 @@ export function openStandaloneChat(options?: {
           if (!newKey) return;
           await touchStandaloneEmptyDraftActivity(newKey, "paper");
           if (switchSeq !== systemSwitchSeq) return;
-          const freshItem =
-            nextSystem === "claude_code"
-              ? createClaudePaperPortalItem(paperItem, newKey)
-              : nextSystem === "codex"
-                ? createCodexPaperPortalItem(paperItem, newKey)
-                : createPaperPortalItem(paperItem, newKey, sessionVersion || 1);
+          const freshItem = createPaperPortalItemForSystem(
+            nextSystem,
+            paperItem,
+            newKey,
+            sessionVersion || 1,
+          );
           activeConversationKey = newKey;
           currentPaperItem = paperItem;
           mountChatPanel(freshItem as Zotero.Item, currentRawContextItem);
           scheduleStandaloneSidebarRender();
           void renderShortcuts(contentArea, freshItem as Zotero.Item, "paper");
-          updateStandaloneSystemToggles();
           return;
         }
         if (switchSeq !== systemSwitchSeq) return;
@@ -3933,29 +6049,34 @@ export function openStandaloneChat(options?: {
             resolveShortcutMode(nextItem),
           );
         }
-        updateStandaloneSystemToggles();
       };
 
-      for (const system of RUNTIME_CONVERSATION_SYSTEMS) {
-        standaloneRuntimeSystemControls.buttons[system].addEventListener(
-          "click",
-          (event) => {
-            event.preventDefault();
-            // A rebuilt standalone shell must never let duplicate listeners
-            // turn one physical click into two runtime toggles.
-            event.stopImmediatePropagation();
-            if (cancelled || newWin.closed) return;
-            void switchConversationSystem(
-              resolveRuntimeSystemToggleTarget(
-                currentConversationSystem,
-                system,
-              ),
-              { forceFresh: true },
-            );
-          },
-        );
-      }
-      updateStandaloneSystemToggles();
+      /**
+       * Makes `system` the window's runtime for a history row of that runtime,
+       * without mounting anything: the caller mounts the row's chat next.
+       * Leaves WebChat first. The sidebar's saved runtime is not touched.
+       * Resolves false when the runtime is off or a newer switch started.
+       */
+      adoptStandaloneRuntime = async (
+        system: ConversationSystem,
+      ): Promise<boolean> => {
+        if (!isConversationSystemEnabled(system)) {
+          return false;
+        }
+        const switchSeq = ++systemSwitchSeq;
+        if (isInWebChatMode) {
+          await currentChatHooks?.leaveWebChatMode?.();
+          if (switchSeq !== systemSwitchSeq || cancelled || newWin.closed) {
+            return false;
+          }
+        }
+        if (system !== currentConversationSystem) {
+          surfaceChoices.conversationSystem.set(system, windowSurface);
+          currentConversationSystem = system;
+        }
+        return true;
+      };
+
       {
         const claudeModePrefKey = `${config.prefsPrefix}.enableClaudeCodeMode`;
         const codexModePrefKey = `${config.prefsPrefix}.enableCodexAppServerMode`;
@@ -3974,6 +6095,21 @@ export function openStandaloneChat(options?: {
           codexObserverId = undefined;
         };
         cleanupStandalonePrefObserver = unregister;
+        // The runtime of the chat on screen was turned off. The leader moves
+        // to the Agent runtime; a follower holds one chat, so it closes rather
+        // than show another chat (which another window may hold). It closes
+        // after this pref notification: closing unregisters its observers,
+        // and doing that while Zotero walks the observer list skips the next
+        // window's.
+        const leaveTurnedOffRuntime = () => {
+          if (!linkedToReader) {
+            newWin.setTimeout(() => {
+              if (!newWin.closed) newWin.close();
+            }, 0);
+            return;
+          }
+          void switchConversationSystem("upstream");
+        };
         const onClaudeModePrefChange = () => {
           if (cancelled || newWin.closed) {
             unregister();
@@ -3991,15 +6127,12 @@ export function openStandaloneChat(options?: {
                   err,
                 );
               });
-            if (getConversationSystemPref() === "claude_code") {
-              setConversationSystemPref("upstream");
-            }
+            demoteConversationSystemOnEverySurface("claude_code");
             if (isClaudeConversationSystem()) {
-              void switchConversationSystem("upstream");
+              leaveTurnedOffRuntime();
               return;
             }
           }
-          updateStandaloneSystemToggles();
         };
         const onCodexModePrefChange = () => {
           if (cancelled || newWin.closed) {
@@ -4007,15 +6140,12 @@ export function openStandaloneChat(options?: {
             return;
           }
           if (!isCodexAppServerModeEnabled()) {
-            if (getConversationSystemPref() === "codex") {
-              setConversationSystemPref("upstream");
-            }
+            demoteConversationSystemOnEverySurface("codex");
             if (isCodexConversationSystem()) {
-              void switchConversationSystem("upstream");
+              leaveTurnedOffRuntime();
               return;
             }
           }
-          updateStandaloneSystemToggles();
         };
         try {
           claudeObserverId = (Zotero as any).Prefs.registerObserver(
@@ -4035,24 +6165,15 @@ export function openStandaloneChat(options?: {
 
       const commitStandaloneMode = (mode: "open" | "paper") => {
         standaloneMode = mode;
-        if (isClaudeConversationSystem()) {
-          setLastUsedClaudeConversationMode(
-            getCurrentLibraryScopeID(),
-            mode === "open" ? "global" : "paper",
-          );
-        } else if (isCodexConversationSystem()) {
-          setLastUsedCodexConversationMode(
-            getCurrentLibraryScopeID(),
-            mode === "open" ? "global" : "paper",
-          );
-        } else {
-          setLastUsedUpstreamConversationMode(
-            getCurrentLibraryScopeID(),
-            mode === "open" ? "global" : "paper",
-          );
-        }
-        paperTab.classList.toggle("active", mode === "paper");
-        openTab.classList.toggle("active", mode === "open");
+        // The window's own mode slot only; the sidebar's mode and the
+        // persisted mode stay as they are.
+        rememberMode(
+          currentConversationSystem,
+          getCurrentLibraryScopeID(),
+          mode === "open" ? "global" : "paper",
+          { surface: windowSurface },
+        );
+        syncModeTabs();
       };
 
       const showNoPaperChatSourceStatus = () => {
@@ -4072,6 +6193,7 @@ export function openStandaloneChat(options?: {
         const resolved = resolveInitialPanelItemState(rawItem, {
           conversationSystem: currentConversationSystem,
           conversationMode: "paper",
+          surface: windowSurface,
         });
         const paperItem =
           resolved.basePaperItem ||
@@ -4125,21 +6247,28 @@ export function openStandaloneChat(options?: {
             const rememberedItem = resolveRememberedGlobalPanelItem(
               getCurrentLibraryScopeID(),
               currentConversationSystem,
+              windowSurface,
             );
             const key = rememberedItem ? getConversationKey(rememberedItem) : 0;
             if (!key) return;
             commitStandaloneMode("open");
-            mountStandaloneOpenConversation(key);
+            await mountStandaloneOpenConversation(key);
             return;
           }
 
-          const rawItem =
-            getSelectedZoteroItem() ||
-            currentRawContextItem ||
-            currentBasePaperItem ||
-            currentPaperItem;
+          // A torn-off window returns to its own paper, never the one Zotero
+          // shows; once that paper is in the trash it has none.
+          const rawItem = linkedToReader
+            ? getSelectedZoteroItem() ||
+              currentRawContextItem ||
+              currentBasePaperItem ||
+              currentPaperItem
+            : currentBasePaperItem || currentPaperItem || currentRawContextItem;
           const target = resolvePaperSwitchTarget(rawItem);
-          if (!target.paperItem) {
+          if (
+            !target.paperItem ||
+            (!linkedToReader && (target.paperItem as any).deleted)
+          ) {
             showNoPaperChatSourceStatus();
             return;
           }
@@ -4157,12 +6286,33 @@ export function openStandaloneChat(options?: {
         }
       };
 
-      paperTab.addEventListener("click", () => {
-        void switchToMode("paper");
-      });
-      openTab.addEventListener("click", () => {
-        void switchToMode("open");
-      });
+      const historyPage = linkedToReader
+        ? {
+            list: sidebarList,
+            rowsReady: async () => {
+              // A later scheduled read can supersede the one started by the switch.
+              let pending;
+              do {
+                pending = sidebarRowsReady;
+                await pending;
+              } while (pending !== sidebarRowsReady);
+            },
+          }
+        : undefined;
+      for (const button of [paperTab, openTab]) {
+        const library = button === openTab;
+        button.addEventListener("click", () => {
+          void switchWithChatPagePush(
+            contentArea,
+            button,
+            library,
+            () => switchToMode(library ? "open" : "paper"),
+            historyPage,
+          ).catch((err) =>
+            appLogger.warn("LLM: standalone chat page push failed", err),
+          );
+        });
+      }
 
       // Auto-collapse sidebar when window is narrow, respecting manual override.
       // ResizeObserver is unavailable in some Gecko/XUL window contexts —
@@ -4208,15 +6358,30 @@ export function openStandaloneChat(options?: {
         }
         lastAutoState = autoState;
       };
+      // The History pane is measured against the room left of the side
+      // panel. The panel widens the window by its own width, so opening or
+      // closing it leaves that room (and the pane's state) unchanged; the
+      // pending part covers the moment before the window reports its size.
+      // Only a real narrowing (or a screen too small for the panel) counts.
+      const resolveAutoSidebarWidth = (width: number) =>
+        Math.max(
+          0,
+          width -
+            (standaloneSidePanel?.getOccupiedWidth() || 0) +
+            (standaloneSidePanel?.getPendingWindowWidthChange() || 0),
+        );
+      const applyAutoSidebarStateForCurrentWidth = () => {
+        applyAutoSidebarState(resolveAutoSidebarWidth(root.clientWidth || 0));
+      };
       const handleResize = () => {
-        applyAutoSidebarState(root.clientWidth || 0);
+        applyAutoSidebarStateForCurrentWidth();
       };
       const RO =
         (newWin as any).ResizeObserver || (globalThis as any).ResizeObserver;
       if (RO) {
         const resizeObserver = new RO((entries: any[]) => {
           const width = entries[0]?.contentRect?.width || root.clientWidth || 0;
-          applyAutoSidebarState(width);
+          applyAutoSidebarState(resolveAutoSidebarWidth(width));
         });
         resizeObserver.observe(root);
       } else {
@@ -4235,15 +6400,48 @@ export function openStandaloneChat(options?: {
 
       // Listen for paper tab changes in the main Zotero window.
       // When the user switches to a different paper, update the standalone chat.
-      standaloneItemChangeHandler = (rawItem: Zotero.Item | null) => {
+      // A torn-off window keeps its own paper and never follows (see below).
+      const readActivePaperID = () =>
+        standaloneMode === "paper"
+          ? Number(currentPaperItem?.id || 0) || null
+          : null;
+      // A pinned paper opened from the sidebar selects it in Zotero; until
+      // that settles, other papers Zotero shows on the way are not followed.
+      // Arriving at the pinned paper settles it. A paper skipped meanwhile is
+      // checked again when the wait ends, so the window ends on what Zotero
+      // shows.
+      let pinnedPaperNavigation: { paperID: number; until: number } | null =
+        null;
+      let pinnedPaperRecheck: number | null = null;
+      const followReaderItem = (rawItem: Zotero.Item | null) => {
         if (cancelled || standaloneMode !== "paper") return;
         const target = resolvePaperSwitchTarget(rawItem);
         const newBasePaper = target.paperItem;
+        if (pinnedPaperNavigation) {
+          const arrived =
+            Number(newBasePaper?.id || 0) === pinnedPaperNavigation.paperID;
+          if (arrived || Date.now() > pinnedPaperNavigation.until) {
+            pinnedPaperNavigation = null;
+          } else {
+            if (pinnedPaperRecheck === null) {
+              pinnedPaperRecheck = newWin.setTimeout(
+                () => {
+                  pinnedPaperRecheck = null;
+                  if (cancelled) return;
+                  pinnedPaperNavigation = null;
+                  standaloneItemChangeHandler?.(readSelectedTabItem());
+                },
+                Math.max(0, pinnedPaperNavigation.until - Date.now()) + 50,
+              );
+            }
+            return;
+          }
+        }
         if (!newBasePaper) {
           currentRawContextItem = rawItem;
           currentBasePaperItem = null;
           currentPaperItem = null;
-          syncPaperTabLabel();
+          syncModeTabs();
           void restoreStandaloneOpenConversation(false).then(() => {
             if (!cancelled) showNoPaperChatSourceStatus();
           });
@@ -4281,6 +6479,356 @@ export function openStandaloneChat(options?: {
         }
       };
 
+      // Follow the selected main-window tab from Zotero's own tab notifier.
+      // The panels' onItemChange only fires when a tab's own host re-renders
+      // with a new signature, so re-selecting a tab seen before was missed.
+      const readSelectedTabItem = (): Zotero.Item | null => {
+        const tabs = (mainWin as any)?.Zotero_Tabs;
+        const tabID = tabs?.selectedID;
+        if (!tabID) return null;
+        if (tabs.selectedType === "library") return getSelectedZoteroItem();
+        const reader = (Zotero as any).Reader?.getByTabID?.(tabID);
+        const itemID = Number(reader?.itemID || 0);
+        return itemID > 0 ? (Zotero.Items.get(itemID) as Zotero.Item) : null;
+      };
+      if (linkedToReader) {
+        ownActivePaperIDReader = readActivePaperID;
+        standaloneActivePaperIDReader = ownActivePaperIDReader;
+        ownItemChangeHandler = followReaderItem;
+        standaloneItemChangeHandler = ownItemChangeHandler;
+        const tabFollowObserverID = Zotero.Notifier.registerObserver(
+          {
+            notify: (event: string) => {
+              if (event !== "select") return;
+              // Zotero_Tabs updates selectedID after it notifies.
+              mainWin?.setTimeout(() => {
+                if (cancelled || newWin.closed) return;
+                const item = readSelectedTabItem();
+                if (item) standaloneItemChangeHandler?.(item);
+              }, 0);
+            },
+          },
+          ["tab"],
+          "llm-standalone-tab-follow",
+        );
+        cleanupStandaloneTabFollow = () =>
+          Zotero.Notifier.unregisterObserver(tabFollowObserverID);
+      } else {
+        // A torn-off window's own paper moved to the trash (or deleted)
+        // closes the window when it holds that paper's chat; the chat stays
+        // in history. A library chat only forgets the paper it came from.
+        const closeForTrashedOwnPaper = () => {
+          if (cancelled || newWin.closed || !currentBasePaperItem) return;
+          const paper = Zotero.Items.get(
+            Number(currentBasePaperItem.id || 0),
+          ) as Zotero.Item | false;
+          if (paper && !(paper as any).deleted) return;
+          if (standaloneMode === "paper") {
+            newWin.close();
+            return;
+          }
+          currentRawContextItem = null;
+          currentBasePaperItem = null;
+          currentPaperItem = null;
+          syncModeTabs();
+          updateContentTitle();
+        };
+        const paperWatchObserverID = Zotero.Notifier.registerObserver(
+          {
+            notify: (event: string, _type: string, ids: unknown[]) => {
+              if (event !== "trash" && event !== "delete" && event !== "modify")
+                return;
+              const paperID = Number(currentBasePaperItem?.id || 0);
+              if (!paperID || !ids.some((id) => Number(id) === paperID)) return;
+              newWin.setTimeout(closeForTrashedOwnPaper, 0);
+            },
+          },
+          ["item"],
+          "llm-torn-chat-paper-watch",
+        );
+        cleanupTornPaperWatch = () =>
+          Zotero.Notifier.unregisterObserver(paperWatchObserverID);
+      }
+
+      // -- Pinned papers ------------------------------------------------------
+      const savePinnedPapers = (ids: number[]) => {
+        pinnedPaperIDs = ids;
+        setStandalonePinnedPapersPref(ids);
+      };
+      const getPinnedPaper = (paperID: number): Zotero.Item | null => {
+        const item = Zotero.Items.get(paperID) as Zotero.Item | false;
+        return item && !(item as any).deleted ? item : null;
+      };
+      const togglePin = (paperID: number) => {
+        savePinnedPapers(togglePinnedPaper(pinnedPaperIDs, paperID));
+        if (!pinnedPaperIDs.includes(paperID)) {
+          readyPinnedPaperIDs.delete(paperID);
+        }
+        syncPinButton();
+        renderPinnedPapers();
+      };
+      /** The reader tab showing the paper (or one of its files), if open. */
+      const findPaperReaderTab = (
+        paperID: number,
+      ): { tabID: string; item: Zotero.Item } | null => {
+        const tabs = (mainWin as any)?.Zotero_Tabs;
+        for (const tab of (tabs?._tabs || []) as any[]) {
+          if (!String(tab?.type || "").startsWith("reader")) continue;
+          const item = Zotero.Items.get(Number(tab?.data?.itemID || 0)) as
+            | Zotero.Item
+            | false;
+          if (!item) continue;
+          const base = resolvePaperChatSourceItem(item);
+          if (Number(base?.id || 0) === paperID) {
+            return { tabID: String(tab.id), item };
+          }
+        }
+        return null;
+      };
+      /**
+       * Shows the paper in Zotero too: its reader tab when one is open,
+       * otherwise the paper selected in the library (no new reader tab).
+       * keepTabFocused stops Zotero from focusing the reader, which would
+       * bring the main Zotero window in front of this one.
+       */
+      const revealPaperInZotero = (paperID: number, readerTabID?: string) => {
+        try {
+          const tabs = (mainWin as any)?.Zotero_Tabs;
+          const keepFocus = { keepTabFocused: true };
+          if (readerTabID) {
+            tabs?.select?.(readerTabID, false, keepFocus);
+            return;
+          }
+          if (tabs && tabs.selectedID !== "zotero-pane") {
+            tabs.select?.("zotero-pane", false, keepFocus);
+          }
+          void (mainWin as any)?.ZoteroPane?.selectItem?.(paperID);
+        } catch (err) {
+          appLogger.warn("LLM: standalone pinned paper reveal failed", err);
+        }
+      };
+      const openPinnedPaper = (paperID: number) => {
+        if (cancelled || isInWebChatMode) return;
+        const paper = getPinnedPaper(paperID);
+        if (!paper) {
+          togglePin(paperID);
+          return;
+        }
+        const readerTab = findPaperReaderTab(paperID);
+        pinnedPaperNavigation = { paperID, until: Date.now() + 1500 };
+        const shown =
+          standaloneMode === "paper" &&
+          Number(currentBasePaperItem?.id || 0) === paperID;
+        if (!shown) {
+          const target = resolvePaperSwitchTarget(readerTab?.item || paper);
+          if (target.paperItem) {
+            mountRememberedStandalonePaperConversation({
+              paperItem: target.paperItem,
+              panelItem: target.panelItem,
+              rawItem: target.rawItem || target.paperItem,
+            });
+          }
+        }
+        revealPaperInZotero(paperID, readerTab?.tabID);
+      };
+      // "Open in main window" from a follower: this window shows the
+      // follower's chat. A paper chat shows its paper in Zotero too, the way
+      // a pinned paper does, so following the reader does not pull this
+      // window back to the paper Zotero showed before. True once shown.
+      const showFollowerChat = async (
+        identity: TornChatIdentity,
+      ): Promise<boolean> => {
+        if (cancelled || newWin.closed) return false;
+        const target = {
+          system: identity.system,
+          kind: identity.kind,
+          sourceState: "active" as const,
+          conversationKey: identity.conversationKey,
+          libraryID: identity.libraryID,
+          paperItemID: identity.paperItemID,
+        };
+        if (identity.kind !== "paper") {
+          return selectStandaloneSearchEntry(target);
+        }
+        const paperID = Math.floor(Number(identity.paperItemID || 0));
+        pinnedPaperNavigation = { paperID, until: Date.now() + 1500 };
+        const shown = await selectStandaloneSearchEntry(target, {
+          selectInZotero: false,
+        });
+        if (!shown || cancelled || newWin.closed) {
+          pinnedPaperNavigation = null;
+          return false;
+        }
+        revealPaperInZotero(paperID, findPaperReaderTab(paperID)?.tabID);
+        return true;
+      };
+      renderPinnedPapers = () => {
+        // A follower has no Pinned list.
+        if (cancelled || !linkedToReader || !pinnedPapersRead) return;
+        const list = sidebarView.pinnedList;
+        list.replaceChildren();
+        const shownPaperID =
+          standaloneMode === "paper"
+            ? Number(currentBasePaperItem?.id || 0)
+            : 0;
+        let shownCount = 0;
+        for (const paperID of pinnedPaperIDs) {
+          const paper = getPinnedPaper(paperID);
+          if (!paper) continue;
+          shownCount += 1;
+          const row = doc.createElementNS(HTML_NS, "div") as HTMLDivElement;
+          row.className =
+            "llm-standalone-conv-item llm-standalone-pinned-paper";
+          row.classList.toggle("active", paperID === shownPaperID);
+          row.setAttribute("role", "button");
+          row.tabIndex = 0;
+          row.dataset.paperItemId = String(paperID);
+          let title = "";
+          try {
+            title = String(paper.getField("title") || "");
+          } catch {
+            title = "";
+          }
+          row.title = title || resolvePaperShortLabel(paper);
+          const label = doc.createElementNS(HTML_NS, "span") as HTMLSpanElement;
+          label.className = "llm-standalone-conv-title";
+          label.textContent = resolvePaperShortLabel(paper);
+          row.append(label);
+          const conversationKey = shownPaperConversationKeys.get(paperID) || 0;
+          const dot = resolvePinnedPaperDot({
+            writing: conversationKey > 0 && isRequestPending(conversationKey),
+            readyUnseen: readyPinnedPaperIDs.has(paperID),
+          });
+          if (dot === "writing") {
+            row.appendChild(
+              createHistoryActivityIndicator(
+                doc,
+                conversationKey,
+                t("Writing an answer"),
+              ),
+            );
+          } else if (dot === "ready") {
+            const ready = doc.createElementNS(
+              HTML_NS,
+              "span",
+            ) as HTMLSpanElement;
+            ready.className = "llm-standalone-pinned-ready";
+            ready.setAttribute("role", "img");
+            ready.setAttribute("aria-label", t("Answer ready"));
+            ready.title = t("Answer ready");
+            row.appendChild(ready);
+          }
+          const unpin = doc.createElementNS(
+            HTML_NS,
+            "button",
+          ) as HTMLButtonElement;
+          unpin.className = "llm-standalone-conv-delete";
+          unpin.type = "button";
+          unpin.dataset.action = "unpin";
+          unpin.title = t("Unpin");
+          unpin.setAttribute("aria-label", t("Unpin"));
+          row.appendChild(unpin);
+          list.appendChild(row);
+        }
+        // The section always shows (outside WebChat), empty or not.
+        sidebarView.pinnedRegion.hidden = isInWebChatMode;
+        sidebarView.pinnedClear.hidden = shownCount === 0;
+      };
+      // "Pinned" folds like an agent section; its fold is remembered.
+      let pinnedCollapsed = getStandaloneSidebarPinnedCollapsedPref();
+      const syncPinnedFold = () => {
+        const header = sidebarView.pinnedHeader;
+        header.setAttribute("aria-expanded", String(!pinnedCollapsed));
+        if (pinnedCollapsed) header.dataset.collapsed = "true";
+        else delete header.dataset.collapsed;
+        header.title = t(
+          pinnedCollapsed ? "Click to expand" : "Click to collapse",
+        );
+        sidebarView.pinnedList.hidden = pinnedCollapsed;
+      };
+      const togglePinnedFold = () => {
+        pinnedCollapsed = !pinnedCollapsed;
+        setStandaloneSidebarPinnedCollapsedPref(pinnedCollapsed);
+        syncPinnedFold();
+      };
+      syncPinnedFold();
+      sidebarView.pinnedHeader.addEventListener("click", (event) => {
+        if ((event.target as Element | null)?.closest?.("button")) return;
+        togglePinnedFold();
+      });
+      sidebarView.pinnedHeader.addEventListener("keydown", (event) => {
+        if (event.target !== sidebarView.pinnedHeader) return;
+        if (event.key !== "Enter" && event.key !== " ") return;
+        event.preventDefault();
+        togglePinnedFold();
+      });
+      sidebarView.pinnedClear.addEventListener("click", () => {
+        if (cancelled || !pinnedPaperIDs.length) return;
+        savePinnedPapers([]);
+        readyPinnedPaperIDs.clear();
+        syncPinButton();
+        renderPinnedPapers();
+      });
+      sidebarView.pinnedList.addEventListener("click", (event) => {
+        const target = event.target as Element | null;
+        const row = target?.closest?.(
+          ".llm-standalone-pinned-paper",
+        ) as HTMLElement | null;
+        const paperID = Number(row?.dataset.paperItemId || 0);
+        if (!row || paperID <= 0) return;
+        if (target?.closest?.('[data-action="unpin"]')) {
+          event.stopPropagation();
+          togglePin(paperID);
+          return;
+        }
+        openPinnedPaper(paperID);
+      });
+      sidebarView.pinnedList.addEventListener(
+        "keydown",
+        (event: KeyboardEvent) => {
+          if (event.key !== "Enter" && event.key !== " ") return;
+          const row = (event.target as Element | null)?.closest?.(
+            ".llm-standalone-pinned-paper",
+          ) as HTMLElement | null;
+          if (!row || event.target !== row) return;
+          event.preventDefault();
+          openPinnedPaper(Number(row.dataset.paperItemId || 0));
+        },
+      );
+      iconPin.addEventListener("click", () => {
+        const paperID =
+          standaloneMode === "paper"
+            ? Number(currentBasePaperItem?.id || 0)
+            : 0;
+        if (paperID > 0) togglePin(paperID);
+      });
+      // A pinned paper's dot follows its main chat's answer.
+      disposePinnedPaperActivity = subscribeRequestActivity(
+        (conversationKey) => {
+          if (cancelled || !linkedToReader) return;
+          for (const [paperID, key] of shownPaperConversationKeys) {
+            if (key !== conversationKey) continue;
+            readyPinnedPaperIDs = updateReadyPinnedPapers(readyPinnedPaperIDs, {
+              paperID,
+              pending: isRequestPending(conversationKey),
+              shownPaperID:
+                standaloneMode === "paper"
+                  ? Number(currentBasePaperItem?.id || 0) || null
+                  : null,
+            });
+            if (pinnedPaperIDs.includes(paperID)) renderPinnedPapers();
+          }
+        },
+      );
+      void readLibrariesOfItems(pinnedPaperIDs)
+        .catch((err) =>
+          appLogger.warn("LLM: standalone pinned papers not read", err),
+        )
+        .then(() => {
+          pinnedPapersRead = true;
+          renderPinnedPapers();
+        });
+
       // Initial mount preserves the current paper/library conversation. The
       // only automatic blank draft is created once during Zotero startup.
       appLogger.debug(
@@ -4290,14 +6838,35 @@ export function openStandaloneChat(options?: {
         "convKey=" + getConversationKey(initialMountedItem),
       );
       mountChatPanel(initialMountedItem, currentRawContextItem);
+      if (linkedToReader && pendingRecapYear !== null) {
+        const year = pendingRecapYear;
+        pendingRecapYear = null;
+        playYearlyRecap(root, year);
+      }
       appLogger.debug(
         "LLM: standalone renderSidebar start",
         "mode=" + standaloneMode,
       );
       scheduleStandaloneSidebarRender();
-      renderStandalonePlaceholdersInEmbeddedPanels(contentArea);
+      // Followers' "Open in main window" lands here; a request made while
+      // this window was opening runs now, after the initial mount.
+      if (linkedToReader) {
+        ownConversationOpener = showFollowerChat;
+        standaloneConversationOpener = ownConversationOpener;
+        const pending = takePendingLeaderConversation();
+        if (pending) {
+          showFollowerChat(pending.identity).then(pending.settle, (err) => {
+            appLogger.warn("LLM: standalone open follower chat failed", err);
+            pending.settle(false);
+          });
+        }
+      }
     } catch (err) {
       appLogger.warn("LLM: standalone initWindow failed", err);
+      // A follower waiting on this window keeps its chat.
+      if (linkedToReader && !ownConversationOpener) {
+        takePendingLeaderConversation()?.settle(false);
+      }
       // Show a visible error so the window isn't silently blank
       try {
         const root = newWin.document?.getElementById(
@@ -4311,7 +6880,7 @@ export function openStandaloneChat(options?: {
           ) as HTMLDivElement;
           msg.style.cssText =
             "display:flex;align-items:center;justify-content:center;" +
-            "height:100%;color:var(--llm-red11);font-size:var(--llm-text-body);padding:24px;text-align:center;";
+            "height:100%;color:#f87171;font-size:14px;padding:24px;text-align:center;";
           msg.textContent =
             "Failed to initialize chat window. Check the error console for details.";
           target.appendChild(msg);
@@ -4329,16 +6898,54 @@ export function openStandaloneChat(options?: {
     unbindStandaloneTaskProgressToggle = null;
     disposeHistoryActivity?.();
     disposeHistoryActivity = null;
+    disposePinnedPaperActivity?.();
+    disposePinnedPaperActivity = null;
+    disposePluginUpdate?.();
+    disposePluginUpdate = null;
+    unsubscribeMemoryStatus?.();
+    unsubscribeMemoryStatus = null;
     unsubscribeStandalonePendingDeletions?.();
     unsubscribeStandalonePendingDeletions = null;
     cleanupStandalonePrefObserver?.();
-    cleanupStandaloneVerticalResize?.();
-    cleanupStandaloneVerticalResize = null;
+    cleanupStandaloneTabFollow?.();
+    cleanupStandaloneTabFollow = null;
+    cleanupTornPaperWatch?.();
+    cleanupTornPaperWatch = null;
     cleanupStandaloneSidebarResize?.();
     cleanupStandaloneSidebarResize = null;
     cleanupStandaloneSidebarFlyout?.();
     cleanupStandaloneSidebarFlyout = null;
-    standaloneItemChangeHandler = null;
+    // The side chat is never saved: closing the window drops it.
+    try {
+      disposeStandaloneSidePanel?.();
+    } catch (err) {
+      appLogger.warn("LLM: standalone side panel cleanup failed", err);
+    }
+    disposeStandaloneSidePanel = null;
+    // Only the window that set the reader link (and the follower-chat
+    // opener) clears it: closing a torn-off window leaves the standalone
+    // window following the PDF reader.
+    if (
+      ownItemChangeHandler &&
+      standaloneItemChangeHandler === ownItemChangeHandler
+    ) {
+      standaloneItemChangeHandler = null;
+    }
+    if (
+      ownActivePaperIDReader &&
+      standaloneActivePaperIDReader === ownActivePaperIDReader
+    ) {
+      standaloneActivePaperIDReader = null;
+    }
+    if (
+      ownConversationOpener &&
+      standaloneConversationOpener === ownConversationOpener
+    ) {
+      standaloneConversationOpener = null;
+    }
+    ownItemChangeHandler = null;
+    ownActivePaperIDReader = null;
+    ownConversationOpener = null;
     themeObserver?.disconnect();
     themeObserver = null;
     if (enforceStandaloneMinimumSize) {
@@ -4354,7 +6961,7 @@ export function openStandaloneChat(options?: {
       newWin.clearTimeout(standaloneAttachmentGcTimer);
       standaloneAttachmentGcTimer = null;
     }
-    setStandalonePending(false);
+    if (linkedToReader) setStandalonePending(false);
     // Remove the standalone window's content area from panel tracking
     const root = newWin.document?.getElementById(
       "llmforzotero-standalone-chat-root",
@@ -4362,18 +6969,33 @@ export function openStandaloneChat(options?: {
     const contentArea = root?.querySelector(".llm-standalone-content");
     if (contentArea) {
       disposeSetupHandlers(contentArea);
+      // The window is closing, so its content area is still connected here and
+      // the panel's own teardown keeps an open message edit; release it or the
+      // edit pins the whole window DOM in memory.
+      releaseInlineEdit(contentArea);
       clearPanelHostBinding(contentArea);
       void releaseClaudeRuntimeForBody(contentArea as Element);
       unregisterContextPanel(contentArea);
     }
-    const sessionWin = getStandaloneSessionWindow();
-    if (sessionWin === newWin || sessionWin === null) {
-      setStandaloneSessionWindow(null);
+    if (linkedToReader) {
+      const sessionWin = getStandaloneSessionWindow();
+      if (sessionWin === newWin || sessionWin === null) {
+        setStandaloneSessionWindow(null);
+      }
     }
-    restoreEmbeddedPanelsAfterStandaloneClose(contentArea as Element | null);
+    if (tornSurface) {
+      // The window's in-memory selection and choices (its reasoning levels
+      // too) go with it; nothing it chose was ever written to prefs.
+      disposeTornRegistration?.();
+      clearTornSelection(tornSurface);
+      clearTornSurfaceChoices(tornSurface);
+      clearSelectedReasoningForSurface(tornSurface);
+    }
+    releaseDisconnectedEmbeddedPanels(contentArea as Element | null);
   };
 
   newWin.addEventListener("load", initWindow, { once: true });
   // Note: unload is registered inside initWindow to avoid the XUL
   // about:blank → document transition firing a premature unload.
+  return newWin;
 }

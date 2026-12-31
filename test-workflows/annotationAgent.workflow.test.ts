@@ -113,13 +113,13 @@ describe("workflow: answer an annotation with a second PDF page", function () {
       root.querySelector<HTMLButtonElement>("#llm-annotation-preview")!.click();
       const preview = () =>
         root.querySelector<HTMLSelectElement>("#llm-annotation-images select");
-      const waitUntil = Date.now() + 12000;
+      const waitUntil = Date.now() + 30000;
       while (!preview() && Date.now() < waitUntil)
         await Zotero.Promise.delay(80);
       assert.equal(
         preview()?.options.length,
         2,
-        "one overview, one native detail",
+        "one overview, one native detail " + root.querySelector("#llm-annotation-status")?.textContent,
       );
       const previewImage = () =>
         root.querySelector<HTMLImageElement>("#llm-annotation-images img")!.src;

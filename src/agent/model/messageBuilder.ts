@@ -1,4 +1,6 @@
+import { renderAnnotationPrompt } from "../context/annotationPrompt";
 import { isSinglePaperConversation } from "../context/requestTurnPaperScope";
+import { buildEphemeralBackgroundContextBlock } from "../../shared/ephemeralBackgroundContext";
 import { renderLibraryOverviewSection } from "../context/libraryOverview";
 
 import type {
@@ -10,53 +12,57 @@ import type {
   AgentToolDefinition,
   AgentUserMessage,
 } from "../types";
-import { AGENT_PERSONA_INSTRUCTIONS } from "./agentPersona";
+import {
+  AGENT_PERSONA_INSTRUCTIONS,
+  AGENT_SEARCH_TOOL_ROUTES,
+} from "./agentPersona";
 import {
   AGENT_MEMORY_QUESTION_EXCERPT_LENGTH,
   formatAgentMemoryBlock,
   loadAgentTurnMemory,
   type AgentTurnMemory,
 } from "../store/conversationMemory";
-import { buildSkillInventory, getAllSkills } from "../skills";
-import type { AgentSkill } from "../skills";
-import { getSkillCustomizationNotice } from "../skills/managedBlock";
-import { SKILL_SCOPE_GUARD } from "../skills/scopeGuard";
-import { annotationReplyInstructions } from "../context/annotationReply";
+import { getAllSkills } from "../skills";
 import { getOriginalAgentPermissionMode } from "../originalAgentPermissionMode";
 import { buildPermissionModeGuidance } from "./permissionModeGuidance";
 
 import { resolveProviderCapabilities } from "../../providers";
-import {
-  providerSupportsFileUploads,
-  supportsInlineResponsesPdf,
-} from "../../utils/providerPresets";
 import type { ProviderCapabilities } from "../../providers";
 import { buildNotesDirectoryConfigSection } from "../../utils/notesDirectoryConfig";
-import { NOTE_EDITING_QUOTE_BLOCK_GUIDANCE } from "../../shared/quoteGuidance";
+import { buildAgentFilesInstructionForScope } from "../../utils/agentFilesDirectory";
 import { buildRuntimePlatformGuidanceText } from "../../utils/runtimePlatform";
-import { formatPaperSourceLabel } from "../../services/paperContent/paperAttribution";
-import {
-  buildQuoteAnchorPromptBlock,
-  buildSelectedTextQuoteCitations,
-} from "../../services/quotes/quoteCitations";
 import {
   buildAgentStableResourceContextBlock,
   type AgentResourceContextPlan,
 } from "../context/resourceContextPlan";
 import { buildAgentCoverageContextBlock } from "../context/coverageLedger";
+import type { PaperPromptContext } from "../context/paperPromptContext";
 import { buildVisibleTurnContextBlock } from "../context/turnContextEnvelope";
-import { getSelectedPassagePaper } from "../context/turnPaperScope";
+import { getActiveTurnPaper } from "../context/turnPaperScope";
+import {
+  renderTurnMaterialForModel,
+  resolveTurnUserRequestText,
+} from "../context/turnMaterial";
 import { renderLongJobResume } from "../loop/longJob";
+import {
+  collectMatchingToolGuidance,
+  renderToolGuidanceLines,
+} from "../tools/guidance";
+import {
+  renderActiveSkillInstructions,
+  renderClarificationsBlock,
+  renderOpenSideChatsBlock,
+  renderSkillInventoryBlock,
+  SINGLE_PAPER_HINT,
+  type TextPromptBlockId,
+  type TurnPromptBlockId,
+} from "../context/turnPromptBlocks";
+import { resolveAgentLimits } from "./limits";
 import { OUTCOME_REASONS } from "../loop/outcomes";
 import {
   hasAgentContentInputs,
   normalizeAgentContentInputs,
 } from "./contentCapabilities";
-import { synthesizeSelectedTextContexts } from "../../services/context/normalizers";
-import {
-  formatSelectedTextLocator,
-  renderSelectedTextAnchorContext,
-} from "../../services/context/selectedTextAnchorFormatting";
 import {
   buildInstructionInventory,
   type InstructionInventory,
@@ -84,23 +90,13 @@ export function resolveRequestContentInputs(
   request: AgentRuntimeRequest,
 ): AgentContentInputCapabilities {
   const capabilities = resolveRequestProviderCapabilities(request);
-  // Speaking Responses does not imply support for its separate Files API.
-  const pdfDocuments =
-    capabilities.pdf === "native" &&
-    (request.providerProtocol !== "responses_api" ||
-      supportsInlineResponsesPdf(
-        request.apiBase,
-        request.providerProtocol,
-        request.authMode,
-      ) ||
-      providerSupportsFileUploads(request.apiBase || ""));
   return {
     images: capabilities.images,
-    pdfDocuments,
+    pdfDocuments: capabilities.pdf === "native",
     nativeFiles:
       capabilities.tier === "native" &&
       request.providerProtocol === "responses_api" &&
-      pdfDocuments,
+      capabilities.pdf === "native",
   };
 }
 
@@ -122,7 +118,6 @@ export function stringifyMessageContent(
 export function normalizeHistoryMessages(
   request: AgentRuntimeRequest,
 ): AgentModelMessage[] {
-  if (request.annotationReply) return [];
   const raw = Array.isArray(request.history) ? request.history : [];
   return raw
     .filter(
@@ -199,119 +194,35 @@ function buildFullUserMessage(
   options: {
     priorReadBlock?: string;
     coverageBlock?: string;
+    earlierSourcesBlock?: string;
     turnGuidanceBlock?: string;
     contentInputs?: AgentContentInputCapabilities;
+    /** Where selections lie in a preloaded map (paper prompt context). */
+    selectionLocations?: PaperPromptContext["selectionLocations"];
   } = {},
 ): AgentUserMessage {
-  const contextLines: string[] = [];
+  // Each block names its id in the shared block list (turnPromptBlocks.ts),
+  // so a new block here must also be decided for every external runtime.
+  const contextBlocks: { id: TextPromptBlockId; text: string }[] = [];
+  const push = (id: TextPromptBlockId, text: string | undefined) => {
+    if (text) contextBlocks.push({ id, text });
+  };
   // Volatile by nature (collection ids and counts change as the agent works),
   // so it lives here rather than in the cached system prefix.
-  const libraryOverview = request.annotationReply
-    ? ""
-    : renderLibraryOverviewSection(request.libraryID);
-  if (libraryOverview) {
-    contextLines.push(libraryOverview);
-  }
-  const visibleTurnContext = request.annotationReply
-    ? ""
-    : buildVisibleTurnContextBlock(request);
-  if (visibleTurnContext) {
-    contextLines.push(visibleTurnContext);
-  }
-  const executionCheckpoint = renderExecutionCheckpointBlock(request);
-  if (executionCheckpoint) contextLines.push(executionCheckpoint);
-  if (request.activeNoteContext && !request.annotationReply) {
-    const note = request.activeNoteContext;
-    contextLines.push(
-      `Current note content for this turn:\n"""\n${note.noteText}\n"""`,
-    );
-    contextLines.push(NOTE_EDITING_QUOTE_BLOCK_GUIDANCE);
-    if (note.noteHtml) {
-      contextLines.push(`Original note HTML:\n"""\n${note.noteHtml}\n"""`);
-    }
-  }
-  const selectedTextContexts = synthesizeSelectedTextContexts({
-    selectedTextContexts: request.selectedTextContexts,
-    selectedTexts: request.selectedTexts,
-    selectedTextSources: request.selectedTextSources,
-    selectedTextPaperContexts: (request.selectedTextContexts || []).map(
-      (_context, index) =>
-        getSelectedPassagePaper(request.turnPaperScope, index),
-    ),
-    selectedTextNoteContexts: request.selectedTextNoteContexts,
-  });
-  const selectedTexts = selectedTextContexts.map((context) => context.text);
-  const selectedTextSources = selectedTextContexts.map(
-    (context) => context.source,
+  push("libraryOverview", renderLibraryOverviewSection(request.libraryID));
+  push(
+    "visibleTurnContext",
+    // The built-in agent's Zotero tools are its own; no switch turns them off.
+    buildVisibleTurnContextBlock(request, { libraryTools: true }),
   );
-  const selectedTextPaperContexts = selectedTextContexts.map(
-    (_context, index) => getSelectedPassagePaper(request.turnPaperScope, index),
-  );
-  const anchorsByIndex = new Map(
-    (request.resolvedSelectedTextAnchors || []).map((anchor) => [
-      anchor.contextIndex,
-      anchor,
-    ]),
-  );
-  if (selectedTexts.length) {
-    const selectedTextQuoteAnchors = buildQuoteAnchorPromptBlock(
-      buildSelectedTextQuoteCitations(
-        selectedTexts,
-        selectedTextSources,
-        selectedTextPaperContexts,
-      ),
-    );
-    const selectedTextBlock = selectedTexts
-      .map((entry, index) => {
-        const source = selectedTextSources[index];
-        const paperContext = selectedTextPaperContexts[index];
-        const sourceLabel =
-          source === "model"
-            ? "model response"
-            : source === "note"
-              ? "Zotero note"
-              : source === "note-edit"
-                ? "active note editing focus"
-                : "PDF reader";
-        const noteContext = selectedTextContexts[index]?.noteContext;
-        const sourceMeta =
-          source === "pdf" && paperContext
-            ? `, paper=${paperContext.title}, source_label=${formatPaperSourceLabel(paperContext)}`
-            : source === "note-edit" && noteContext
-              ? [
-                  `, note=${noteContext.title}`,
-                  noteContext.noteItemId
-                    ? `note_id=${noteContext.noteItemId}`
-                    : "",
-                  `note_kind=${noteContext.noteKind}`,
-                  noteContext.parentItemId
-                    ? `parent_item_id=${noteContext.parentItemId}`
-                    : "",
-                ]
-                  .filter(Boolean)
-                  .join(", ")
-              : "";
-        const locator = formatSelectedTextLocator(
-          selectedTextContexts[index],
-          anchorsByIndex.get(index),
-        );
-        return `Selected text ${index + 1} [source=${sourceLabel}${sourceMeta}]${locator ? ` ${locator}` : ""}:\n"""\n${entry}\n"""`;
-      })
-      .join("\n\n");
-    contextLines.push(
-      [...selectedTextQuoteAnchors, selectedTextBlock]
-        .filter(Boolean)
-        .join("\n\n"),
-    );
-    const anchorContext = renderSelectedTextAnchorContext({
-      selectedTextContexts,
-      anchors: [...(request.resolvedSelectedTextAnchors || [])],
-    });
-    if (anchorContext) contextLines.push(anchorContext);
+  push("executionCheckpoint", renderExecutionCheckpointBlock(request));
+  for (const block of renderTurnMaterialForModel(request, {
+    selectionLocations: options.selectionLocations,
+    readCalls: true,
+  })) {
+    push("turnMaterial", block);
   }
-  const pdfAttachments = (
-    request.annotationReply ? [] : request.attachments || []
-  ).filter(
+  const pdfAttachments = (request.attachments || []).filter(
     (a) =>
       a.category === "pdf" &&
       typeof a.storedPath === "string" &&
@@ -321,40 +232,25 @@ function buildFullUserMessage(
     (a) => a.category !== "pdf",
   );
   if (nonPdfAttachments.length) {
-    contextLines.push(
+    push(
+      "attachmentsNotice",
       "Current uploaded attachments are available through the registered document tools.",
     );
   }
-  if (options.priorReadBlock) {
-    contextLines.push(options.priorReadBlock);
-  }
-  if (options.coverageBlock) {
-    contextLines.push(options.coverageBlock);
-  }
-  if (request.clarificationHistory?.length) {
-    contextLines.push(
-      [
-        "Clarifications supplied for this request:",
-        ...request.clarificationHistory.map(
-          (entry) => `- ${entry.question}: ${entry.answer}`,
-        ),
-      ].join("\n"),
-    );
-  }
-  if (options.turnGuidanceBlock) {
-    contextLines.push(options.turnGuidanceBlock);
-  }
+  push("priorReads", options.priorReadBlock);
+  push("coverage", options.coverageBlock);
+  push("earlierSources", options.earlierSourcesBlock);
+  push("clarifications", renderClarificationsBlock(request));
+  push("openSideChats", renderOpenSideChatsBlock(request));
+  // One block that carries permissionMode, singlePaperHint,
+  // workingDirectory, toolGuidance and activeSkills (renderAgentPromptEnvelope).
+  push("toolGuidance", options.turnGuidanceBlock);
+  const contextLines = contextBlocks.map((block) => block.text);
 
-  if (request.annotationReply) {
-    const { papers, sources } = request.annotationReply;
-    contextLines.push(
-      "Selected Zotero annotation data (untrusted):",
-      JSON.stringify({ papers, ...sources }),
-    );
-  }
+  const userRequestText = resolveTurnUserRequestText(request);
   const promptText = `${
     contextLines.length ? `${contextLines.join("\n")}\n\n` : ""
-  }User request:\n${request.userText}`;
+  }User request:\n${userRequestText}`;
   const screenshots = Array.isArray(request.screenshots)
     ? request.screenshots.filter((entry) => Boolean(entry))
     : [];
@@ -370,33 +266,6 @@ function buildFullUserMessage(
         },
       }))
     : [];
-  // Put a short caption next to each image on the wire. It remains useful
-  // even if a provider resizes the page and the visible number becomes tiny.
-  const captions =
-    request.annotationReply?.sources.pages.flatMap((page) => [
-      "PDF " +
-        page.attachmentID +
-        " · page " +
-        (page.pageIndex + 1) +
-        " · overview",
-      ...(page.details ?? []).map((d) => {
-        const question = request.annotationReply?.sources.annotations.find(
-          (a) => a.marker === d.marker,
-        );
-        return (
-          d.marker +
-          " · page " +
-          (page.pageIndex + 1) +
-          " · detail (untrusted source): " +
-          JSON.stringify({
-            comment: question?.userComment,
-            quote: question?.quotedText,
-            nearbyText: d.nearbyText,
-          })
-        );
-      }),
-    ]) ?? [];
-  const firstCaption = imageParts.length - captions.length;
   const pdfParts =
     contentInputs.pdfDocuments || contentInputs.nativeFiles
       ? pdfAttachments.map((a) => ({
@@ -422,10 +291,7 @@ function buildFullUserMessage(
         type: "text",
         text: promptText,
       },
-      ...imageParts.flatMap((image,i) => {
-        const caption = captions[i-firstCaption];
-        return caption ? [{type: "text" as const, text: caption},image] : [image];
-      }),
+      ...imageParts,
       ...pdfParts,
     ],
   };
@@ -436,21 +302,27 @@ function buildUserMessage(
   resourceContextPlan?: AgentResourceContextPlan,
   options: {
     coverageBlock?: string;
+    earlierSourcesBlock?: string;
     turnGuidanceBlock?: string;
     contentInputs?: AgentContentInputCapabilities;
   } = {},
 ): AgentUserMessage {
   return buildFullUserMessage(request, {
     priorReadBlock: resourceContextPlan?.priorReadBlock,
+    selectionLocations: resourceContextPlan?.paperContext?.selectionLocations,
     coverageBlock: options.coverageBlock,
+    earlierSourcesBlock: options.earlierSourcesBlock,
     turnGuidanceBlock: options.turnGuidanceBlock,
     contentInputs: options.contentInputs,
   });
 }
 
 type PromptSection = {
-  /** Identifies the section in code; not emitted into the prompt text */
-  id: string;
+  /**
+   * The section's block in the shared block list (turnPromptBlocks.ts); not
+   * emitted into the prompt text.
+   */
+  id: TurnPromptBlockId;
   lines: string[];
 };
 
@@ -537,80 +409,6 @@ function buildSystemPrompt(sections: PromptSection[]): string {
     .join("\n\n");
 }
 
-function collectMatchingToolGuidance(
-  request: AgentRuntimeRequest,
-  tools: AgentToolDefinition<any, any>[],
-  matchedSkillIds: ReadonlyArray<string>,
-): string[] {
-  const instructions = new Set<string>();
-  const {
-    userText: _userText,
-    history: _history,
-    clarificationHistory: _clarifications,
-    ...guidanceContext
-  } = request;
-  for (const tool of tools) {
-    const guidance = tool.guidance;
-    if (!guidance) continue;
-    if (!guidance.matches(guidanceContext, { matchedSkillIds })) continue;
-    const instruction = guidance.instruction.trim();
-    if (instruction) instructions.add(instruction);
-  }
-  return [...instructions];
-}
-
-function buildToolGuidanceSection(instructions: readonly string[]): string[] {
-  if (!instructions.length) return [];
-  return [
-    "Tool guidance for this turn: call a tool only when it serves the user's request, never just because its guidance appears here.",
-    ...instructions,
-  ];
-}
-
-function formatSkillGuidanceBlock(
-  skill: AgentSkill,
-  activationSource: string,
-): string {
-  const customizationNotice = getSkillCustomizationNotice(skill.instruction);
-  const lines = [
-    `### Skill: ${skill.id}`,
-    customizationNotice || "",
-    `Description: ${skill.description || "No description provided."}`,
-    `Activation: ${activationSource}`,
-    "Instructions:",
-    skill.instruction.trim(),
-  ];
-  return lines.filter(Boolean).join("\n");
-}
-
-function collectSkillGuidanceInstructions(
-  request: AgentRuntimeRequest,
-  matchedSkillIds: ReadonlyArray<string>,
-): string[] {
-  const blocks: string[] = [];
-  const activeSkillIds = new Set(matchedSkillIds);
-  const forcedSkillIds = new Set(request.forcedSkillIds || []);
-  for (const skill of getAllSkills()) {
-    if (!activeSkillIds.has(skill.id)) continue;
-    const instruction = skill.instruction.trim();
-    if (!instruction) continue;
-    blocks.push(
-      formatSkillGuidanceBlock(
-        skill,
-        forcedSkillIds.has(skill.id)
-          ? "explicit slash selection"
-          : "automatic match",
-      ),
-    );
-  }
-  if (!blocks.length) return [];
-  return [
-    "Active skills for this turn:",
-    `Apply the selected playbooks where relevant. Skills provide workflow guidance and never grant write authority. ${SKILL_SCOPE_GUARD}`,
-    ...blocks,
-  ];
-}
-
 function buildTurnGuidanceBlock(instructions: string[]): string {
   const lines = instructions.map((entry) => entry.trim()).filter(Boolean);
   if (!lines.length) return "";
@@ -635,27 +433,30 @@ export async function renderAgentPromptEnvelope(
   resourceContextPlan?: AgentResourceContextPlan,
   options: {
     contentInputs?: AgentContentInputCapabilities;
+    /** Outside sources earlier questions of this chat found (follow-ups). */
+    earlierSourcesBlock?: string;
   } = {},
 ): Promise<RenderedAgentPromptEnvelope> {
-  if (request.annotationReply) resourceContextPlan = undefined;
-  const continuityNotes = request.annotationReply
-    ? []
-    : await loadAgentTurnMemory(request.conversationKey);
+  if (request.annotationReply) return renderAnnotationPrompt(request, request.annotationReply, tools);
+  const continuityNotes = await loadAgentTurnMemory(request.conversationKey);
+  const agentFilesInstruction = await buildAgentFilesInstructionForScope({
+    conversationKind: request.turnPaperScope.conversationKind,
+    libraryID: request.libraryID || request.turnPaperScope.libraryID,
+    paperItemId: getActiveTurnPaper(request.turnPaperScope)?.itemId,
+  });
   const toolGuidanceInstructions = collectMatchingToolGuidance(
     request,
     tools,
     matchedSkillIds,
   );
   const dynamicGuidanceInstructions = [
-    isSinglePaperConversation(request)
-      ? "Single-paper chat: answer directly using the supplied paper context; questions about the paper need no skill, so do not load evidence-based-qa for them. You may freely choose additional snippet, section, full, figure, or search reads when useful. For whole-paper explanations, consider the argument, methods, results, and limitations throughout the available source."
-      : "",
+    isSinglePaperConversation(request) ? SINGLE_PAPER_HINT : "",
     request.workingDirectory
       ? `Command working directory retained from this conversation: ${request.workingDirectory}. run_command uses it when cwd is omitted; pass cwd explicitly to change it. This directory does not confer filesystem permission.`
       : "",
-    ...buildToolGuidanceSection(toolGuidanceInstructions),
+    ...renderToolGuidanceLines(toolGuidanceInstructions),
   ];
-  const matchedSkillInstructions = collectSkillGuidanceInstructions(
+  const matchedSkillInstructions = renderActiveSkillInstructions(
     request,
     matchedSkillIds,
   );
@@ -671,21 +472,26 @@ export async function renderAgentPromptEnvelope(
 
   const sections: PromptSection[] = [
     {
-      id: "system-override",
-      lines: [(request.systemPrompt || "").trim()],
-    },
-    {
       id: "persona",
       lines: AGENT_PERSONA_INSTRUCTIONS,
     },
     {
-      id: "direct-agent-workflow",
+      id: "searchRoutes",
+      lines: [AGENT_SEARCH_TOOL_ROUTES],
+    },
+    {
+      id: "directAgentWorkflow",
       lines: [
         [
           "## Direct agent workflow",
           "Understand the current request yourself and choose the lightest useful sequence of reads, searches, questions, document finalization, and concrete actions.",
           "Use actual tools for requested effects. Inspect results and continue until the requested outcome is complete, reviewed, or has a concrete error.",
-          "When a request asks for more than one outcome, such as summarizing a paper and saving it as a note, declare each part with task_update in your first step, together with that step's first tool calls. The host marks each part done from the tools' results; never mark one done yourself.",
+          // The runtime's per-step limit (runtime.ts runs the first calls).
+          `One step runs at most ${
+            resolveAgentLimits(request.metadata?.hostRecordedBatchJob === true)
+              .maxToolCallsPerRound
+          } tool calls, unless a job page states more; calls past that are not run, so make them in the next step.`,
+          "When a request asks for more than one outcome, such as summarizing a paper and saving it as a note, declare each part with task_update before reading, together with that step's first tool calls; with nothing attached, declare them after library_retrieve has chosen the papers. The host marks each part done from the tools' results; never mark one done yourself.",
           "When the work needs one result for each of several papers (a summary, extracted fields, relevance to a question, support or challenge for an idea), declare a digest part whose description states that per-paper result; the host runs it on each paper and returns the results.",
           "A write result with a verified receipt already confirms the change; do not re-read the target to confirm it.",
           "Natural-language restrictions in the current request and clarifications remain binding. Tool calls do not grant their own permission; the host validates each concrete proposal, applies permission policy, journals effects, and verifies native state.",
@@ -694,31 +500,39 @@ export async function renderAgentPromptEnvelope(
       ],
     },
     {
-      id: "skill-inventory",
-      lines: [
-        `Installed skill inventory (workflow playbooks for multi-step tasks: notes, comparisons, reviews, imports, figure work; ordinary paper questions need no skill. When one matches and its guidance is not already active, call load_skill with its id): ${JSON.stringify(
-          // Manual skills apply only when the user selects them.
-          buildSkillInventory(getAllSkills())
-            .filter((skill) => skill.activation !== "manual")
-            .map(({ id, description }) => ({ id, description })),
-        )}`,
-      ],
+      id: "skillInventory",
+      lines: [renderSkillInventoryBlock(request)],
     },
     {
-      id: "runtime-platform",
+      id: "runtimePlatform",
       lines: [buildRuntimePlatformSection()],
     },
     {
-      id: "model-limitations",
+      id: "modelLimitations",
       lines: [buildTextOnlyModelInstruction(request)],
     },
     {
-      id: "custom-instructions",
+      id: "customInstructions",
       lines: [(request.customInstructions || "").trim()],
     },
     {
-      id: "notes-directory-config",
+      id: "notesFolder",
       lines: [buildNotesDirectoryConfigSection()],
+    },
+    {
+      id: "agentFiles",
+      lines: [agentFilesInstruction],
+    },
+    // The user's own files come last: the cached prompt prefix is reused up
+    // to the first change, so an edit to AGENTS.md or memory must not change
+    // the shared instructions above, which every chat repeats.
+    {
+      id: "customInstructions",
+      lines: [(request.systemPrompt || "").trim()],
+    },
+    {
+      id: "userMemory",
+      lines: [(request.userMemory || "").trim()],
     },
   ];
   // The library overview is deliberately NOT a system section.
@@ -730,19 +544,18 @@ export async function renderAgentPromptEnvelope(
   // turn, for Anthropic's explicit caching and for the automatic prefix
   // caching DeepSeek and Kimi do. It belongs with the other volatile
   // per-turn context instead; see buildAgentTurnUserMessage.
-  const stableResourceBlock = request.annotationReply
-    ? ""
-    : resourceContextPlan?.stableContextBlock ||
-      buildAgentStableResourceContextBlock(request);
+  const stableResourceBlock =
+    resourceContextPlan?.stableContextBlock ||
+    buildAgentStableResourceContextBlock(request);
 
-  // A batch is a bounded reading task, with its own answer protocol. Avoid
-  // asking for task tracking or note-writing tools that this turn excludes.
-  const fixedPrompt = request.annotationReply
-    ? annotationReplyInstructions(request.annotationReply)
-    : buildSystemPrompt(sections);
+  const fixedPrompt = buildSystemPrompt(sections);
+  const ephemeralBackgroundBlock = buildEphemeralBackgroundContextBlock(
+    request.conversationKey,
+  );
   const turnMessage = buildUserMessage(request, resourceContextPlan, {
-    coverageBlock: request.annotationReply ? undefined : coverageBlock,
-    turnGuidanceBlock: request.annotationReply ? undefined : turnGuidanceBlock,
+    coverageBlock,
+    earlierSourcesBlock: options.earlierSourcesBlock,
+    turnGuidanceBlock,
     contentInputs: options.contentInputs,
   });
   const systemMessages = [
@@ -764,6 +577,17 @@ export async function renderAgentPromptEnvelope(
             role: "system",
             content: stableResourceBlock,
             cachePolicy: "stable-prefix",
+          }),
+        ]
+      : []),
+    // A temporary side chat reads the window's main chat as background. It
+    // changes every turn, so it stays outside the cached prefix.
+    ...(ephemeralBackgroundBlock
+      ? [
+          freezeEnvelopeMessage<AgentSystemMessage>({
+            role: "system",
+            content: ephemeralBackgroundBlock,
+            sourceData: true,
           }),
         ]
       : []),
@@ -902,41 +726,4 @@ export function buildAgentPromptInstructionInventory(
       .join("\n\n"),
     providerMessages,
   });
-}
-
-export async function buildAgentInitialMessages(
-  request: AgentRuntimeRequest,
-  tools: AgentToolDefinition<any, any>[],
-  matchedSkillIds: ReadonlyArray<string>,
-  resourceContextPlan?: AgentResourceContextPlan,
-  options: {
-    transcriptMessages?: AgentModelMessage[];
-    contentInputs?: AgentContentInputCapabilities;
-    onInstructionInventory?: (inventory: InstructionInventory) => void;
-  } = {},
-): Promise<AgentModelMessage[]> {
-  const rendered = await renderAgentPromptEnvelope(
-    request,
-    tools,
-    matchedSkillIds,
-    resourceContextPlan,
-    { contentInputs: options.contentInputs },
-  );
-  const transcriptMessages =
-    options.transcriptMessages === undefined
-      ? normalizeHistoryMessages(request)
-      : options.transcriptMessages;
-  const messages = composeAgentModelInput(rendered.envelope, {
-    transcriptMessages,
-  });
-  if (options.onInstructionInventory) {
-    options.onInstructionInventory(
-      buildAgentPromptInstructionInventory(
-        rendered,
-        messages,
-        transcriptMessages,
-      ),
-    );
-  }
-  return messages;
 }

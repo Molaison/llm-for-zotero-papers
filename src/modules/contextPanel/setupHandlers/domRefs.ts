@@ -6,10 +6,8 @@ export type PanelDomRefs = {
   modelBtn: HTMLButtonElement | null;
   modelSlot: HTMLDivElement | null;
   modelMenu: HTMLDivElement | null;
-  reasoningBtn: HTMLButtonElement | null;
   runtimeModeBtn: HTMLButtonElement | null;
-  reasoningSlot: HTMLDivElement | null;
-  reasoningMenu: HTMLDivElement | null;
+  runtimeMenu: HTMLDivElement | null;
   actionsRow: HTMLDivElement | null;
   actionsLeft: HTMLDivElement | null;
   actionsRight: HTMLDivElement | null;
@@ -19,6 +17,9 @@ export type PanelDomRefs = {
   remoteHistoryBtn: HTMLButtonElement | null;
   restoreHistoryBtn: HTMLButtonElement | null;
   clearBtn: HTMLButtonElement | null;
+  /** The Stacked header's More button and its menu. */
+  headerMoreBtn: HTMLButtonElement | null;
+  headerMoreMenu: HTMLDivElement | null;
   titleStatic: HTMLDivElement | null;
   historyBar: HTMLDivElement | null;
   historyNewBtn: HTMLButtonElement | null;
@@ -39,9 +40,6 @@ export type PanelDomRefs = {
   historyUndoText: HTMLSpanElement | null;
   historyUndoBtn: HTMLButtonElement | null;
   topToast: HTMLDivElement | null;
-  runtimeSystemControls: HTMLDivElement | null;
-  codexSystemToggleBtn: HTMLButtonElement | null;
-  claudeSystemToggleBtn: HTMLButtonElement | null;
   selectTextBtn: HTMLButtonElement | null;
   screenshotBtn: HTMLButtonElement | null;
   uploadBtn: HTMLButtonElement | null;
@@ -49,8 +47,11 @@ export type PanelDomRefs = {
   slashMenu: HTMLDivElement | null;
   slashUploadOption: HTMLButtonElement | null;
   slashReferenceOption: HTMLButtonElement | null;
+  slashPastConversationOption: HTMLButtonElement | null;
   slashPdfPageOption: HTMLButtonElement | null;
   slashPdfMultiplePagesOption: HTMLButtonElement | null;
+  slashSideChatOption: HTMLButtonElement | null;
+  slashSideQuestionOption: HTMLButtonElement | null;
   imagePreview: HTMLDivElement | null;
   contextPreviews: HTMLDivElement | null;
   selectedContextList: HTMLDivElement | null;
@@ -95,6 +96,7 @@ export type PanelDomRefs = {
   tokenUsageEl: HTMLElement | null;
   chatBox: HTMLDivElement | null;
   panelRoot: HTMLDivElement | null;
+  textSizeBtn: HTMLButtonElement | null;
 };
 
 export function getPanelDomRefs(body: Element): PanelDomRefs {
@@ -105,6 +107,9 @@ export function getPanelDomRefs(body: Element): PanelDomRefs {
     ) as HTMLDivElement | null,
     sendBtn: body.querySelector("#llm-send") as HTMLButtonElement | null,
     cancelBtn: body.querySelector("#llm-cancel") as HTMLButtonElement | null,
+    textSizeBtn: body.querySelector(
+      "#llm-text-size",
+    ) as HTMLButtonElement | null,
     modelBtn: body.querySelector(
       "#llm-model-toggle",
     ) as HTMLButtonElement | null,
@@ -112,17 +117,11 @@ export function getPanelDomRefs(body: Element): PanelDomRefs {
       "#llm-model-dropdown",
     ) as HTMLDivElement | null,
     modelMenu: body.querySelector("#llm-model-menu") as HTMLDivElement | null,
-    reasoningBtn: body.querySelector(
-      "#llm-reasoning-toggle",
-    ) as HTMLButtonElement | null,
     runtimeModeBtn: body.querySelector(
       "#llm-runtime-mode-toggle",
     ) as HTMLButtonElement | null,
-    reasoningSlot: body.querySelector(
-      "#llm-reasoning-dropdown",
-    ) as HTMLDivElement | null,
-    reasoningMenu: body.querySelector(
-      "#llm-reasoning-menu",
+    runtimeMenu: body.querySelector(
+      "#llm-runtime-menu",
     ) as HTMLDivElement | null,
     actionsRow: body.querySelector(".llm-actions") as HTMLDivElement | null,
     actionsLeft: body.querySelector(
@@ -143,6 +142,12 @@ export function getPanelDomRefs(body: Element): PanelDomRefs {
       "#llm-restore-history",
     ) as HTMLButtonElement | null,
     clearBtn: body.querySelector("#llm-clear") as HTMLButtonElement | null,
+    headerMoreBtn: body.querySelector(
+      "#llm-header-more",
+    ) as HTMLButtonElement | null,
+    headerMoreMenu: body.querySelector(
+      "#llm-header-more-menu",
+    ) as HTMLDivElement | null,
     titleStatic: body.querySelector(
       "#llm-title-static",
     ) as HTMLDivElement | null,
@@ -196,15 +201,6 @@ export function getPanelDomRefs(body: Element): PanelDomRefs {
       "#llm-history-undo-btn",
     ) as HTMLButtonElement | null,
     topToast: body.querySelector("#llm-top-toast") as HTMLDivElement | null,
-    runtimeSystemControls: body.querySelector(
-      "#llm-runtime-system-controls",
-    ) as HTMLDivElement | null,
-    codexSystemToggleBtn: body.querySelector(
-      "#llm-codex-system-toggle",
-    ) as HTMLButtonElement | null,
-    claudeSystemToggleBtn: body.querySelector(
-      "#llm-claude-system-toggle",
-    ) as HTMLButtonElement | null,
     selectTextBtn: body.querySelector(
       "#llm-select-text",
     ) as HTMLButtonElement | null,
@@ -224,11 +220,20 @@ export function getPanelDomRefs(body: Element): PanelDomRefs {
     slashReferenceOption: body.querySelector(
       "#llm-slash-reference-option",
     ) as HTMLButtonElement | null,
+    slashPastConversationOption: body.querySelector(
+      "#llm-slash-past-conversation-option",
+    ) as HTMLButtonElement | null,
     slashPdfPageOption: body.querySelector(
       "#llm-slash-pdf-page-option",
     ) as HTMLButtonElement | null,
     slashPdfMultiplePagesOption: body.querySelector(
       "#llm-slash-pdf-multiple-pages-option",
+    ) as HTMLButtonElement | null,
+    slashSideChatOption: body.querySelector(
+      "#llm-slash-side-chat-option",
+    ) as HTMLButtonElement | null,
+    slashSideQuestionOption: body.querySelector(
+      "#llm-slash-btw-option",
     ) as HTMLButtonElement | null,
     imagePreview: body.querySelector(
       "#llm-image-preview",

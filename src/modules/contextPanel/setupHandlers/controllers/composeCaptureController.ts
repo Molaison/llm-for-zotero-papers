@@ -1,19 +1,16 @@
 import { t } from "../../../../utils/i18n";
 import { registerAddonDialog } from "../../../../utils/dialogRegistry";
 import { MAX_SELECTED_IMAGES } from "../../constants";
-import {
-  activeContextPanels,
-  selectedImageCache,
-  selectedImagePreviewActiveIndexCache,
-  selectedImagePreviewExpandedCache,
-} from "../../state";
+import { MAX_ATTACHED_CONVERSATIONS } from "../../../../services/context/normalizers";
+import { activeContextPanels } from "../../state";
+import { composeContextStore } from "../../contexts/composeContextStore";
 import {
   getActiveContextAttachmentFromTabs,
   getActiveReaderSelectionText,
 } from "../../contextResolution";
 import { getActiveReaderForSelectedTab } from "../../../../services/pdf/zoteroReaderTabs";
 import { resolvePaperContextRefFromAttachment } from "../../../../services/paperContent/paperAttribution";
-import { getCurrentSelectionPageLocationFromReader } from "../../livePdfSelectionLocator";
+import { getCurrentSelectionPageLocationFromReader } from "../../../../services/pdf/livePdfSelectionLocator";
 import { includeReaderSelectedText } from "../../readerTextInclusion";
 import {
   captureScreenshotSelection,
@@ -27,7 +24,6 @@ import {
 import {
   isFloatingMenuOpen,
   MODEL_MENU_OPEN_CLASS,
-  REASONING_MENU_OPEN_CLASS,
   RETRY_MODEL_MENU_OPEN_CLASS,
   setFloatingMenuOpen,
 } from "./menuController";
@@ -36,6 +32,7 @@ import {
   isPanelOperationLeaseCurrent,
   requireCurrentPanelOwnership,
 } from "../../panelHostOwnership";
+import { attachSideChatFromSlashItem } from "../../sideChatSlashItem";
 
 type StatusLevel = "ready" | "warning" | "error" | "sending";
 type ActiveAtToken = { slashStart: number; caretEnd: number } | null;
@@ -49,10 +46,18 @@ type ComposeCaptureControllerDeps = {
   slashMenu: HTMLDivElement | null;
   slashUploadOption: HTMLButtonElement | null;
   slashReferenceOption: HTMLButtonElement | null;
+  slashPastConversationOption?: HTMLButtonElement | null;
+  /** Opens the past conversation picker. */
+  openPastConversationPicker?: () => void;
+  /** How many past chats the composer holds now. */
+  getAttachedConversationCount?: () => number;
   slashPdfPageOption: HTMLButtonElement | null;
   slashPdfMultiplePagesOption: HTMLButtonElement | null;
+  slashSideChatOption?: HTMLButtonElement | null;
+  /** "/btw": opens a new side chat ready to type in. */
+  slashSideQuestionOption?: HTMLButtonElement | null;
+  openSideChatFromComposer?: () => void;
   modelMenu: HTMLDivElement | null;
-  reasoningMenu: HTMLDivElement | null;
   retryModelMenu: HTMLDivElement | null;
   getItem: () => Zotero.Item | null;
   getConversationKey: (item: Zotero.Item) => number;
@@ -88,10 +93,12 @@ export function attachComposeCaptureController(
     slashMenu,
     slashUploadOption,
     slashReferenceOption,
+    slashPastConversationOption,
     slashPdfPageOption,
     slashPdfMultiplePagesOption,
+    slashSideChatOption,
+    slashSideQuestionOption,
     modelMenu,
-    reasoningMenu,
     retryModelMenu,
   } = deps;
 
@@ -120,8 +127,6 @@ export function attachComposeCaptureController(
 
   const closeModelMenu = () =>
     setFloatingMenuOpen(modelMenu, MODEL_MENU_OPEN_CLASS, false);
-  const closeReasoningMenu = () =>
-    setFloatingMenuOpen(reasoningMenu, REASONING_MENU_OPEN_CLASS, false);
   const closeRetryModelMenu = () =>
     setFloatingMenuOpen(retryModelMenu, RETRY_MODEL_MENU_OPEN_CLASS, false);
 
@@ -181,7 +186,6 @@ export function attachComposeCaptureController(
       event.stopPropagation();
 
       if (!captureOwnershipLease("add-reader-text")) return;
-      deps.closeSlashMenu();
 
       const currentItem = activeContextPanels.get(body)?.() ?? deps.getItem();
       const root = body.querySelector("#llm-main") as HTMLDivElement | null;
@@ -249,7 +253,6 @@ export function attachComposeCaptureController(
     screenshotBtn.addEventListener("click", async (event: Event) => {
       event.preventDefault();
       event.stopPropagation();
-      deps.closeSlashMenu();
       const ownership = captureOwnershipLease("capture-screenshot");
       if (!ownership) return;
       const { item } = ownership;
@@ -280,7 +283,7 @@ export function attachComposeCaptureController(
         !!mainWindow.document.documentElement,
       );
 
-      const currentImages = selectedImageCache.get(item.id) || [];
+      const currentImages = composeContextStore.images.list(item.id);
       if (currentImages.length >= MAX_SELECTED_IMAGES) {
         setStatus(
           `Maximum ${MAX_SELECTED_IMAGES} screenshots allowed`,
@@ -293,7 +296,7 @@ export function attachComposeCaptureController(
 
       try {
         deps.log("Screenshot: Starting capture selection...");
-        const dataUrl = await captureScreenshotSelection(mainWindow);
+        const dataUrl = (await captureScreenshotSelection(mainWindow))?.dataUrl;
         deps.log(
           "Screenshot: Capture returned:",
           dataUrl ? "image data" : "null",
@@ -305,22 +308,21 @@ export function attachComposeCaptureController(
           ) {
             return;
           }
-          const existingImages = selectedImageCache.get(item.id) || [];
+          const existingImages = composeContextStore.images.list(item.id);
           const nextImages = [...existingImages, optimized].slice(
             0,
             MAX_SELECTED_IMAGES,
           );
-          selectedImageCache.set(item.id, nextImages);
-          const expandedBeforeCapture = selectedImagePreviewExpandedCache.get(
-            item.id,
-          );
-          selectedImagePreviewExpandedCache.set(
+          composeContextStore.images.set(item.id, nextImages);
+          const expandedBeforeCapture =
+            composeContextStore.imagePreviewExpanded.get(item.id);
+          composeContextStore.imagePreviewExpanded.set(
             item.id,
             typeof expandedBeforeCapture === "boolean"
               ? expandedBeforeCapture
               : false,
           );
-          selectedImagePreviewActiveIndexCache.set(
+          composeContextStore.imagePreviewActiveIndex.set(
             item.id,
             nextImages.length - 1,
           );
@@ -366,17 +368,6 @@ export function attachComposeCaptureController(
     );
   };
 
-  // Escape belongs to the open add menu, not the surrounding request controls.
-  const closeAddMenuOnEscape = (event: KeyboardEvent) => {
-    if (event.key !== "Escape" || !isFloatingMenuOpen(slashMenu)) return;
-    event.preventDefault();
-    event.stopPropagation();
-    deps.closeSlashMenu();
-    uploadBtn?.focus({ preventScroll: true });
-  };
-  uploadBtn?.addEventListener("keydown", closeAddMenuOnEscape);
-  slashMenu?.addEventListener("keydown", closeAddMenuOnEscape);
-
   if (uploadBtn && uploadInput) {
     uploadBtn.addEventListener("click", (event: Event) => {
       event.preventDefault();
@@ -392,7 +383,6 @@ export function attachComposeCaptureController(
       }
       closeRetryModelMenu();
       closeModelMenu();
-      closeReasoningMenu();
       deps.closeHistoryNewMenu();
       deps.closeHistoryMenu();
       deps.closeResponseMenu();
@@ -421,6 +411,27 @@ export function attachComposeCaptureController(
     });
   }
 
+  if (slashSideChatOption) {
+    slashSideChatOption.addEventListener("click", (event: Event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (slashSideChatOption.disabled) return;
+      deps.consumeActiveActionToken();
+      deps.closeSlashMenu();
+      attachSideChatFromSlashItem(body);
+    });
+  }
+
+  if (slashSideQuestionOption) {
+    slashSideQuestionOption.addEventListener("click", (event: Event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      deps.consumeActiveActionToken();
+      deps.closeSlashMenu();
+      deps.openSideChatFromComposer?.();
+    });
+  }
+
   if (slashReferenceOption) {
     slashReferenceOption.addEventListener("click", (event: Event) => {
       event.preventDefault();
@@ -428,6 +439,23 @@ export function attachComposeCaptureController(
       deps.consumeActiveActionToken();
       deps.closeSlashMenu();
       openReferenceSlashFromMenu();
+    });
+  }
+
+  if (slashPastConversationOption) {
+    slashPastConversationOption.addEventListener("click", (event: Event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      deps.consumeActiveActionToken();
+      deps.closeSlashMenu();
+      if (
+        (deps.getAttachedConversationCount?.() ?? 0) >=
+        MAX_ATTACHED_CONVERSATIONS
+      ) {
+        setStatus(t("Up to 3 past chats per message"), "warning");
+        return;
+      }
+      deps.openPastConversationPicker?.();
     });
   }
 
@@ -445,7 +473,7 @@ export function attachComposeCaptureController(
         setStatus(getScreenshotDisabledHint(currentModel), "error");
         return;
       }
-      const currentImages = selectedImageCache.get(item.id) || [];
+      const currentImages = composeContextStore.images.list(item.id);
       if (currentImages.length >= MAX_SELECTED_IMAGES) {
         setStatus(`Maximum ${MAX_SELECTED_IMAGES} images allowed`, "error");
         return;
@@ -463,18 +491,20 @@ export function attachComposeCaptureController(
           if (!isOwnershipLeaseCurrent(ownership, "capture-pdf-page-commit")) {
             return;
           }
-          const existingImages = selectedImageCache.get(item.id) || [];
+          const existingImages = composeContextStore.images.list(item.id);
           const nextImages = [...existingImages, optimized].slice(
             0,
             MAX_SELECTED_IMAGES,
           );
-          selectedImageCache.set(item.id, nextImages);
-          const expandedBefore = selectedImagePreviewExpandedCache.get(item.id);
-          selectedImagePreviewExpandedCache.set(
+          composeContextStore.images.set(item.id, nextImages);
+          const expandedBefore = composeContextStore.imagePreviewExpanded.get(
+            item.id,
+          );
+          composeContextStore.imagePreviewExpanded.set(
             item.id,
             typeof expandedBefore === "boolean" ? expandedBefore : false,
           );
-          selectedImagePreviewActiveIndexCache.set(
+          composeContextStore.imagePreviewActiveIndex.set(
             item.id,
             nextImages.length - 1,
           );
@@ -511,7 +541,7 @@ export function attachComposeCaptureController(
           setStatus(getScreenshotDisabledHint(currentModel), "error");
           return;
         }
-        const currentImages = selectedImageCache.get(item.id) || [];
+        const currentImages = composeContextStore.images.list(item.id);
         const remaining = MAX_SELECTED_IMAGES - currentImages.length;
         if (remaining <= 0) {
           setStatus(`Maximum ${MAX_SELECTED_IMAGES} images allowed`, "error");
@@ -619,20 +649,20 @@ export function attachComposeCaptureController(
             ) {
               return;
             }
-            const existingImages = selectedImageCache.get(item.id) || [];
+            const existingImages = composeContextStore.images.list(item.id);
             const nextImages = [...existingImages, ...optimized].slice(
               0,
               MAX_SELECTED_IMAGES,
             );
-            selectedImageCache.set(item.id, nextImages);
-            const expandedBefore = selectedImagePreviewExpandedCache.get(
+            composeContextStore.images.set(item.id, nextImages);
+            const expandedBefore = composeContextStore.imagePreviewExpanded.get(
               item.id,
             );
-            selectedImagePreviewExpandedCache.set(
+            composeContextStore.imagePreviewExpanded.set(
               item.id,
               typeof expandedBefore === "boolean" ? expandedBefore : true,
             );
-            selectedImagePreviewActiveIndexCache.set(
+            composeContextStore.imagePreviewActiveIndex.set(
               item.id,
               nextImages.length - 1,
             );

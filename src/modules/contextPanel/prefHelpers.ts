@@ -3,7 +3,9 @@ import { isValidReasoningLevelId } from "../../modelCapabilities";
 import {
   config,
   ASSISTANT_NOTE_MAP_PREF_KEY,
+  BUILTIN_LIBRARY_SHORTCUT_FILES,
   BUILTIN_SHORTCUT_FILES,
+  type BuiltinShortcut,
   buildDefaultUpstreamGlobalConversationKey,
   CUSTOM_SHORTCUT_ID_PREFIX,
   FONT_SCALE_DEFAULT_PERCENT,
@@ -35,14 +37,11 @@ import {
   webChatIsolatedConversationKeys,
 } from "./state";
 import {
-  deriveProviderLabel,
   getDefaultModelEntry,
   getLastUsedModelEntryId,
   getModelEntryById,
-  getModelProviderGroups,
   getRuntimeModelEntries,
   setLastUsedModelEntryId,
-  type ModelProviderGroup,
   type RuntimeModelEntry,
 } from "../../utils/modelProviders";
 import {
@@ -50,26 +49,57 @@ import {
   STANDALONE_SIDEBAR_DEFAULT_WIDTH_PX,
 } from "./standaloneWindowSizing";
 import {
+  parsePinnedPaperIDs,
+  serializePinnedPaperIDs,
+} from "./standalonePinnedPapers";
+import {
+  parseStandaloneSidebarGroupKeys,
+  parseStandaloneSidebarGroupOrder,
+  parseStandaloneSidebarSectionOptions,
+  serializeStandaloneSidebarGroupOrder,
+  serializeStandaloneSidebarSectionOptions,
+  type StandaloneSidebarGroupKey,
+  type StandaloneSidebarSectionOptions,
+} from "./standaloneSidebarSort";
+import {
   forgetPaperRestoreTarget,
   getPaperRestoreTarget,
   rememberPaperRestoreTarget,
 } from "../../shared/paperConversationRestore";
-
-type ZoteroPrefsAPI = {
-  get?: (key: string, global?: boolean) => unknown;
-  set?: (key: string, value: unknown, global?: boolean) => void;
-  clear?: (key: string, global?: boolean) => void;
-};
-
-function getZoteroPrefs(): ZoteroPrefsAPI | null {
-  return (
-    (Zotero as unknown as { Prefs?: ZoteroPrefsAPI } | undefined)?.Prefs || null
-  );
-}
+import { collapseWhitespace } from "../../core/values";
+import { getZoteroPrefs } from "../../utils/pluginPrefs";
 
 export function getStringPref(key: string): string {
   const value = getZoteroPrefs()?.get?.(`${config.prefsPrefix}.${key}`, true);
   return typeof value === "string" ? value : "";
+}
+
+export function setStringPref(key: string, value: string): void {
+  getZoteroPrefs()?.set?.(`${config.prefsPrefix}.${key}`, value, true);
+}
+
+export function getNumberPref(key: string): number | null {
+  const value = getZoteroPrefs()?.get?.(`${config.prefsPrefix}.${key}`, true);
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+export function setNumberPref(key: string, value: number): void {
+  getZoteroPrefs()?.set?.(`${config.prefsPrefix}.${key}`, value, true);
+}
+
+/** Clears a user value so the pref reads its default again. */
+export function clearPref(key: string): void {
+  const prefs = getZoteroPrefs();
+  const prefName = `${config.prefsPrefix}.${key}`;
+  if (typeof prefs?.clear === "function") {
+    try {
+      prefs.clear(prefName, true);
+      return;
+    } catch {
+      // Fall through: test stubs and older APIs take an empty value.
+    }
+  }
+  prefs?.set?.(prefName, "", true);
 }
 
 export function getBoolPref(key: string, defaultValue = false): boolean {
@@ -84,7 +114,7 @@ export function getBoolPref(key: string, defaultValue = false): boolean {
 }
 
 export function getAgentModeEnabled(): boolean {
-  return getBoolPref("enableAgentMode", false);
+  return getBoolPref("enableAgentMode", true);
 }
 
 export function getClaudeCodeModeEnabled(): boolean {
@@ -99,9 +129,19 @@ const LAST_REASONING_EXPANDED_PREF_KEY = "lastReasoningExpanded";
 const LAST_CONVERSATION_MODE_MAP_PREF_KEY = "lastUsedConversationModeMap";
 const LAST_GLOBAL_CONVERSATION_MAP_PREF_KEY = "lastUsedGlobalConversationMap";
 const PANEL_FONT_SCALE_PREF_KEY = "panelFontScale";
+const SIDE_READER_TEXT_SIZE_PREF_KEY = "sideReaderTextSize";
 const STANDALONE_SIDEBAR_WIDTH_PREF_KEY = "standaloneSidebarWidth";
+const STANDALONE_CHAT_WIDTH_PREF_KEY = "standaloneChatWidth";
+const STANDALONE_PINNED_PAPERS_PREF_KEY = "standalonePinnedPapers";
+const STANDALONE_SIDEBAR_GROUP_ORDER_PREF_KEY = "standaloneSidebarGroupOrder";
+const STANDALONE_SIDEBAR_SECTION_OPTIONS_PREF_KEY =
+  "standaloneSidebarSectionOptions";
+const STANDALONE_SIDEBAR_PINNED_COLLAPSED_PREF_KEY =
+  "standaloneSidebarPinnedCollapsed";
+const STANDALONE_SIDEBAR_COLLAPSED_GROUPS_PREF_KEY =
+  "standaloneSidebarCollapsedGroups";
 const SHORTCUT_DEFAULTS_MIGRATION_PREF_KEY = "shortcutDefaultsMigrationVersion";
-const SHORTCUT_DEFAULTS_MIGRATION_VERSION = 3;
+const SHORTCUT_DEFAULTS_MIGRATION_VERSION = 2;
 const MESSAGE_LINE_SPACING_PREF_KEY = "messageLineSpacing";
 const MESSAGE_PARAGRAPH_SPACING_PREF_KEY = "messageParagraphSpacing";
 const MESSAGE_WORD_SPACING_PREF_KEY = "messageWordSpacing";
@@ -132,7 +172,7 @@ const GENERIC_FONT_FAMILIES = new Set([
  * vocabulary, and is the same one the editor warns against, so "will be
  * remembered" means the same thing in both places.
  */
-function isReasoningLevelSelection(
+export function isReasoningLevelSelection(
   value: string,
 ): value is ReasoningLevelSelection {
   return isValidReasoningLevelId(value);
@@ -155,6 +195,12 @@ const REASONING_PROVIDER_SELECTION_KEYS = new Set([
 
 const BUILTIN_SHORTCUT_IDS = new Set<string>(
   BUILTIN_SHORTCUT_FILES.map((shortcut) => shortcut.id),
+);
+/** No shortcut the user made may take one of these IDs, in either list. */
+const ALL_BUILTIN_SHORTCUT_IDS = new Set<string>(
+  [...BUILTIN_SHORTCUT_FILES, ...BUILTIN_LIBRARY_SHORTCUT_FILES].map(
+    (shortcut) => shortcut.id,
+  ),
 );
 const BUILTIN_IDS_RESTORED_ON_MIGRATION = new Set<string>(["mermaid-diagram"]);
 const KNOWN_OLD_BUILTIN_PROMPTS: Record<string, string[]> = {
@@ -233,6 +279,25 @@ function getLastReasoningLevelByProviderMap(): Record<string, string> {
   } catch (_err) {
     return {};
   }
+}
+
+/** Every provider's last-used reasoning level, keyed by normalized provider. */
+export function getLastUsedReasoningLevelsByProvider(): Record<
+  string,
+  ReasoningLevelSelection
+> {
+  return getLastReasoningLevelByProviderMap() as Record<
+    string,
+    ReasoningLevelSelection
+  >;
+}
+
+/** The normalized provider key a last-used reasoning level is stored under. */
+export function normalizeReasoningProviderSelectionKey(
+  provider: string,
+): string | null {
+  const normalized = provider.trim().toLowerCase();
+  return REASONING_PROVIDER_SELECTION_KEYS.has(normalized) ? normalized : null;
 }
 
 export function getLastUsedReasoningLevelForProvider(
@@ -457,25 +522,23 @@ export function removeLastUsedPaperConversationKey(
   forgetPaperRestoreTarget({ system: "upstream", libraryID, paperItemID });
 }
 
-export function getModelConfigGroups(): ModelProviderGroup[] {
-  return getModelProviderGroups();
-}
-
 export function getAvailableModelEntries(): RuntimeModelEntry[] {
   return getRuntimeModelEntries();
 }
 
 export function getSelectedModelEntry(): RuntimeModelEntry | null {
-  const entries = getRuntimeModelEntries();
-  if (!entries.length) return null;
+  return resolveSelectedModelEntry(getLastUsedModelEntryId());
+}
 
-  const preferredId = getLastUsedModelEntryId();
-  return (
-    entries.find((entry) => entry.entryId === preferredId) ||
-    getDefaultModelEntry() ||
-    entries[0] ||
-    null
-  );
+/**
+ * The configured entry for `preferredId`, or the default entry when that one
+ * is gone. Each chat surface keeps its own preferred ID (see
+ * surfaceChoices.ts); the saved pref is the sidebar's.
+ */
+export function resolveSelectedModelEntry(
+  preferredId: string,
+): RuntimeModelEntry | null {
+  return getModelEntryById(preferredId) || getDefaultModelEntry();
 }
 
 export function setSelectedModelEntry(entryId: string): void {
@@ -489,13 +552,6 @@ export function getAdvancedModelParamsForEntry(
 ): RuntimeModelEntry["advanced"] | undefined {
   const selected = getModelEntryById(entryId);
   return selected?.advanced;
-}
-
-export function getProviderLabelForSettings(
-  apiBase: string,
-  providerIndex: number,
-): string {
-  return deriveProviderLabel(apiBase, providerIndex);
 }
 
 export function applyPanelFontScale(panel: HTMLElement | null): void {
@@ -541,6 +597,41 @@ export function setFontScalePref(value: number): void {
   );
 }
 
+/** A document read in the side panel: its text size, in percent. */
+export const SIDE_READER_TEXT_SIZE_DEFAULT_PERCENT = 100;
+export const SIDE_READER_TEXT_SIZE_MIN_PERCENT = 70;
+export const SIDE_READER_TEXT_SIZE_MAX_PERCENT = 200;
+export const SIDE_READER_TEXT_SIZE_STEP_PERCENT = 10;
+
+function clampSideReaderTextSize(value: number): number {
+  return Math.max(
+    SIDE_READER_TEXT_SIZE_MIN_PERCENT,
+    Math.min(Math.round(value), SIDE_READER_TEXT_SIZE_MAX_PERCENT),
+  );
+}
+
+export function getSideReaderTextSizePref(): number {
+  const raw = Number(
+    getZoteroPrefs()?.get?.(
+      `${config.prefsPrefix}.${SIDE_READER_TEXT_SIZE_PREF_KEY}`,
+      true,
+    ),
+  );
+  if (!Number.isFinite(raw) || raw <= 0)
+    return SIDE_READER_TEXT_SIZE_DEFAULT_PERCENT;
+  return clampSideReaderTextSize(raw);
+}
+
+export function setSideReaderTextSizePref(value: number): number {
+  const clamped = clampSideReaderTextSize(value);
+  getZoteroPrefs()?.set?.(
+    `${config.prefsPrefix}.${SIDE_READER_TEXT_SIZE_PREF_KEY}`,
+    clamped,
+    true,
+  );
+  return clamped;
+}
+
 export function getStandaloneSidebarWidthPref(): number {
   const raw = getZoteroPrefs()?.get?.(
     `${config.prefsPrefix}.${STANDALONE_SIDEBAR_WIDTH_PREF_KEY}`,
@@ -558,6 +649,140 @@ export function setStandaloneSidebarWidthPref(value: number): void {
   getZoteroPrefs()?.set?.(
     `${config.prefsPrefix}.${STANDALONE_SIDEBAR_WIDTH_PREF_KEY}`,
     clampStandaloneSidebarPreferredWidth(value),
+    true,
+  );
+}
+
+/**
+ * The widest the standalone window's chat column gets: "" for the default
+ * reading width, a width in px, or "full" for the whole window. Validation
+ * against the offered steps belongs to standaloneChatWidth.ts.
+ */
+export function getStandaloneChatWidthPref(): string {
+  const raw = getZoteroPrefs()?.get?.(
+    `${config.prefsPrefix}.${STANDALONE_CHAT_WIDTH_PREF_KEY}`,
+    true,
+  );
+  return typeof raw === "string" ? raw : "";
+}
+
+export function setStandaloneChatWidthPref(value: string): void {
+  getZoteroPrefs()?.set?.(
+    `${config.prefsPrefix}.${STANDALONE_CHAT_WIDTH_PREF_KEY}`,
+    value,
+    true,
+  );
+}
+
+/** The standalone window's pinned papers (item IDs), oldest first. */
+export function getStandalonePinnedPapersPref(): number[] {
+  return parsePinnedPaperIDs(
+    getZoteroPrefs()?.get?.(
+      `${config.prefsPrefix}.${STANDALONE_PINNED_PAPERS_PREF_KEY}`,
+      true,
+    ),
+  );
+}
+
+export function setStandalonePinnedPapersPref(ids: readonly number[]): void {
+  getZoteroPrefs()?.set?.(
+    `${config.prefsPrefix}.${STANDALONE_PINNED_PAPERS_PREF_KEY}`,
+    serializePinnedPaperIDs(ids),
+    true,
+  );
+}
+
+/** Each "Conversations" section's own order and "Show dates" choice. */
+export function getStandaloneSidebarSectionOptionsPref(): Map<
+  StandaloneSidebarGroupKey,
+  StandaloneSidebarSectionOptions
+> {
+  return parseStandaloneSidebarSectionOptions(
+    getZoteroPrefs()?.get?.(
+      `${config.prefsPrefix}.${STANDALONE_SIDEBAR_SECTION_OPTIONS_PREF_KEY}`,
+      true,
+    ),
+  );
+}
+
+export function setStandaloneSidebarSectionOptionsPref(
+  options: ReadonlyMap<
+    StandaloneSidebarGroupKey,
+    StandaloneSidebarSectionOptions
+  >,
+): void {
+  getZoteroPrefs()?.set?.(
+    `${config.prefsPrefix}.${STANDALONE_SIDEBAR_SECTION_OPTIONS_PREF_KEY}`,
+    serializeStandaloneSidebarSectionOptions(options),
+    true,
+  );
+}
+
+/**
+ * Task progress shows above the chat box (its chip and block). The chip's x
+ * turns it off; the Task progress button turns it on again.
+ */
+export function getTaskProgressStripShownPref(): boolean {
+  return getBoolPref("taskProgressStripShown", true);
+}
+
+export function setTaskProgressStripShownPref(value: boolean): void {
+  Zotero.Prefs.set(
+    `${config.prefsPrefix}.taskProgressStripShown`,
+    value === true,
+    true,
+  );
+}
+
+/** Whether the "Pinned" section is folded closed. */
+export function getStandaloneSidebarPinnedCollapsedPref(): boolean {
+  return getBoolPref(STANDALONE_SIDEBAR_PINNED_COLLAPSED_PREF_KEY, false);
+}
+
+export function setStandaloneSidebarPinnedCollapsedPref(value: boolean): void {
+  getZoteroPrefs()?.set?.(
+    `${config.prefsPrefix}.${STANDALONE_SIDEBAR_PINNED_COLLAPSED_PREF_KEY}`,
+    Boolean(value),
+    true,
+  );
+}
+
+/** The order of those sections, as the user last dragged them. */
+export function getStandaloneSidebarGroupOrderPref(): StandaloneSidebarGroupKey[] {
+  return parseStandaloneSidebarGroupOrder(
+    getZoteroPrefs()?.get?.(
+      `${config.prefsPrefix}.${STANDALONE_SIDEBAR_GROUP_ORDER_PREF_KEY}`,
+      true,
+    ),
+  );
+}
+
+export function setStandaloneSidebarGroupOrderPref(
+  order: readonly StandaloneSidebarGroupKey[],
+): void {
+  getZoteroPrefs()?.set?.(
+    `${config.prefsPrefix}.${STANDALONE_SIDEBAR_GROUP_ORDER_PREF_KEY}`,
+    serializeStandaloneSidebarGroupOrder(order),
+    true,
+  );
+}
+
+/** The "Group by agent" sections the user folded closed. */
+export function getStandaloneSidebarCollapsedGroupsPref(): StandaloneSidebarGroupKey[] {
+  return parseStandaloneSidebarGroupKeys(
+    getZoteroPrefs()?.get?.(
+      `${config.prefsPrefix}.${STANDALONE_SIDEBAR_COLLAPSED_GROUPS_PREF_KEY}`,
+      true,
+    ),
+  );
+}
+
+export function setStandaloneSidebarCollapsedGroupsPref(
+  keys: readonly StandaloneSidebarGroupKey[],
+): void {
+  getZoteroPrefs()?.set?.(
+    `${config.prefsPrefix}.${STANDALONE_SIDEBAR_COLLAPSED_GROUPS_PREF_KEY}`,
+    parseStandaloneSidebarGroupKeys(keys.join(",")).join(","),
     true,
   );
 }
@@ -707,25 +932,107 @@ function setJsonPref(key: string, value: Record<string, string>): void {
   Zotero.Prefs.set(`${config.prefsPrefix}.${key}`, JSON.stringify(value), true);
 }
 
-export const getShortcutOverrides = () => getJsonPref("shortcuts");
-export const setShortcutOverrides = (v: Record<string, string>) =>
-  setJsonPref("shortcuts", v);
-export const getShortcutLabelOverrides = () => getJsonPref("shortcutLabels");
-export const setShortcutLabelOverrides = (v: Record<string, string>) =>
-  setJsonPref("shortcutLabels", v);
-export const getDeletedShortcutIds = () =>
-  getStringArrayPref("shortcutDeleted");
-export const setDeletedShortcutIds = (v: string[]) =>
-  setStringArrayPref("shortcutDeleted", v);
-export const getCustomShortcuts = () =>
-  getCustomShortcutsPref("customShortcuts");
-export const setCustomShortcuts = (v: CustomShortcut[]) =>
-  setCustomShortcutsPref("customShortcuts", v);
-export const getShortcutOrder = () => getStringArrayPref("shortcutOrder");
-export const setShortcutOrder = (v: string[]) =>
-  setStringArrayPref("shortcutOrder", v);
+/** Which chat a row of prompt shortcuts belongs to. */
+export type ShortcutListKind = "paper" | "library";
 
-function getStringArrayPref(key: string): string[] {
+/** The preferences that hold one chat's shortcuts. */
+type ShortcutListPrefs = {
+  overrides: string;
+  labels: string;
+  deleted: string;
+  custom: string;
+  order: string;
+};
+
+function createShortcutList(
+  builtins: readonly BuiltinShortcut[],
+  prefs: ShortcutListPrefs,
+  row: { hiddenPref: string; hiddenByDefault: boolean },
+) {
+  const hiddenPref = `${config.prefsPrefix}.${row.hiddenPref}`;
+  return {
+    builtins,
+    prefs,
+    hiddenByDefault: row.hiddenByDefault,
+    /** Whether this chat's row is hidden: the user's last choice, if any. */
+    isHidden(): boolean {
+      const choice = getZoteroPrefs()?.get?.(hiddenPref, true);
+      return typeof choice === "boolean" ? choice : row.hiddenByDefault;
+    },
+    setHidden: (v: boolean) => getZoteroPrefs()?.set?.(hiddenPref, v, true),
+    /** The user's prompts for built-in shortcuts, by ID. */
+    getOverrides: () => getJsonPref(prefs.overrides),
+    setOverrides: (v: Record<string, string>) =>
+      setJsonPref(prefs.overrides, v),
+    /** The user's labels for built-in shortcuts, by ID. */
+    getLabels: () => getJsonPref(prefs.labels),
+    setLabels: (v: Record<string, string>) => setJsonPref(prefs.labels, v),
+    /** Built-in shortcuts the user removed from the row. */
+    getDeletedIds: () => getStringArrayPref(prefs.deleted),
+    setDeletedIds: (v: string[]) => setStringArrayPref(prefs.deleted, v),
+    /** Shortcuts the user made. */
+    getCustom: () => getCustomShortcutsPref(prefs.custom),
+    setCustom: (v: CustomShortcut[]) => setCustomShortcutsPref(prefs.custom, v),
+    getOrder: () => getStringArrayPref(prefs.order),
+    setOrder: (v: string[]) => setStringArrayPref(prefs.order, v),
+    reset(): void {
+      clearShortcutPref(prefs.overrides, () => this.setOverrides({}));
+      clearShortcutPref(prefs.labels, () => this.setLabels({}));
+      clearShortcutPref(prefs.deleted, () => this.setDeletedIds([]));
+      clearShortcutPref(prefs.custom, () => this.setCustom([]));
+      clearShortcutPref(prefs.order, () => this.setOrder([]));
+      logShortcutPrefMaintenance(
+        `LLM: Reset shortcuts to defaults (builtins=${builtins.map((shortcut) => shortcut.id).join(",")})`,
+      );
+    },
+  };
+}
+
+export type ShortcutList = ReturnType<typeof createShortcutList>;
+
+const SHORTCUTS_PREF = "shortcuts";
+const SHORTCUT_LABELS_PREF = "shortcutLabels";
+const SHORTCUT_DELETED_PREF = "shortcutDeleted";
+const CUSTOM_SHORTCUTS_PREF = "customShortcuts";
+const SHORTCUT_ORDER_PREF = "shortcutOrder";
+const SHORTCUTS_HIDDEN_PREF = "shortcutsHidden";
+const LIBRARY_SHORTCUTS_PREF = "libraryShortcuts";
+const LIBRARY_SHORTCUT_LABELS_PREF = "libraryShortcutLabels";
+const LIBRARY_SHORTCUT_DELETED_PREF = "libraryShortcutDeleted";
+const LIBRARY_CUSTOM_SHORTCUTS_PREF = "libraryCustomShortcuts";
+const LIBRARY_SHORTCUT_ORDER_PREF = "libraryShortcutOrder";
+const LIBRARY_SHORTCUTS_HIDDEN_PREF = "libraryShortcutsHidden";
+
+/**
+ * The two rows of prompt shortcuts. Editing, hiding or showing one never
+ * changes the other. Library chat's row waits until the user opens it.
+ */
+export const SHORTCUT_LISTS: Record<ShortcutListKind, ShortcutList> = {
+  paper: createShortcutList(
+    BUILTIN_SHORTCUT_FILES,
+    {
+      overrides: SHORTCUTS_PREF,
+      labels: SHORTCUT_LABELS_PREF,
+      deleted: SHORTCUT_DELETED_PREF,
+      custom: CUSTOM_SHORTCUTS_PREF,
+      order: SHORTCUT_ORDER_PREF,
+    },
+    { hiddenPref: SHORTCUTS_HIDDEN_PREF, hiddenByDefault: false },
+  ),
+  library: createShortcutList(
+    BUILTIN_LIBRARY_SHORTCUT_FILES,
+    {
+      overrides: LIBRARY_SHORTCUTS_PREF,
+      labels: LIBRARY_SHORTCUT_LABELS_PREF,
+      deleted: LIBRARY_SHORTCUT_DELETED_PREF,
+      custom: LIBRARY_CUSTOM_SHORTCUTS_PREF,
+      order: LIBRARY_SHORTCUT_ORDER_PREF,
+    },
+    { hiddenPref: LIBRARY_SHORTCUTS_HIDDEN_PREF, hiddenByDefault: true },
+  ),
+};
+
+export function getStringArrayPref(key: string): string[] {
   const raw =
     (Zotero.Prefs.get(`${config.prefsPrefix}.${key}`, true) as string) || "";
   if (!raw) return [];
@@ -741,12 +1048,8 @@ function getStringArrayPref(key: string): string[] {
   }
 }
 
-function setStringArrayPref(key: string, value: string[]): void {
+export function setStringArrayPref(key: string, value: string[]): void {
   Zotero.Prefs.set(`${config.prefsPrefix}.${key}`, JSON.stringify(value), true);
-}
-
-function normalizeShortcutText(value: string): string {
-  return value.replace(/\s+/g, " ").trim();
 }
 
 function dedupeStrings(values: string[]): string[] {
@@ -770,10 +1073,10 @@ function normalizeShortcutOverridesForMigration(
     const trimmedPrompt = prompt.trim();
     if (!trimmedPrompt) continue;
     const knownOldPrompts = KNOWN_OLD_BUILTIN_PROMPTS[id] || [];
-    const normalizedPrompt = normalizeShortcutText(trimmedPrompt);
+    const normalizedPrompt = collapseWhitespace(trimmedPrompt);
     if (
       knownOldPrompts.some(
-        (oldPrompt) => normalizeShortcutText(oldPrompt) === normalizedPrompt,
+        (oldPrompt) => collapseWhitespace(oldPrompt) === normalizedPrompt,
       )
     ) {
       continue;
@@ -808,7 +1111,7 @@ function normalizeCustomShortcutList(
     const prompt = shortcut.prompt.trim();
     const label = shortcut.label.trim() || "Custom Shortcut";
     if (!id || !prompt) continue;
-    if (BUILTIN_SHORTCUT_IDS.has(id) || seenIds.has(id)) continue;
+    if (ALL_BUILTIN_SHORTCUT_IDS.has(id) || seenIds.has(id)) continue;
 
     const contentKey = `${label}\u0000${prompt}`;
     if (seenContent.has(contentKey)) continue;
@@ -912,6 +1215,7 @@ export function normalizeShortcutOrderForVisibleIds(
 
 export function migrateShortcutDefaultsIfNeeded(): void {
   const prefs = getZoteroPrefs();
+  const list = SHORTCUT_LISTS.paper;
   const migrationPref = `${config.prefsPrefix}.${SHORTCUT_DEFAULTS_MIGRATION_PREF_KEY}`;
   const currentVersion = Number(prefs?.get?.(migrationPref, true) || 0);
   if (
@@ -921,45 +1225,32 @@ export function migrateShortcutDefaultsIfNeeded(): void {
     return;
   }
 
-  const overrides = normalizeShortcutOverridesForMigration(
-    getShortcutOverrides(),
-  );
+  const overrides = normalizeShortcutOverridesForMigration(list.getOverrides());
   const labelOverrides = normalizeShortcutLabelOverridesForMigration(
-    getShortcutLabelOverrides(),
+    list.getLabels(),
   );
-  const deletedIds = dedupeStrings(getDeletedShortcutIds())
+  const deletedIds = dedupeStrings(list.getDeletedIds())
     .filter((id) => BUILTIN_SHORTCUT_IDS.has(id))
     .filter((id) => !BUILTIN_IDS_RESTORED_ON_MIGRATION.has(id));
-  const customShortcuts = normalizeCustomShortcutList(getCustomShortcuts());
+  const customShortcuts = normalizeCustomShortcutList(list.getCustom());
   const customIds = customShortcuts.map((shortcut) => shortcut.id);
   const visibleBuiltinIds = BUILTIN_SHORTCUT_FILES.map(
     (shortcut) => shortcut.id,
   ).filter((id) => !deletedIds.includes(id));
   const visibleIds = [...visibleBuiltinIds, ...customIds];
   const shortcutOrder = normalizeShortcutOrderForVisibleIds(
-    getShortcutOrder(),
+    list.getOrder(),
     visibleIds,
   );
 
-  setShortcutOverrides(overrides);
-  setShortcutLabelOverrides(labelOverrides);
-  setDeletedShortcutIds(deletedIds);
-  setCustomShortcuts(customShortcuts);
-  setShortcutOrder(shortcutOrder);
+  list.setOverrides(overrides);
+  list.setLabels(labelOverrides);
+  list.setDeletedIds(deletedIds);
+  list.setCustom(customShortcuts);
+  list.setOrder(shortcutOrder);
   prefs?.set?.(migrationPref, SHORTCUT_DEFAULTS_MIGRATION_VERSION, true);
   logShortcutPrefMaintenance(
     `LLM: Migrated shortcut defaults to v${SHORTCUT_DEFAULTS_MIGRATION_VERSION} (previous=${currentVersion || 0}, builtins=${BUILTIN_SHORTCUT_FILES.map((shortcut) => shortcut.id).join(",")})`,
-  );
-}
-
-export function resetShortcutsToDefault(): void {
-  clearShortcutPref("shortcuts", () => setShortcutOverrides({}));
-  clearShortcutPref("shortcutLabels", () => setShortcutLabelOverrides({}));
-  clearShortcutPref("shortcutDeleted", () => setDeletedShortcutIds([]));
-  clearShortcutPref("customShortcuts", () => setCustomShortcuts([]));
-  clearShortcutPref("shortcutOrder", () => setShortcutOrder([]));
-  logShortcutPrefMaintenance(
-    `LLM: Reset shortcuts to defaults (builtins=${BUILTIN_SHORTCUT_FILES.map((shortcut) => shortcut.id).join(",")})`,
   );
 }
 

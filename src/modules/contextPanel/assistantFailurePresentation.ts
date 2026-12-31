@@ -8,10 +8,27 @@ const LEGACY_MODEL_CONTROLS_NOTICE =
 
 export function assistantFailureTitle(message: Message): string | undefined {
   if (message.role !== "assistant" || message.streaming) return;
-  const recordedFailure = message.webchatRunState === "error" ||
-    message.webchatCompletionReason === "error" || message.completionStatus === "blocked";
-  const legacyControlsFailure = message.text.trim() === LEGACY_MODEL_CONTROLS_NOTICE &&
+  const recordedFailure =
+    message.webchatRunState === "error" ||
+    message.webchatCompletionReason === "error" ||
+    message.completionStatus === "blocked";
+  const legacyControlsFailure =
+    message.text.trim() === LEGACY_MODEL_CONTROLS_NOTICE &&
     message.completionStatus !== "complete";
   if (legacyControlsFailure) return t("Model controls unavailable");
   if (recordedFailure) return t("Answer incomplete");
+}
+
+export function applyChatFailure(
+  assistantMessage: Message,
+  outcome: { text: string; interrupted: boolean },
+) {
+  assistantMessage.text = outcome.text;
+  assistantMessage.interrupted = outcome.interrupted;
+  if (!outcome.interrupted) {
+    // Local terminal failure, not evidence of a Web page error or non-dispatch.
+    assistantMessage.completionStatus = "blocked";
+    assistantMessage.completionReason = "other";
+  }
+  assistantMessage.streaming = false;
 }

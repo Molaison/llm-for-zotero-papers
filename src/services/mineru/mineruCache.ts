@@ -1,5 +1,14 @@
+import { fnv1a32 } from "../../utils/fnv1a";
 import { appLogger } from "../../core/logging";
 import { deleteMineruCheckpoint, hashMineruBytes } from "./mineruCheckpoint";
+import {
+  ensureDir,
+  getIOUtils,
+  pathExists,
+  readFileBytes,
+  removePathQuietly,
+  writeFileBytes,
+} from "../../utils/geckoFs";
 import { MineruCancelledError } from "../../utils/mineruClient";
 import { getLocalParentPath, joinLocalPath } from "../../utils/localPath";
 import {
@@ -7,6 +16,7 @@ import {
   PDF_FIGURE_CROP_CACHE_VERSION,
   PDF_FIGURE_CROP_METADATA_FILE,
   buildPdfFigureCropManifestHash,
+  figureCropPathInFolder,
 } from "../pdf/pdfFigureCropCache";
 import {
   buildMineruFigureBlocks,
@@ -80,47 +90,6 @@ type FinalizeMineruCacheFilesOptions = {
   pageCount?: number;
 };
 
-type IOUtilsLike = {
-  exists?: (path: string) => Promise<boolean>;
-  read?: (path: string) => Promise<Uint8Array | ArrayBuffer>;
-  makeDirectory?: (
-    path: string,
-    options?: { createAncestors?: boolean; ignoreExisting?: boolean },
-  ) => Promise<void>;
-  write?: (path: string, data: Uint8Array) => Promise<unknown>;
-  remove?: (
-    path: string,
-    options?: { recursive?: boolean; ignoreAbsent?: boolean },
-  ) => Promise<void>;
-  getChildren?: (path: string) => Promise<string[]>;
-};
-
-type OSFileLike = {
-  exists?: (path: string) => Promise<boolean>;
-  read?: (path: string) => Promise<Uint8Array | ArrayBuffer>;
-  makeDir?: (
-    path: string,
-    options?: { from?: string; ignoreExisting?: boolean },
-  ) => Promise<void>;
-  writeAtomic?: (path: string, data: Uint8Array) => Promise<void>;
-  remove?: (
-    path: string,
-    options?: { ignoreAbsent?: boolean },
-  ) => Promise<void>;
-  removeDir?: (
-    path: string,
-    options?: { ignoreAbsent?: boolean; ignorePermissions?: boolean },
-  ) => Promise<void>;
-};
-
-function getIOUtils(): IOUtilsLike | undefined {
-  return (globalThis as unknown as { IOUtils?: IOUtilsLike }).IOUtils;
-}
-
-function getOSFile(): OSFileLike | undefined {
-  return (globalThis as { OS?: { File?: OSFileLike } }).OS?.File;
-}
-
 function getBaseDir(): string {
   const zotero = Zotero as unknown as {
     DataDirectory?: { dir?: string };
@@ -157,108 +126,6 @@ function getLegacyMdPath(id: number): string {
   return joinLocalPath(getMineruCacheDir(), `${id}.md`);
 }
 
-async function ensureDir(path: string): Promise<void> {
-  const io = getIOUtils();
-  if (io?.makeDirectory) {
-    await io.makeDirectory(path, {
-      createAncestors: true,
-      ignoreExisting: true,
-    });
-    return;
-  }
-  const osFile = getOSFile();
-  if (osFile?.makeDir) {
-    await osFile.makeDir(path, { ignoreExisting: true });
-  }
-}
-
-async function pathExists(path: string): Promise<boolean> {
-  const io = getIOUtils();
-  if (io?.exists) {
-    try {
-      return Boolean(await io.exists(path));
-    } catch {
-      return false;
-    }
-  }
-  const osFile = getOSFile();
-  if (osFile?.exists) {
-    try {
-      return Boolean(await osFile.exists(path));
-    } catch {
-      return false;
-    }
-  }
-  return false;
-}
-
-async function readFileBytes(path: string): Promise<Uint8Array | null> {
-  const io = getIOUtils();
-  if (io?.read) {
-    try {
-      const data = await io.read(path);
-      return data instanceof Uint8Array
-        ? data
-        : new Uint8Array(data as ArrayBuffer);
-    } catch {
-      return null;
-    }
-  }
-  const osFile = getOSFile();
-  if (osFile?.read) {
-    try {
-      const data = await osFile.read(path);
-      return data instanceof Uint8Array
-        ? data
-        : new Uint8Array(data as ArrayBuffer);
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
-
-async function writeFileBytes(path: string, bytes: Uint8Array): Promise<void> {
-  const io = getIOUtils();
-  if (io?.write) {
-    await io.write(path, bytes);
-    return;
-  }
-  const osFile = getOSFile();
-  if (osFile?.writeAtomic) {
-    await osFile.writeAtomic(path, bytes);
-  }
-}
-
-async function removePath(path: string): Promise<void> {
-  const io = getIOUtils();
-  if (io?.remove) {
-    try {
-      await io.remove(path, { recursive: true, ignoreAbsent: true });
-    } catch {
-      /* ignore */
-    }
-    return;
-  }
-  const osFile = getOSFile();
-  if (osFile?.removeDir) {
-    try {
-      await osFile.removeDir(path, {
-        ignoreAbsent: true,
-        ignorePermissions: false,
-      });
-    } catch {
-      /* ignore */
-    }
-  } else if (osFile?.remove) {
-    try {
-      await osFile.remove(path, { ignoreAbsent: true });
-    } catch {
-      /* ignore */
-    }
-  }
-}
-
 // ── MinerU archive path normalization ────────────────────────────────────────
 
 const CONTENT_LIST_FILE_NAME = "content_list.json";
@@ -270,12 +137,7 @@ const MAX_CACHE_PATH_SEGMENT_LENGTH = 80;
 const MAX_CACHE_RELATIVE_PATH_LENGTH = 160;
 
 function stableHash(value: string): string {
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < value.length; i++) {
-    hash ^= value.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193);
-  }
-  return (hash >>> 0).toString(16).padStart(8, "0");
+  return fnv1a32(value);
 }
 
 function splitFileName(fileName: string): { stem: string; ext: string } {
@@ -289,13 +151,23 @@ function splitFileName(fileName: string): { stem: string; ext: string } {
 
 function shortenPathSegment(segment: string, sourcePath: string): string {
   if (segment.length <= MAX_CACHE_PATH_SEGMENT_LENGTH) return segment;
-  const { stem, ext } = splitFileName(segment);
+  const { stem, ext: rawExt } = splitFileName(segment);
   const hash = stableHash(sourcePath).slice(0, 8);
+  // Cap ext so the shortened segment NEVER exceeds MAX_CACHE_PATH_SEGMENT_LENGTH.
+  const maxExtLength = Math.max(
+    0,
+    MAX_CACHE_PATH_SEGMENT_LENGTH - hash.length - 2,
+  );
+  const ext =
+    rawExt.length > maxExtLength ? rawExt.slice(0, maxExtLength) : rawExt;
   const maxStemLength = Math.max(
-    12,
+    1,
     MAX_CACHE_PATH_SEGMENT_LENGTH - ext.length - hash.length - 1,
   );
-  return `${stem.slice(0, maxStemLength)}-${hash}${ext}`;
+  return `${stem.slice(0, maxStemLength)}-${hash}${ext}`.slice(
+    0,
+    MAX_CACHE_PATH_SEGMENT_LENGTH,
+  );
 }
 
 function shortenTargetParts(parts: string[], sourcePath: string): string[] {
@@ -396,6 +268,8 @@ function relativeParts(fromDir: string[], toParts: string[]): string[] {
   ];
 }
 
+const ambiguousPathMapKeys = new WeakMap<Map<string, string>, Set<string>>();
+
 function addPathMapVariant(
   pathMap: Map<string, string>,
   fromPath: string,
@@ -404,11 +278,19 @@ function addPathMapVariant(
   const normalized = normalizePathKey(fromPath);
   if (!normalized || normalized === toPath) return;
 
+  let ambiguous = ambiguousPathMapKeys.get(pathMap);
+  if (ambiguous?.has(normalized)) return;
+
   const existing = pathMap.get(normalized);
   if (!existing) {
     pathMap.set(normalized, toPath);
   } else if (existing !== toPath) {
     pathMap.delete(normalized);
+    if (!ambiguous) {
+      ambiguous = new Set<string>();
+      ambiguousPathMapKeys.set(pathMap, ambiguous);
+    }
+    ambiguous.add(normalized);
   }
 }
 
@@ -676,7 +558,11 @@ export function stripMineruSourceImageEmbedsFromMarkdown(
 }
 
 function hasLocalImageEmbeds(mdContent: string): boolean {
-  return stripMineruSourceImageEmbedsFromMarkdown(mdContent) !== mdContent;
+  const normalized = mdContent
+    .replace(/\r\n?/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trimEnd();
+  return stripMineruSourceImageEmbedsFromMarkdown(mdContent) !== normalized;
 }
 
 export function isDurableMineruCacheArtifactPath(
@@ -754,23 +640,15 @@ function readManifestFigureCoverageTargets(
   return figures;
 }
 
-function resolveCropProbePath(itemDir: string, cropPath: string): string {
-  const normalized = cropPath.trim();
-  if (!normalized) return normalized;
-  if (/^(?:[A-Za-z]:|[\\/]{2}|[\\/])/.test(normalized)) return normalized;
-  const relative = normalizePathKey(normalized);
-  if (relative.startsWith(`${PDF_FIGURE_CROP_DIR}/`)) {
-    return joinLocalPath(itemDir, ...relative.split("/"));
-  }
-  return normalized;
-}
-
 async function cropFileExists(
   itemDir: string,
   cropPath: unknown,
 ): Promise<boolean> {
   if (typeof cropPath !== "string" || !cropPath.trim()) return false;
-  const probePath = resolveCropProbePath(itemDir, cropPath);
+  // Only a crop inside this paper's own folder counts: the index may have
+  // come from another computer.
+  const probePath = figureCropPathInFolder(itemDir, cropPath);
+  if (!probePath) return false;
   if (await pathExists(probePath)) return true;
   return Boolean(await readFileBytes(probePath));
 }
@@ -878,7 +756,7 @@ export async function pruneNonDurableMineruCacheArtifacts(
             includeSourceImages: options.keepSourceImages,
           })
         ) {
-          await removePath(child);
+          await removePathQuietly(child);
           changed = true;
           continue;
         }
@@ -891,7 +769,7 @@ export async function pruneNonDurableMineruCacheArtifacts(
           includeSourceImages: options.keepSourceImages,
         })
       ) {
-        await removePath(child);
+        await removePathQuietly(child);
         changed = true;
       }
     }
@@ -1058,19 +936,19 @@ function formatCacheWriteError(error: unknown): string {
   return String(error || "Unknown error");
 }
 
-function getItemKey(item: Zotero.Item | null | undefined): string {
+export function getItemKey(item: Zotero.Item | null | undefined): string {
   const value = (item as unknown as { key?: unknown } | null | undefined)?.key;
   return typeof value === "string" ? value.trim() : "";
 }
 
-function getAttachmentFilename(item: Zotero.Item): string {
+export function getAttachmentFilename(item: Zotero.Item): string {
   return String(
     (item as unknown as { attachmentFilename?: unknown }).attachmentFilename ||
       "",
   ).trim();
 }
 
-function getParentItem(item: Zotero.Item): Zotero.Item | null {
+export function getParentItem(item: Zotero.Item): Zotero.Item | null {
   const parentId = Number(item.parentID);
   if (!Number.isFinite(parentId) || parentId <= 0) return null;
   return Zotero.Items.get(Math.floor(parentId)) || null;
@@ -1441,20 +1319,20 @@ async function writeMineruCacheFilesOwned(
   }
   await options.beforeCommit?.();
   checkAbort();
-  await removePath(pendingPath);
+  await removePathQuietly(pendingPath);
   if (await pathExists(pendingPath))
     throw new Error("MinerU cache publication could not finish");
 
   // Clean up legacy _content.md if it exists
   const legacyContentPath = getLegacyContentMdPath(id);
   if (await pathExists(legacyContentPath)) {
-    await removePath(legacyContentPath);
+    await removePathQuietly(legacyContentPath);
   }
 
   // Clean up legacy single-file cache if it exists
   const legacyPath = getLegacyMdPath(id);
   if (await pathExists(legacyPath)) {
-    await removePath(legacyPath);
+    await removePathQuietly(legacyPath);
   }
 }
 
@@ -1476,8 +1354,12 @@ export type ManifestTable = {
   page?: number;
 };
 
-/** Manifests built before this version only knew `#` headings. */
-export const MANIFEST_STRUCTURE_VERSION = 2;
+/**
+ * Manifests built before version 2 only knew `#` headings; before version
+ * 3 they dropped two-character CJK headings ("结果"). An older manifest is
+ * rebuilt on first use (`ensureManifest`).
+ */
+export const MANIFEST_STRUCTURE_VERSION = 3;
 
 export type ManifestSectionLevel = 1 | 2 | 3;
 
@@ -1554,13 +1436,51 @@ const NOISE_HEADING_BLOCKLIST = new Set([
   "funding information",
 ]);
 
+/** A Chinese, Japanese or Korean character: one carries a word's meaning. */
+const CJK_CHARACTER_PATTERN =
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+
+/** A CJK figure or table label ("图1", "表 2", "圖4a"), not a section name. */
+const CJK_FIGURE_LABEL_PATTERN =
+  /^(?:图|圖|図|表|그림|표)\s*\d+(?:[.．-]\d+)?[a-z]?[.．:：]?$/i;
+
 function isNoiseHeading(text: string): boolean {
   const trimmed = text.trim();
-  if (trimmed.length < 3) return true;
+  if (CJK_FIGURE_LABEL_PATTERN.test(trimmed)) return true;
+  // Latin text under three characters is a fragment ("a", "1."). Chinese,
+  // Japanese and Korean section names are two characters ("结果", "方法",
+  // "結果", "결과"); a lone character is still an OCR fragment ("图").
+  if (CJK_CHARACTER_PATTERN.test(trimmed)) {
+    if (trimmed.replace(/\s+/g, "").length < 2) return true;
+  } else if (trimmed.length < 3) return true;
   if (NOISE_HEADING_BLOCKLIST.has(trimmed.toLowerCase())) return true;
   // Unicode garbage from OCR artifacts (e.g. \uf0da sequences)
   if (/^[\uf000-\uf0ff\s]+$/.test(trimmed)) return true;
   return false;
+}
+
+/**
+ * The noise rule before structure version 3: under three characters in any
+ * script, so a two-character CJK section name ("结果") was dropped and a
+ * three-character figure label ("图12") was kept.
+ */
+function previousIsNoiseHeading(text: string): boolean {
+  const trimmed = text.trim();
+  if (trimmed.length < 3) return true;
+  if (NOISE_HEADING_BLOCKLIST.has(trimmed.toLowerCase())) return true;
+  return /^[\uf000-\uf0ff\s]+$/.test(trimmed);
+}
+
+/**
+ * Whether structure version 3 classifies this heading differently from the
+ * rule before it: a short CJK section name ("结果") is a section now, and a
+ * figure or table label of any length ("图12") is noise now. A MinerU paper
+ * with such a heading has different sections today, so its chunks and
+ * labels differ from the ones built before (the library text index
+ * re-indexes it); every other paper's do not.
+ */
+export function isHeadingClassifiedDifferentlySinceV3(text: string): boolean {
+  return previousIsNoiseHeading(text) !== isNoiseHeading(text);
 }
 
 /**
@@ -2043,16 +1963,9 @@ export async function ensureManifest(
 export async function invalidateMineruMd(id: number): Promise<void> {
   await deleteMineruCheckpoint(id);
   // Remove the directory-based cache
-  await removePath(getMineruItemDir(id));
+  await removePathQuietly(getMineruItemDir(id));
   // Also remove legacy single-file cache
-  await removePath(getLegacyMdPath(id));
-  // Cascade: clear embedding cache since chunks will change
-  try {
-    const { clearEmbeddingCache } = await import("../retrieval/embeddingCache");
-    await clearEmbeddingCache(id);
-  } catch {
-    /* embedding cache module may not be loaded yet */
-  }
+  await removePathQuietly(getLegacyMdPath(id));
 }
 
 /**
@@ -2091,7 +2004,7 @@ export async function cleanupLegacyContentMdFiles(): Promise<void> {
     const contentMdPath = joinLocalPath(entry, "_content.md");
 
     if ((await pathExists(fullMdPath)) && (await pathExists(contentMdPath))) {
-      await removePath(contentMdPath);
+      await removePathQuietly(contentMdPath);
       cleaned += 1;
     }
   }

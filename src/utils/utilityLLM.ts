@@ -21,8 +21,19 @@ import {
 } from "../modelCapabilities";
 import type { ReasoningLevel, ReasoningProvider } from "./reasoningProfiles";
 import type { ModelTurnOutcome } from "../shared/llm";
-import { getGeminiReasoningProfileForModel } from "./reasoningProfiles";
+import {
+  AUTO_READER_LEVEL,
+  pickReaderLevel,
+  sortReaderLevels,
+  type ReaderLevel,
+} from "../shared/readerSelection";
+import { formatCodexReasoningLabel } from "../codex/catalogSelection";
+import {
+  getAnthropicReasoningProfileForModel,
+  getGeminiReasoningProfileForModel,
+} from "./reasoningProfiles";
 import { callLLMWithTimeout } from "./llmCallTimeout";
+import { isRecord } from "../core/values";
 
 export type UtilityLLMFailureReason =
   | "not_configured"
@@ -102,6 +113,14 @@ export type UtilityLLMParams = {
    */
   timeoutMs: number;
   systemMessages?: string[];
+  /**
+   * Let the call go out when the caller names neither an API URL nor a key.
+   * `callLLM` then resolves the connection from the saved default model
+   * entry, or from the auth mode itself (Codex login, Copilot), and fails
+   * with its own error when there is none. Reader calls set this because
+   * full-read batches always reached `callLLM` that way.
+   */
+  allowImplicitConnection?: boolean;
   /** Test seam: replaces the actual model call. */
   llmCall?: (chatParams: ChatParams) => Promise<ModelTurnOutcome>;
 };
@@ -213,10 +232,6 @@ function numericGeminiReserve(
     : undefined;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-
 function findLowestSupportedOption(
   reasoning: ModelReasoningCapability,
 ): ReasoningCapabilityOption | undefined {
@@ -261,6 +276,12 @@ function buildReasoningPlan(params: {
   providerProtocol?: ProviderProtocol;
   profileOverride?: ModelProfileOverride;
   reasoning?: ReasoningConfig;
+  /**
+   * Levels to use, in order of preference, when no `reasoning` is
+   * configured: the first the model has wins; with none of them, the
+   * provider-safe level below.
+   */
+  preferredLevels?: readonly string[];
 }): UtilityReasoningPlan | null {
   const capabilities = getModelCapabilities({
     model: params.model,
@@ -306,14 +327,51 @@ function buildReasoningPlan(params: {
         )
       : undefined;
   if (configured && provider) return planForOption(configured, provider);
+  const preferred =
+    provider && !params.reasoning
+      ? params.preferredLevels
+          ?.map((level) =>
+            reasoning.options.find(
+              (option) =>
+                option.enabled !== false &&
+                !isDisabledOption(option) &&
+                normalize(option.id) === level,
+            ),
+          )
+          .find(Boolean)
+      : undefined;
+  if (preferred && provider) return planForOption(preferred, provider);
 
-  // Anthropic's bounded utility requests deliberately never inherit manual or
-  // adaptive thinking. A profile-authored disabled control is still honored.
+  // Anthropic's bounded utility requests never inherit a manual thinking
+  // budget. Models that think when `thinking` is omitted get thinking off, or
+  // else the lowest adaptive effort. A profile-authored disabled control is
+  // still honored.
   if (
     capabilities.provider === "anthropic" &&
     capabilities.provenance.reasoning === "legacy"
   ) {
-    return { reasoning: undefined, reserveTokens: 0 };
+    if (
+      !getAnthropicReasoningProfileForModel(params.model).thinkingOnWhenOmitted
+    ) {
+      return { reasoning: undefined, reserveTokens: 0 };
+    }
+    // Claude 5.x thinks when `thinking` is omitted, inside max_tokens. Its
+    // controls are only encoded for the Messages API; elsewhere the model
+    // still thinks, so the call keeps room for it.
+    if (capabilities.identity.protocol !== "anthropic_messages" || !provider) {
+      return { reasoning: undefined, reserveTokens: 1024 };
+    }
+    const off = findDisabledOption(capabilities, reasoning, provider);
+    if (off) {
+      return {
+        reasoning: { provider, level: normalize(off.id) as ReasoningLevel },
+        reserveTokens: 0,
+      };
+    }
+    const lowest = findLowestSupportedOption(reasoning);
+    return lowest
+      ? planForOption(lowest, provider)
+      : { reasoning: undefined, reserveTokens: 1024 };
   }
   const disabled = findDisabledOption(capabilities, reasoning, provider);
   if (disabled) {
@@ -377,7 +435,10 @@ export async function callUtilityLLM(
   params: UtilityLLMParams,
 ): Promise<UtilityLLMResult> {
   const model = (params.model || "").trim();
-  if (!model || (!params.apiBase && !params.apiKey)) {
+  if (
+    !model ||
+    (!params.allowImplicitConnection && !params.apiBase && !params.apiKey)
+  ) {
     return { ok: false, reason: "not_configured" };
   }
 
@@ -489,3 +550,89 @@ export async function callUtilityLLM(
 }
 
 export { buildReasoningPlan as resolveUtilityReasoningPlan };
+
+/** One level a reader on a model can think at: its id and its name. */
+export type ReaderLevelOption = { id: string; label: string };
+
+/** The levels a reader on a model can think at, least first, and its
+ *  provider-default choice ("default" or "auto"), if the model has one. */
+export type ReaderLevelChoices = {
+  auto: ReaderLevelOption | null;
+  levels: ReaderLevelOption[];
+};
+
+const READER_AUTO_OPTION_IDS = new Set(["auto", "default"]);
+
+/**
+ * The levels a reader on this model can think at, as `buildReasoningPlan`
+ * sends them: the model's enabled levels besides off, when it has a provider
+ * to send them to, least first. Empty for a model whose levels are unknown,
+ * as a read sends it no level.
+ */
+export function readerLevelChoices(params: {
+  model: string;
+  apiBase?: string;
+  authMode?: ModelProviderAuthMode;
+  providerProtocol?: ProviderProtocol;
+  profileOverride?: ModelProfileOverride;
+}): ReaderLevelChoices {
+  const capabilities = getModelCapabilities({
+    model: params.model,
+    apiBase: params.apiBase,
+    protocol:
+      params.providerProtocol ||
+      inferLegacyProviderProtocol({
+        authMode: params.authMode,
+        apiBase: params.apiBase,
+      }),
+    authMode: params.authMode,
+    profileOverride: params.profileOverride,
+  });
+  if (!providerForReasoning(capabilities.provider, params.providerProtocol))
+    return { auto: null, levels: [] };
+  const options = capabilities.reasoning.options
+    .filter((option) => option.enabled !== false && !isDisabledOption(option))
+    .map((option) => {
+      const id = normalize(option.id);
+      return {
+        id,
+        label:
+          option.label && normalize(option.label) !== id
+            ? option.label
+            : formatCodexReasoningLabel(id),
+      };
+    });
+  const auto = options.find((option) => READER_AUTO_OPTION_IDS.has(option.id));
+  const levels = options.filter(
+    (option) => !READER_AUTO_OPTION_IDS.has(option.id),
+  );
+  return {
+    auto: auto || null,
+    levels: sortReaderLevels(levels, (option) => option.id),
+  };
+}
+
+/**
+ * The plan for a reader at `level` (the subagent's thinking level): the
+ * level the subagent page shows checked for this model (`pickReaderLevel`:
+ * the level, else the nearest lower one it has, else its lowest). A model
+ * with no levels to pick reads at the provider-safe level
+ * (`buildReasoningPlan`'s own choice).
+ */
+export function resolveReaderReasoningPlan(
+  params: Omit<Parameters<typeof buildReasoningPlan>[0], "reasoning">,
+  level: ReaderLevel,
+): UtilityReasoningPlan | null {
+  const choices = readerLevelChoices(params);
+  const picked = pickReaderLevel(
+    level,
+    choices.levels.map((option) => option.id),
+    Boolean(choices.auto),
+  );
+  const preferred =
+    picked === AUTO_READER_LEVEL ? choices.auto?.id : picked || undefined;
+  return buildReasoningPlan({
+    ...params,
+    ...(preferred ? { preferredLevels: [preferred] } : {}),
+  });
+}

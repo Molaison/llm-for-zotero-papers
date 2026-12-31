@@ -51,6 +51,7 @@ describe("CPR papers public configuration", function () {
         },
       };
       const context = {
+        ADDON_UPGRADE: 7, ADDON_DOWNGRADE: 8, APP_SHUTDOWN: 2,
         Zotero: {
           version,
           __addonInstance__: { hooks: { onStartup: async () => {} } },

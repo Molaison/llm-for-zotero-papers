@@ -7,14 +7,20 @@
  *   user messages, and how each was answered: its answer;
  * - every run's `paper_ledger_update` events (in-plugin Agent runs and the
  *   Codex/Claude Code run snapshots, which carry the MCP deltas);
- * - each finished answer's `quoteCitations`, the citations it rendered;
+ * - each finished answer's `quoteCitations`, the citations it rendered,
+ *   and the passages it cites as it shows them (its display, after quote
+ *   validation), numbered as its marks are;
  * - each submitted document's sources (`material_finalized.citedSources`);
  * - whether a plan ran (`plan_*` events), Codex kept a plan (its
  *   `codex-plan-checklist` event) or a run had outcomes (its
  *   `execution_checkpoint` events): the row then stays for the conversation;
  * - each run's Codex plan, or its latest outcome ledger with how the run
  *   ended: the latest run's are the steps, every earlier question keeps
- *   its own in the drawer's history.
+ *   its own in the drawer's history;
+ * - each run's outside searches and reads (`tool_call`, and the
+ *   `tool_result` of a run that searched outside, read whole from its trh_
+ *   handle when the trace kept only a marker), its library searches, and
+ *   its answer's markers (`final`): the question's outside groups.
  *
  * A built-in action leaves no conversation record, so its steps and its
  * "an action ran here" mark last only for the session.
@@ -24,7 +30,8 @@
  */
 import { ExecutionCheckpointFold } from "../../../agent/execution/checkpointEvents";
 import { listAgentRunEventsForRuns } from "../../../agent/store/traceStore";
-import type { AgentRunEventRecord, AgentEvent } from "../../../agent/types";
+import { getAgentToolResultHandle } from "../../../agent/store/toolResultHandles";
+import type { AgentRunEventRecord } from "../../../agent/types";
 import type {
   TaskPaperDocumentCitation,
   TaskPaperLedgerDelta,
@@ -36,7 +43,13 @@ import {
 } from "../../../shared/conversationWriteFence";
 import { chatHistory, loadedConversationKeys } from "../state";
 import type { Message } from "../types";
-import { readCodexPlanChecklist } from "./codexPlan";
+import {
+  TASK_PROGRESS_REPLAY_EVENT_TYPES,
+  taskProgressEffect,
+} from "./runFold";
+import { buildTaskOutsideTurn, isOutsideSourceTool } from "./outside";
+import { buildTaskAnswerCitations } from "./answerCitations";
+import { getWebSourceAnchorsFromTrace } from "../../../webAccess/attribution";
 import {
   getTaskProgress,
   getTaskProgressClearCount,
@@ -49,23 +62,15 @@ import {
   type TaskRunState,
 } from "./store";
 
-/** Event kinds a rebuild reads; everything else in a trace is skipped. */
-export const TASK_PROGRESS_HISTORY_EVENT_TYPES = [
-  "paper_ledger_update",
-  "material_finalized",
-  "codex_progress",
-  "plan_updated",
-  "plan_ready",
-  "plan_execution_updated",
-  "execution_checkpoint",
-  "execution_checkpoint_delta",
-] as const;
-
-const PLAN_EVENT_TYPES = new Set<string>([
-  "plan_updated",
-  "plan_ready",
-  "plan_execution_updated",
-]);
+/**
+ * Event kinds a rebuild reads first; everything else in a trace is skipped.
+ * Tool results are read after, only for the runs that searched outside.
+ */
+export const TASK_PROGRESS_HISTORY_EVENT_TYPES: readonly string[] = [
+  ...TASK_PROGRESS_REPLAY_EVENT_TYPES,
+  "tool_call",
+  "final",
+];
 
 function settledState(message: Message | undefined): TaskRunState | null {
   if (!message || message.role !== "assistant" || message.streaming) {
@@ -112,35 +117,52 @@ export function buildTaskProgressHistory(
     const ledger = new ExecutionCheckpointFold();
     let checklist: TaskProgressHistoryChecklist | null = null;
     for (const entry of events) {
-      const payload: AgentEvent = entry.payload;
-      if (payload.type === "paper_ledger_update" && payload.delta) {
-        deltas.push(payload.delta);
-      } else if (payload.type === "material_finalized") {
-        documentCitations.push(...(payload.citedSources || []));
-      } else if (
-        payload.type === "execution_checkpoint" ||
-        payload.type === "execution_checkpoint_delta"
-      ) {
-        const checkpoint = ledger.apply(payload);
-        if (checkpoint?.tasks?.length) planSeen = true;
-        if (checkpoint)
-          checklist = taskOutcomesChecklist(runId, checkpoint) ?? checklist;
-      } else if (PLAN_EVENT_TYPES.has(payload.type)) {
-        planSeen = true;
-      } else {
-        const steps = readCodexPlanChecklist(payload);
-        if (steps) {
-          planSeen = true;
-          checklist = { source: "codex", runId, steps };
+      const effect = taskProgressEffect(entry.payload);
+      if (!effect) continue;
+      switch (effect.kind) {
+        case "paper_delta":
+          if (effect.delta) deltas.push(effect.delta);
+          break;
+        case "document_citations":
+          documentCitations.push(...(effect.citations || []));
+          break;
+        case "outcomes": {
+          const checkpoint = ledger.apply(effect.event);
+          if (checkpoint?.tasks?.length) planSeen = true;
+          if (checkpoint)
+            checklist = taskOutcomesChecklist(runId, checkpoint) ?? checklist;
+          break;
         }
+        case "plan_seen":
+          planSeen = true;
+          break;
+        case "codex_checklist":
+          planSeen = true;
+          checklist = { source: effect.source, runId, steps: effect.steps };
+          break;
+        default:
+          // Live-only effects (answering, waiting, final) are not replayed.
+          break;
       }
     }
+    const outside = buildTaskOutsideTurn(runId, events);
     runs.push({
       runId,
       turn: question,
       live: Boolean(message.streaming),
+      ...(outside ? { outside } : {}),
       deltas,
       quoteCitations: message.quoteCitations,
+      // From the stored answer as it shows, not the run's final event; a
+      // web-attributed answer (its final event's markers) from its own text,
+      // as the chat renders it.
+      ...(message.streaming
+        ? {}
+        : {
+            answerCitations: buildTaskAnswerCitations(message, {
+              hasWebSources: getWebSourceAnchorsFromTrace(events).length > 0,
+            }),
+          }),
       ...(documentCitations.length ? { documentCitations } : {}),
       checklist,
     });
@@ -161,17 +183,43 @@ export function buildTaskProgressHistory(
 
 type HistoryLoader = (runIds: string[]) => Promise<AgentRunEventRecord[]>;
 
-const defaultLoader: HistoryLoader = (runIds) =>
+const loader: HistoryLoader = (runIds) =>
   listAgentRunEventsForRuns(runIds, TASK_PROGRESS_HISTORY_EVENT_TYPES);
 
-let loader: HistoryLoader = defaultLoader;
-const inflight = new Map<number, Promise<void>>();
+/** The outside tool results of runs that searched outside, read whole. */
+type OutsideResultLoader = (
+  conversationKey: number,
+  runIds: string[],
+) => Promise<AgentRunEventRecord[]>;
 
-export function setTaskProgressHistoryLoaderForTests(
-  next?: HistoryLoader,
-): void {
-  loader = next || defaultLoader;
-}
+const outsideLoader: OutsideResultLoader = async (conversationKey, runIds) => {
+  const events = (
+    await listAgentRunEventsForRuns(runIds, ["tool_result"])
+  ).filter(
+    (event) =>
+      event.payload.type === "tool_result" &&
+      isOutsideSourceTool(event.payload.name),
+  );
+  // A result too big for the trace is kept whole under its trh_ handle.
+  await Promise.all(
+    events.map(async (event) => {
+      const payload = event.payload;
+      if (payload.type !== "tool_result" || !payload.toolResultHandle) return;
+      try {
+        const stored = await getAgentToolResultHandle({
+          conversationKey,
+          handle: payload.toolResultHandle,
+        });
+        if (stored) event.payload = { ...payload, content: stored.content };
+      } catch {
+        // The marker's preview stays; the row shows what it holds.
+      }
+    }),
+  );
+  return events;
+};
+
+const inflight = new Map<number, Promise<void>>();
 
 export async function waitForTaskProgressHydrationForTests(
   conversationKey: number,
@@ -220,6 +268,22 @@ export function ensureTaskProgressHydrated(
   const task = (async () => {
     const events = runIds.length ? await loader(runIds) : [];
     if (!stillCurrent()) return;
+    const outsideRuns = Array.from(
+      new Set(
+        events
+          .filter(
+            (event) =>
+              event.payload.type === "tool_call" &&
+              isOutsideSourceTool(event.payload.name),
+          )
+          .map((event) => event.runId),
+      ),
+    );
+    if (outsideRuns.length) {
+      events.push(...(await outsideLoader(key, outsideRuns)));
+      if (!stillCurrent()) return;
+      events.sort((a, b) => a.runId.localeCompare(b.runId) || a.seq - b.seq);
+    }
     const byRun = new Map<string, AgentRunEventRecord[]>();
     for (const event of events) {
       const list = byRun.get(event.runId);

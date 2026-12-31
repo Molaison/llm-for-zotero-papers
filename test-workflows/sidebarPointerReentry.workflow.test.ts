@@ -217,10 +217,7 @@ describe("workflow: sidebar pointer reentry", function () {
     });
     const panel = await api.renderPanelForItem(fixture.parentItemId);
     panelId = panel.panelId;
-    const diagnostics = await api.clickPanelSystemToggle(
-      panel.panelId,
-      "codex",
-    );
+    const diagnostics = await api.togglePanelRuntime(panel.panelId, "codex");
     assert.equal(diagnostics.conversationSystem, "codex");
     const doc = Zotero.getMainWindow().document;
     win = doc.defaultView!;
@@ -282,14 +279,31 @@ describe("workflow: sidebar pointer reentry", function () {
               (_, index) => `Draft line ${index + 1}: a follow-up question.`,
             ).join("\n")
           : "";
-      const emptyComposerViewportHeight = box.clientHeight;
+      // The composer floats over the chat's bottom: the part left to read is
+      // the chat box less the floor it runs on under the chips and composer.
+      const readableHeight = () => {
+        const overlay = (name: string) =>
+          parseFloat(
+            body
+              .querySelector<HTMLElement>("#llm-main")!
+              .style.getPropertyValue(name),
+          ) || 0;
+        const shortcuts = overlay("--llm-shortcuts-overlay");
+        return (
+          box.clientHeight -
+          overlay("--llm-composer-overlay") -
+          shortcuts -
+          Math.min(shortcuts, 6)
+        );
+      };
+      const emptyComposerViewportHeight = readableHeight();
       input.value = draft;
       input.dispatchEvent(new win.Event("input", { bubbles: true }));
       await settle();
       if (draft) {
         assert.isAbove(input.getBoundingClientRect().height, 150);
         assert.isBelow(
-          box.clientHeight,
+          readableHeight(),
           emptyComposerViewportHeight - 50,
           "the sidebar viewport shrinks to make room for the multiline draft",
         );
@@ -401,7 +415,7 @@ describe("workflow: sidebar pointer reentry", function () {
       previous.set(name, Zotero.Prefs.get(prefix + name, true));
       Zotero.Prefs.set(prefix + name, value, true);
     }
-    const upstream = await api.clickPanelSystemToggle(panelId, "codex");
+    const upstream = await api.togglePanelRuntime(panelId, "codex");
     assert.equal(upstream.conversationSystem, "upstream");
     await api.seedPanelStoredTurn(
       panelId,
@@ -435,16 +449,16 @@ describe("workflow: sidebar pointer reentry", function () {
   it("still applies external model and reasoning changes when the pointer returns", async function () {
     const before = await readAt((box.scrollHeight - box.clientHeight) / 2);
     const model = body.querySelector<HTMLElement>("#llm-model-toggle")!;
-    const reasoning = body.querySelector<HTMLElement>("#llm-reasoning-toggle")!;
+    // The one model button shows the model and its effort.
     assert.include(model.dataset.modelLabel, "gpt-5.4");
-    assert.equal(reasoning.dataset.reasoningLabel, "Auto");
+    assert.equal(model.dataset.effortLabel, "Auto");
     Zotero.Prefs.set(prefix + "codexAppServerModel", "gpt-5.4-mini", true);
     Zotero.Prefs.set(prefix + "codexAppServerReasoning", "high", true);
 
     await reenter();
 
     assert.include(model.dataset.modelLabel, "gpt-5.4-mini");
-    assert.equal(reasoning.dataset.reasoningLabel, "High");
+    assert.equal(model.dataset.effortLabel, "High");
     assertReadingPosition(before);
   });
 });

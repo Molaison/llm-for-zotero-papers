@@ -1,9 +1,14 @@
+import { fnv1a32, fnv1a32Raw } from "../../../utils/fnv1a";
+import { openWebSourceLink } from "../webSourcesSidePanel";
+import { readPermissionModeWithdrawal } from "../../../agent/steering/livePermissionMode";
+import { CONTENT_FLAT_SCOPE_CLASS } from "../contentChrome";
 import type {
   AgentActionSummaryResultCard,
   AgentNoteChangeResultCard,
   AgentSavedNoteResultCard,
 } from "../../../agent/types";
 import { projectPaperReferences } from "../../../shared/paperDisplayLabels";
+import { isZoteroMcpServerToolName } from "./toolActivityDedupe";
 import type { AgentActionVerification } from "../../../agent/contracts/actionVerificationLabels";
 import {
   AGENT_ACTION_VERIFICATION_LABELS,
@@ -34,7 +39,9 @@ import type {
   AgentToolArtifact,
   AgentToolEffect,
   AgentToolPresentationSummary,
+  AgentToolProgress,
   AgentToolResultCard,
+  AgentToolTraceIcon,
   AgentTraceChip,
   AgentTraceDetail,
   AgentTraceRequestSummary,
@@ -45,7 +52,14 @@ import { SKILL_ACTIVATION_TRACE_LABEL } from "../../../agent/workCategory";
 import type { GeneratedChatImage } from "../../../shared/types";
 import { toFileUrl } from "../../../utils/pathFileUrl";
 import { normalizePublicWebUrl } from "../../../webAccess/tavilyClient";
-import { agentReasoningExpandedCache } from "../agentState";
+import { stripWebSourceMarkersForDisplay } from "../../../webAccess/attribution";
+import { createWorkingLoader } from "../workingLoader";
+import {
+  createThinkingIcon,
+  createWaitingRow,
+  keepLatestLines,
+  renderThought,
+} from "../thinkingText";
 import { copyTextToClipboard } from "../clipboard";
 import {
   createContextIcon,
@@ -55,6 +69,7 @@ import {
 } from "../contextIcons";
 import { createDocumentCardLayout } from "../documentCard";
 import { renderAssistantGeneratedImagesInto } from "../generatedImageRender";
+import { setStatus } from "../textUtils";
 import {
   normalizePaperContextRefs,
   normalizeSelectedTextSources,
@@ -66,10 +81,13 @@ import {
   renderPlanDocumentContent,
   renderPlanDocumentFigures,
 } from "../planDocumentPresentation";
-import { buildAssistantDisplayMarkdownForRender } from "../assistantRichText";
+import { buildAssistantDisplayRenderPlan } from "../assistantRichText";
+import {
+  bindQuoteRenderOccurrences,
+  type QuoteRenderOccurrence,
+} from "../quoteRenderPlan";
 import { renderRenderedMarkdownInto } from "../renderedMarkdown";
 import { applyStableAnimationPhase } from "../stableAnimationPhase";
-import { createBeautifulUiDrive } from "../beautifulUiDrive";
 import { isCodexPlanChecklistEvent } from "../taskProgress/codexPlan";
 import { PLAN_STATUS_SYMBOLS } from "../taskProgress/planSteps";
 import { openStandalonePlanDocumentWindow } from "../standalonePlanDocumentWindow";
@@ -83,6 +101,15 @@ import {
   renderStreamingMarkdownInto,
 } from "../streamingMarkdown";
 import { sanitizeText } from "../../../utils/textSanitization";
+import { findOpenFigureFence } from "../../../utils/partialFigure";
+import { imageArtifactsToGeneratedImages } from "./imageArtifacts";
+import type { AnswerFigureIndex } from "../../../agent/figures/answerFigures";
+import {
+  answerFigureIndexKey,
+  figureActionStatusReporter,
+  placedAnswerFigurePaths,
+  renderAnswerFigureTokens,
+} from "../answerFigureBlocks";
 import type { Message, PaperContextRef } from "../types";
 import { createWebFaviconImage } from "../webFavicon";
 import {
@@ -104,6 +131,7 @@ import {
 import {
   buildToolResultTraceInfo,
   type ToolResultTraceInfo,
+  omitLargeTraceString,
 } from "./toolResultTraceInfo";
 import {
   isTruncatedToolResultContent,
@@ -113,6 +141,11 @@ import { getAgentRuntime } from "../../../agent";
 import { projectStageEvents } from "./stageProjection";
 import { resolveAgentToolPresentation } from "./toolPresentation";
 import {
+  NO_SIDE_ITEMS_ATTRIBUTE,
+  SIDE_ITEM_KIND_ATTRIBUTE,
+  appendMoveToSidePanelButton,
+} from "../sidePanelItems";
+import {
   compactAgentTraceEvents,
   createAgentTraceCompactor,
   getReasoningTraceKey,
@@ -120,6 +153,7 @@ import {
   appendAgentTraceText,
   type AgentTraceCompactor,
 } from "./traceReducer";
+import { InlineTextDedupeIndex } from "./inlineTextDedupe";
 import {
   applyAgentTraceEventToScan,
   createAgentTraceEventScan,
@@ -129,16 +163,29 @@ import {
   scanAgentTraceEvents,
   type AgentTraceEventScan,
 } from "./traceEventScan";
+import { collapseWhitespace, isRecord } from "../../../core/values";
+import { t } from "../../../utils/i18n";
+import { compactCodexNativePathBasename } from "../../../codexAppServer/nativeActivityStages";
 
 type AgentTraceSummaryKind = "plan" | "tool" | "ok" | "skip" | "done";
 
 type AgentTraceSummaryRow = {
   kind: AgentTraceSummaryKind;
   icon: string;
-  iconName?: "library" | "web";
+  iconName?: AgentToolTraceIcon;
   text: string;
   /** Optional code block shown below the summary text (e.g. shell commands). */
   codeBlock?: string;
+  /**
+   * A running call's counted work, drawn under the text as a bar and the
+   * unit that finished last. Absent once the call has finished.
+   */
+  progress?: {
+    completed: number;
+    total: number;
+    /** "Just read: <title>", or what the row says before the first unit. */
+    latestText: string;
+  };
 };
 
 type AgentStagePayload = Extract<
@@ -177,12 +224,21 @@ const agentActivityExpandedCache = new WeakMap<
   { open: boolean; wasWorking: boolean }
 >();
 
+/**
+ * An item that only marks where the run is: the request arrived, or the
+ * answer is being written. The "Thinking" row reads it to know the wait.
+ */
+type TraceBookkeeping = "request" | "answer";
+
 type AgentTraceDisplayItem =
   | {
       type: "message";
       tone: "neutral" | "success" | "warning";
       text: string;
       markdown?: boolean;
+      /** A Codex agent message: always drawn in the answer's look. */
+      agentMessage?: boolean;
+      bookkeeping?: TraceBookkeeping;
     }
   | {
       type: "action";
@@ -197,6 +253,12 @@ type AgentTraceDisplayItem =
        * landed. Its stage names itself after it rather than repeating it.
        */
       stageHeadline?: boolean;
+      /**
+       * The step is still going: until its result arrives, or, for a status
+       * the run reported, until anything else follows it.
+       */
+      running?: true | "untilNext";
+      bookkeeping?: TraceBookkeeping;
     }
   | {
       type: "stage";
@@ -217,6 +279,8 @@ type AgentTraceDisplayItem =
   | {
       type: "image_grid";
       images: GeneratedChatImage[];
+      /** Figure crops from paper_read mode "figures"; they go to the strip. */
+      figures?: boolean;
     }
   | {
       type: "reasoning";
@@ -226,7 +290,21 @@ type AgentTraceDisplayItem =
       summary?: string;
       details?: string;
     }
-  | { type: "inline_text"; text: string };
+  | {
+      type: "inline_text";
+      text: string;
+      /** Drawn as the answer, below the activity rather than in it. */
+      answer?: boolean;
+    }
+  | {
+      /**
+       * A message the user steered into the running turn, at the point it
+       * reached the model. Never grouped into a stage: it separates the work
+       * before it from the work it redirected.
+       */
+      type: "steering";
+      text: string;
+    };
 
 type RenderAgentTraceParams = {
   doc: Document;
@@ -241,7 +319,25 @@ type RenderAgentTraceParams = {
   actionSummaryHost?: HTMLElement;
   /** Where the action card's chips take the reader; the running Zotero by default. */
   actionCardNavigation?: NavigationHost;
+  /**
+   * A read-only view shows pending approval cards without live controls: the
+   * viewer must not be able to approve or cancel another chat's action.
+   */
+  readOnly?: boolean;
+  /** The figures the conversation's tools returned, for `[[figure:ID]]`. */
+  answerFigures?: AnswerFigureIndex;
 };
+
+/** Disable every control of an approval card; it stays visible as history. */
+function lockPendingActionCard<T extends HTMLElement>(card: T): T {
+  for (const control of Array.from(
+    card.querySelectorAll("input,button,select,textarea"),
+  ) as (HTMLInputElement | HTMLButtonElement | HTMLSelectElement)[]) {
+    control.disabled = true;
+  }
+  card.dataset.readOnly = "true";
+  return card;
+}
 
 export function formatAgentActivityDuration(durationMs: number): string {
   const totalSeconds = Math.max(
@@ -278,15 +374,16 @@ function resolveAgentActivityDurationMs(
     (Number.isFinite(messageTimestamp) && messageTimestamp > 0
       ? messageTimestamp
       : Date.now());
+  // A finished run ended at its last step. The answer's own time says so only
+  // when no step was recorded: a forked copy's answer is stamped when the copy
+  // was made, while its run's steps keep their times.
   const end = message.streaming
     ? Date.now()
-    : Math.max(
-        start,
-        Number.isFinite(messageTimestamp) && messageTimestamp > 0
-          ? messageTimestamp
-          : 0,
-        eventTimes.last > 0 ? eventTimes.last : 0,
-      );
+    : eventTimes.last > 0
+      ? eventTimes.last
+      : Number.isFinite(messageTimestamp) && messageTimestamp > 0
+        ? messageTimestamp
+        : 0;
   return Math.max(0, end - start);
 }
 
@@ -318,6 +415,7 @@ function appendAgentActivityDisclosure(params: {
   const details =
     mounted || (doc.createElement("details") as HTMLDetailsElement);
   details.className = "llm-agent-activity-details";
+  details.toggleAttribute("data-working", working);
   details.open = params.forceOpen === true || state.open;
 
   const summary =
@@ -332,8 +430,14 @@ function appendAgentActivityDisclosure(params: {
     let label = summary.querySelector(".llm-agent-activity-label");
     if (!label) {
       label = doc.createElement("span");
-      label.className = "llm-agent-activity-label llm-text-shimmer";
-      summary.replaceChildren(label);
+      label.className = "llm-agent-activity-label";
+      summary.replaceChildren(
+        createWorkingLoader(
+          doc,
+          message.waitingAnimationStartedAt || message.timestamp || Date.now(),
+        ),
+        label,
+      );
     }
     label.textContent =
       planPhase === "planning"
@@ -381,12 +485,18 @@ function appendAgentActivityDisclosure(params: {
     view.activityClock?.stop();
     const duration = formatAgentActivityDuration(durationMs);
     summary.replaceChildren();
+    // The folded activity holds the messages the user steered in; the
+    // heading says so, so they are not lost from sight.
+    const steered = list.querySelectorAll?.(".llm-agent-steering").length || 0;
+    const steeredSuffix = steered
+      ? ` · ${steered} steered message${steered === 1 ? "" : "s"}`
+      : "";
     summary.textContent =
-      planPhase === "planning"
+      (planPhase === "planning"
         ? `Planned in ${duration}`
         : planPhase === "executing"
           ? `Plan ran for ${duration}`
-          : `Worked for ${duration}`;
+          : `Worked for ${duration}`) + steeredSuffix;
   }
   if (mounted) return;
   details.append(summary, list);
@@ -413,29 +523,38 @@ function resolveTracePlanPhase(
   return null;
 }
 
-export function buildAgentTraceMarkdownForRender(
+/**
+ * Trace text's markdown and the quote occurrences its tokens name. Text that
+ * is not the answer's own numbers its occurrences under a scope, so its cards
+ * never take the answer's ids; the hash keeps them stable across re-renders.
+ */
+function planAgentTraceMarkdownForRender(
   text: string,
   message?: Pick<
     Message,
     "text" | "quoteCitations" | "quoteDisplayOverride" | "streaming"
   > | null,
-): string {
-  const useDisplayOverride =
-    Boolean(message?.quoteDisplayOverride) &&
-    sanitizeText(text || "") === sanitizeText(message?.text || "");
-  const display = useDisplayOverride
-    ? message!.quoteDisplayOverride!
-    : {
-        markdown: text,
-        quoteCitations:
-          message?.quoteDisplayOverride?.quoteCitations ||
-          message?.quoteCitations,
-      };
-  return buildAssistantDisplayMarkdownForRender({
-    text: display.markdown || text || "",
-    quoteCitations: display.quoteCitations,
-    streaming: message?.streaming,
-  });
+): { markdown: string; occurrences: QuoteRenderOccurrence[] } {
+  const cleanText = sanitizeText(text || "");
+  const isAnswerText = cleanText === sanitizeText(message?.text || "");
+  const display =
+    isAnswerText && message?.quoteDisplayOverride
+      ? message.quoteDisplayOverride
+      : {
+          markdown: text,
+          quoteCitations:
+            message?.quoteDisplayOverride?.quoteCitations ||
+            message?.quoteCitations,
+        };
+  return buildAssistantDisplayRenderPlan(
+    {
+      text: display.markdown || text || "",
+      quoteCitations: display.quoteCitations,
+      streaming: message?.streaming,
+    },
+    [],
+    isAnswerText ? undefined : fnv1a32(cleanText),
+  );
 }
 
 function normalizeSelectedTexts(
@@ -459,10 +578,6 @@ function getMessageSelectedTexts(message: Message): string[] {
 
 function normalizePaperContexts(paperContexts: unknown): PaperContextRef[] {
   return normalizePaperContextRefs(paperContexts, { sanitizeText });
-}
-
-function isAgentTraceRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 function readAgentTraceText(value: unknown): string | null {
@@ -492,14 +607,6 @@ function normalizeAgentTraceDetail(
     value: cleanValue,
     ...(kind ? { kind } : {}),
   };
-}
-
-function omitLargeTraceString(value: string): string {
-  if (/^data:(?:image|application)\//i.test(value) && value.length > 160) {
-    const marker = value.slice(0, 96);
-    return `${marker}...[omitted ${value.length - marker.length} chars]`;
-  }
-  return value;
 }
 
 function stringifyAgentTraceJson(value: unknown): string | null {
@@ -933,6 +1040,7 @@ function renderTagAssignmentTableField(
   const rows: Array<{
     buttons: HTMLButtonElement[];
     getTags: () => string[];
+    hasAdditions: () => boolean;
     setDisabled: (disabled: boolean) => void;
     id: string;
   }> = [];
@@ -995,6 +1103,32 @@ function renderTagAssignmentTableField(
     editor.appendChild(addButton);
 
     const chipInputs: HTMLInputElement[] = [];
+    const existing = item.existingTags && new Set(item.existingTags);
+    const getTags = () => [
+      ...new Set(
+        chipInputs
+          .map((input) => collapseWhitespace(input.value))
+          .filter(Boolean),
+      ),
+    ];
+    const additions = () => getTags().filter((tag) => !existing?.has(tag));
+    const change = existing ? doc.createElement("div") : null;
+    const updateChange = () => {
+      if (!change) return;
+      const added = additions();
+      change.dataset.changed = String(added.length > 0);
+      change.textContent = added.length
+        ? t("Add {tags}").replace("{tags}", () =>
+            added.map((tag) => `“${tag}”`).join(", "),
+          )
+        : getTags().length
+          ? t("Already tagged")
+          : t("No change");
+    };
+    const onTagsChanged = () => {
+      updateChange();
+      emitValidityChange();
+    };
     const chipButtons: HTMLButtonElement[] = [addButton];
 
     const updateChipInputSize = (input: HTMLInputElement) => {
@@ -1024,7 +1158,7 @@ function renderTagAssignmentTableField(
         chipInputs.splice(index, 1);
       }
       chip.remove();
-      emitValidityChange();
+      onTagsChanged();
     };
 
     const addChip = (initialValue = "") => {
@@ -1046,11 +1180,11 @@ function renderTagAssignmentTableField(
       updateChipInputSize(input);
       input.addEventListener("input", () => {
         updateChipInputSize(input);
-        emitValidityChange();
+        onTagsChanged();
       });
       input.addEventListener("blur", () => {
         normalizeChipInput(input);
-        emitValidityChange();
+        onTagsChanged();
       });
       input.addEventListener("keydown", (event) => {
         const keyboardEvent = event as KeyboardEvent;
@@ -1059,7 +1193,7 @@ function renderTagAssignmentTableField(
           normalizeChipInput(input);
           const nextChip = addChip();
           nextChip.focus();
-          emitValidityChange();
+          onTagsChanged();
           return;
         }
         if (
@@ -1100,15 +1234,21 @@ function renderTagAssignmentTableField(
     addButton.addEventListener("click", () => {
       const input = addChip();
       input.focus();
-      emitValidityChange();
+      onTagsChanged();
     });
 
     control.appendChild(editor);
 
+    if (change) {
+      change.className = "llm-tag-assignment-change";
+      change.setAttribute("aria-live", "polite");
+      updateChange();
+      control.append(change);
+    }
     rows.push({
       buttons: chipButtons,
-      getTags: () =>
-        chipInputs.map((input) => input.value.trim()).filter(Boolean),
+      getTags,
+      hasAdditions: () => additions().length > 0,
       setDisabled: (disabled) => {
         addButton.disabled = disabled;
         for (const input of chipInputs) {
@@ -1135,7 +1275,7 @@ function renderTagAssignmentTableField(
           row.setDisabled(disabled);
         }
       },
-      isValid: () => getAssignments().some((entry) => entry.value.length > 0),
+      isValid: () => rows.some((row) => row.hasAdditions()),
       bindValidity: (callback) => {
         listeners.push(callback);
       },
@@ -1657,8 +1797,13 @@ function normalizePendingActions(action: AgentPendingAction) {
       ? action.cancelActionId
       : provided.find((entry) => entry.id === "cancel")?.id ||
         provided[provided.length - 1]?.id;
+  // A footer action has its own button beside the primary one; the rest
+  // share the primary button and the Alternatives chooser.
+  const footerActions = provided.filter(
+    (entry) => entry.id !== cancelActionId && entry.footer,
+  );
   const primaryActions = provided.filter(
-    (entry) => entry.id !== cancelActionId,
+    (entry) => entry.id !== cancelActionId && !entry.footer,
   );
   const defaultActionId =
     action.defaultActionId &&
@@ -1668,6 +1813,7 @@ function normalizePendingActions(action: AgentPendingAction) {
   return {
     actions: provided,
     primaryActions,
+    footerActions,
     cancelAction: provided.find((entry) => entry.id === cancelActionId) || null,
     defaultActionId,
     cancelActionId,
@@ -1769,7 +1915,9 @@ function isFieldRequiredForAction(
   field: AgentPendingField,
   actionId: string,
 ): boolean {
-  if (field.requiredForActionIds?.length) {
+  // An explicit empty list means the field is required for no action: a
+  // checklist that may be left with nothing checked.
+  if (field.requiredForActionIds) {
     return field.requiredForActionIds.includes(actionId);
   }
   return isFieldVisibleForAction(field, actionId);
@@ -2191,7 +2339,11 @@ function renderPlanningQuestionCard(
 
 export function renderPendingActionCard(
   doc: Document,
-  pending: { requestId: string; action: AgentPendingAction },
+  pending: {
+    requestId: string;
+    action: AgentPendingAction;
+    quoteCitations?: Message["quoteCitations"];
+  },
   resolveConfirmation: (
     requestId: string,
     resolution: AgentConfirmationResolution,
@@ -2209,6 +2361,7 @@ export function renderPendingActionCard(
       doc,
       pending,
       field: noteContent,
+      quoteCitations: pending.quoteCitations,
       confirmActionId: actions.defaultActionId,
       cancelActionId: actions.cancelActionId,
       resolve: (resolution) => {
@@ -2654,6 +2807,7 @@ export function renderPendingActionCard(
   const primaryActionGroup = doc.createElement("div");
   primaryActionGroup.className = "llm-agent-hitl-footer-primary";
   let executeButton: HTMLButtonElement | null = null;
+  const footerButtons = new Map<string, HTMLButtonElement>();
   let backButton: HTMLButtonElement | null = null;
   let alternativesToggleButton: HTMLButtonElement | null = null;
   let alternativesOpen = false;
@@ -2686,16 +2840,25 @@ export function renderPendingActionCard(
   };
   const syncConfirmButton = () => {
     const isValid = isActionValid(activeActionId);
+    const selectionAction = pending.action.selectionAction;
+    const selectionValue = selectionAction
+      ? fieldAccessors
+          .find((accessor) => accessor.id === selectionAction.fieldId)
+          ?.getValue()
+      : undefined;
+    const count = Array.isArray(selectionValue) ? selectionValue.length : 0;
     if (executeButton) {
       executeButton.disabled = !isValid;
-      const selectionAction = pending.action.selectionAction;
       if (selectionAction) {
-        const value = fieldAccessors
-          .find((accessor) => accessor.id === selectionAction.fieldId)
-          ?.getValue();
-        const count = Array.isArray(value) ? value.length : 0;
         executeButton.textContent = `${selectionAction.verb} ${count} paper${count === 1 ? "" : "s"}`;
       }
+    }
+    for (const [actionId, button] of footerButtons) {
+      button.disabled = !isActionValid(actionId);
+      const label = getActionById(actionId)?.label || "";
+      button.textContent = selectionAction
+        ? label.replace("{count}", String(count))
+        : label;
     }
   };
   const syncAlternativeButtons = () => {
@@ -2888,6 +3051,24 @@ export function renderPendingActionCard(
     primaryActionGroup.appendChild(backButton);
   }
 
+  if (!isPagedReviewCard) {
+    for (const action of normalizedActions.footerActions) {
+      const footerButton = doc.createElement("button");
+      footerButton.type = "button";
+      footerButton.dataset.actionId = action.id;
+      footerButton.className =
+        action.style === "primary"
+          ? "llm-plan-action llm-plan-approve llm-agent-hitl-btn"
+          : "llm-agent-hitl-btn llm-agent-hitl-btn-secondary";
+      footerButton.addEventListener("click", () => {
+        executeAction(action.id);
+      });
+      footerButtons.set(action.id, footerButton);
+      buttons.push(footerButton);
+      primaryActionGroup.appendChild(footerButton);
+    }
+  }
+
   if (!isPagedReviewCard && buttonLayout.showsFooterExecuteButton) {
     executeButton = doc.createElement("button");
     executeButton.type = "button";
@@ -2956,7 +3137,10 @@ export function renderPendingActionCard(
       "confirm",
       "llm-agent-hitl-btn llm-agent-hitl-paged-confirm-btn",
     );
-    if (confirmButton) center.appendChild(confirmButton);
+    if (confirmButton) {
+      footerButtons.set("confirm", confirmButton);
+      center.appendChild(confirmButton);
+    }
     const pageLabel = getPagedActionPageLabel(pending.action.title);
     if (pageLabel) {
       const pageIndicator = doc.createElement("span");
@@ -3140,6 +3324,140 @@ function resolveToolPresentationSummary(
   return normalized || null;
 }
 
+/** The reader's words for each kind of counted work a call reports. */
+const TOOL_PROGRESS_WORDS: Readonly<
+  Record<
+    AgentToolProgress["work"],
+    { running: string; done: string; unit: string }
+  >
+> = {
+  summarize_papers: {
+    running: "Summarizing papers",
+    done: "Summarized",
+    unit: "papers",
+  },
+};
+
+/** A call's latest progress, and when it was reported. */
+type ToolProgressRecord = { progress: AgentToolProgress; at: number };
+
+/**
+ * The one row for a stretch of reading: every call that reports counted work,
+ * side by side or one after another with nothing shown between them, counts
+ * here instead of drawing its own row (`joinReadingRow`).
+ */
+type ReadingRow = {
+  item: Extract<AgentTraceDisplayItem, { type: "action" }>;
+  callIds: string[];
+};
+
+/**
+ * The reading row's words: while any call runs, "Summarizing papers · 12 of
+ * 30 papers · 1 failed" over a bar and the paper read last; once all have
+ * finished, "Summarized 29 of 30 papers · 1 failed". The total is the papers
+ * of the calls that have started, so it grows when the agent starts another.
+ */
+function readingRowSummary(
+  ctx: AgentTraceAdapterContext,
+  callIds: readonly string[],
+): AgentTraceSummaryRow {
+  let completed = 0;
+  let total = 0;
+  let failed = 0;
+  let running = false;
+  let latest: ToolProgressRecord | undefined;
+  let work: AgentToolProgress["work"] = "summarize_papers";
+  for (const callId of callIds) {
+    const record = ctx.toolProgressByCallId.get(callId);
+    if (!record) continue;
+    const { progress } = record;
+    work = progress.work;
+    completed += progress.completed;
+    total += progress.total;
+    failed += progress.failed;
+    if (!ctx.finishedCallIds.has(callId)) running = true;
+    if (progress.latest && (!latest || record.at >= latest.at)) latest = record;
+  }
+  const words = TOOL_PROGRESS_WORDS[work];
+  const failedText = failed ? ` · ${failed} failed` : "";
+  if (!running)
+    return {
+      kind: "ok",
+      icon: "\u2713",
+      text: `${words.done} ${completed - failed} of ${total} ${words.unit}${failedText}`,
+    };
+  const last = latest?.progress.latest;
+  return {
+    kind: "tool",
+    icon: "\u2192",
+    text: `${words.running} · ${completed} of ${total} ${words.unit}${failedText}`,
+    progress: {
+      completed,
+      total,
+      latestText: !last
+        ? `Reading the first ${words.unit}…`
+        : `${last.ok ? "Just read" : "Could not read"}: ${last.title || "a paper without a title"}`,
+    },
+  };
+}
+
+/**
+ * A call's progress joins the open reading row, or opens one where the
+ * reading starts. The row is rewritten in place as calls join it.
+ */
+function joinReadingRow(ctx: AgentTraceAdapterContext, callId: string): void {
+  const open = ctx.readingRow;
+  if (open) {
+    if (!open.callIds.includes(callId)) open.callIds.push(callId);
+    open.item.row = readingRowSummary(ctx, open.callIds);
+    open.item.running = open.item.row.progress ? true : undefined;
+    return;
+  }
+  const row = readingRowSummary(ctx, [callId]);
+  const item: ReadingRow["item"] = {
+    type: "action",
+    row,
+    detailKey: `reading:${callId}`,
+    running: row.progress ? true : undefined,
+  };
+  ctx.items.push(item);
+  ctx.readingRow = { item, callIds: [callId] };
+}
+
+/**
+ * A running call's bar and the unit it finished last, under its row's text.
+ * The row is rebuilt on each refresh, so nothing here is kept between them.
+ */
+function appendRowProgress(
+  doc: Document,
+  text: HTMLElement,
+  row: AgentTraceSummaryRow,
+): void {
+  const progress = row.progress;
+  if (!progress) return;
+  text.textContent = "";
+  text.classList.add("llm-at-text-progress");
+  const label = doc.createElement("span");
+  label.textContent = row.text;
+  const bar = doc.createElement("span");
+  bar.className = "llm-at-progress-bar";
+  bar.setAttribute("role", "progressbar");
+  bar.setAttribute("aria-label", row.text);
+  bar.setAttribute("aria-valuemin", "0");
+  bar.setAttribute("aria-valuemax", String(progress.total));
+  bar.setAttribute("aria-valuenow", String(progress.completed));
+  const fill = doc.createElement("span");
+  fill.className = "llm-at-progress-fill";
+  const share = progress.total > 0 ? progress.completed / progress.total : 0;
+  fill.style.width = `${Math.round(Math.min(1, Math.max(0, share)) * 1000) / 10}%`;
+  bar.appendChild(fill);
+  const latest = doc.createElement("span");
+  latest.className = "llm-at-progress-latest";
+  latest.textContent = progress.latestText;
+  latest.title = progress.latestText;
+  text.append(label, bar, latest);
+}
+
 /**
  * Whether this tool asked to stay out of the trace.
  *
@@ -3149,7 +3467,11 @@ function resolveToolPresentationSummary(
  * dropped because a name matched a list written years earlier.
  */
 function isToolHiddenFromTrace(name: string): boolean {
-  return resolveAgentToolPresentation(name)?.hiddenInTrace === true;
+  return (
+    resolveAgentToolPresentation(name)?.hiddenInTrace === true ||
+    // The Zotero server's own row for the same call says it better.
+    isZoteroMcpServerToolName(name)
+  );
 }
 
 /**
@@ -3182,13 +3504,12 @@ function buildAgentTraceToolChips(
     args,
     request: requestSummary,
   });
-  if (Array.isArray(customChips) && customChips.length) {
-    return customChips;
-  }
+  // A tool that builds its own chips, even none, replaces the generic ones.
+  if (Array.isArray(customChips)) return customChips;
 
-  const record = isAgentTraceRecord(args) ? args : null;
+  const record = isRecord(args) ? args : null;
   const chips: AgentTraceChip[] = [];
-  const paperContext = isAgentTraceRecord(record?.paperContext)
+  const paperContext = isRecord(record?.paperContext)
     ? record?.paperContext
     : null;
   if (paperContext) {
@@ -3398,7 +3719,7 @@ function redactContentLikeTraceArgs(value: unknown, key = ""): unknown {
     if (Array.isArray(value)) {
       return `[redacted ${value.length} entries]`;
     }
-    if (isAgentTraceRecord(value)) {
+    if (isRecord(value)) {
       return "[redacted object]";
     }
     return value == null ? value : "[redacted value]";
@@ -3409,7 +3730,7 @@ function redactContentLikeTraceArgs(value: unknown, key = ""): unknown {
   if (Array.isArray(value)) {
     return value.map((entry) => redactContentLikeTraceArgs(entry));
   }
-  if (!isAgentTraceRecord(value)) return value;
+  if (!isRecord(value)) return value;
   const out: Record<string, unknown> = {};
   for (const [entryKey, entryValue] of Object.entries(value)) {
     out[entryKey] = redactContentLikeTraceArgs(entryValue, entryKey);
@@ -3422,7 +3743,7 @@ function buildAgentTraceArgsDetails(
   args: unknown,
 ): AgentTraceDetail[] {
   const details: AgentTraceDetail[] = [];
-  const record = isAgentTraceRecord(args) ? args : null;
+  const record = isRecord(args) ? args : null;
   // A tool that knows which of its argument spellings matter says so itself.
   if (toolName) {
     try {
@@ -3793,9 +4114,20 @@ function summarizeAgentTraceConfirmationResolved(
   approved: boolean,
   actionId: string | undefined,
   request?: AgentTraceRequestSummary,
+  data?: unknown,
 ): AgentTraceSummaryRow {
   const toolName = action.toolName;
   const label = toolLabelFromEvent(toolName);
+  // Withdrawn by a permission mode change: the agent calls the tool again
+  // and the runtime checks it under the new mode (livePermissionMode.ts).
+  const withdrawal = readPermissionModeWithdrawal({ actionId, data });
+  if (withdrawal) {
+    return {
+      kind: "tool",
+      icon: "↻",
+      text: `Re-checking ${withdrawal.toolLabel || label} under ${withdrawal.modeLabel}`,
+    };
+  }
   const selectedActionLabel =
     action.actions?.find((entry) => entry.id === actionId)?.label ||
     (approved ? action.confirmLabel : action.cancelLabel);
@@ -3895,7 +4227,7 @@ function summarizeAgentTraceToolResult(
   request?: AgentTraceRequestSummary,
 ): AgentTraceSummaryRow | null {
   const label = toolLabelFromEvent(name, toolLabel);
-  const normalized = isAgentTraceRecord(content) ? content : null;
+  const normalized = isRecord(content) ? content : null;
   if (!ok) {
     const rawError = readAgentTraceText(normalized?.error);
     if (rawError?.toLowerCase() === "user denied action") {
@@ -3947,6 +4279,19 @@ function summarizeCodexToolActivity(input: {
   codeBlock?: string;
   artifacts?: AgentToolArtifact[];
 }): AgentTraceSummaryRow {
+  const toolName = readAgentTraceText(input.toolName);
+  // The same icon the tool's row gets in every other mode.
+  const traceIcon = toolName
+    ? resolveAgentToolPresentation(normalizeMcpToolName(toolName))?.traceIcon
+    : undefined;
+  const row = summarizeCodexToolActivityText(input, toolName || "");
+  return traceIcon ? { ...row, iconName: traceIcon } : row;
+}
+
+function summarizeCodexToolActivityText(
+  input: Parameters<typeof summarizeCodexToolActivity>[0],
+  toolName: string,
+): AgentTraceSummaryRow {
   const explicitText = readAgentTraceText(input.text);
   if (explicitText) {
     return {
@@ -3956,7 +4301,6 @@ function summarizeCodexToolActivity(input: {
       codeBlock: readAgentTraceText(input.codeBlock) || undefined,
     };
   }
-  const toolName = readAgentTraceText(input.toolName);
   const label =
     (toolName
       ? toolLabelFromEvent(toolName, input.toolLabel)
@@ -3979,6 +4323,23 @@ function summarizeCodexToolActivity(input: {
   const skillText = skillActivationText(label, input.args);
   if (skillText) {
     return { kind: "tool", icon: "⌘", text: skillText };
+  }
+  // The words the tool's own row uses when the plugin's agent calls it, so
+  // a read Claude Code or Codex ran over MCP reads the same in every mode.
+  const callText = toolName
+    ? resolveToolPresentationSummary(
+        resolveAgentToolPresentation(normalizeMcpToolName(toolName))?.summaries
+          ?.onCall,
+        { label, args: input.args },
+      )
+    : null;
+  if (callText) {
+    return {
+      kind: "tool",
+      icon: "⌘",
+      text: callText,
+      codeBlock: readAgentTraceText(input.codeBlock) || undefined,
+    };
   }
   const verb = input.phase === "completed" ? "Used" : "Using";
   return {
@@ -4028,96 +4389,45 @@ function normalizeMcpToolName(value: string): string {
   return match?.[1] || clean;
 }
 
-type ImageAgentToolArtifact = Extract<AgentToolArtifact, { kind: "image" }>;
-
-function normalizeImageArtifacts(artifacts: unknown): ImageAgentToolArtifact[] {
-  if (!Array.isArray(artifacts)) return [];
-  const images: ImageAgentToolArtifact[] = [];
-  const seenPaths = new Set<string>();
-  for (const artifact of artifacts) {
-    if (!artifact || typeof artifact !== "object" || Array.isArray(artifact)) {
-      continue;
-    }
-    const record = artifact as Partial<ImageAgentToolArtifact>;
-    const storedPath =
-      typeof record.storedPath === "string" ? record.storedPath.trim() : "";
-    const mimeType =
-      typeof record.mimeType === "string" ? record.mimeType.trim() : "";
-    if (record.kind !== "image" || !storedPath || !/^image\//i.test(mimeType)) {
-      continue;
-    }
-    if (seenPaths.has(storedPath)) continue;
-    seenPaths.add(storedPath);
-    images.push({
-      kind: "image",
-      mimeType,
-      storedPath,
-      ...(typeof record.contentHash === "string" && record.contentHash.trim()
-        ? { contentHash: record.contentHash.trim() }
-        : {}),
-      ...(typeof record.title === "string" && record.title.trim()
-        ? { title: sanitizeText(record.title).trim() }
-        : {}),
-      ...(Number.isFinite(record.pageIndex)
-        ? { pageIndex: Math.floor(Number(record.pageIndex)) }
-        : {}),
-      ...(typeof record.pageLabel === "string" && record.pageLabel.trim()
-        ? { pageLabel: sanitizeText(record.pageLabel).trim() }
-        : {}),
-      ...(record.paperContext ? { paperContext: record.paperContext } : {}),
-    });
-  }
-  return images;
-}
-
-function basenameFromLocalPath(path: string): string {
-  return path.split(/[\\/]/).filter(Boolean).pop() || path;
-}
-
-function imageArtifactLabel(artifact: ImageAgentToolArtifact): string {
-  const title = sanitizeText(artifact.title || "").trim();
-  if (title) return title;
-  const basename = sanitizeText(basenameFromLocalPath(artifact.storedPath));
-  if (basename) return basename;
-  const pageLabel = sanitizeText(artifact.pageLabel || "").trim();
-  return pageLabel ? `Page ${pageLabel}` : "Image artifact";
-}
-
-function imageArtifactTooltip(artifact: ImageAgentToolArtifact): string {
-  const parts = [
-    artifact.paperContext?.title,
-    artifact.pageLabel ? `Page ${artifact.pageLabel}` : "",
-    artifact.storedPath,
-  ]
-    .map((part) => sanitizeText(part || "").trim())
-    .filter(Boolean);
-  return parts.join("，");
-}
-
-function imageArtifactsToGeneratedImages(
-  artifacts: unknown,
-  keyPrefix: string,
-): GeneratedChatImage[] {
-  return normalizeImageArtifacts(artifacts).map((artifact, index) => ({
-    id: `${keyPrefix}:${index}:${artifact.storedPath}${
-      artifact.contentHash ? `:${artifact.contentHash}` : ""
-    }`.slice(0, 200),
-    label: imageArtifactLabel(artifact),
-    path: artifact.storedPath,
-    ...(imageArtifactTooltip(artifact)
-      ? { revisedPrompt: imageArtifactTooltip(artifact) }
-      : {}),
-  }));
+/**
+ * Whether a result's own content (or a call's own input) says it ran in
+ * figure mode. The event decides, not the tool's name.
+ */
+function isFiguresModeRecord(source: unknown): boolean {
+  if (!source || typeof source !== "object") return false;
+  const record = source as Record<string, unknown>;
+  if (record.mode === "figures") return true;
+  // A big persisted result keeps a bounded preview of its content.
+  const preview = record.preview;
+  return Boolean(
+    record.truncated === true &&
+    preview &&
+    typeof preview === "object" &&
+    (preview as Record<string, unknown>).mode === "figures",
+  );
 }
 
 function appendImageArtifactGrid(
   ctx: AgentTraceAdapterContext,
   artifacts: unknown,
   keyPrefix: string,
+  options: { figures?: boolean } = {},
 ): boolean {
-  const images = imageArtifactsToGeneratedImages(artifacts, keyPrefix);
+  const images = imageArtifactsToGeneratedImages(artifacts, keyPrefix).filter(
+    (image) => {
+      const key = (image.path || "").replace(/\\/g, "/");
+      if (!key) return true;
+      if (ctx.shownImagePaths.has(key)) return false;
+      ctx.shownImagePaths.add(key);
+      return true;
+    },
+  );
   if (images.length) {
-    ctx.items.push({ type: "image_grid", images });
+    ctx.items.push({
+      type: "image_grid",
+      images,
+      ...(options.figures ? { figures: true } : {}),
+    });
     return true;
   }
   return false;
@@ -4136,7 +4446,7 @@ export function isGenericAgentStatusText(text: string): boolean {
 }
 
 /**
- * A long job's progress, "Continuing agent (page 2，7 of 30)": the live
+ * A long job's progress, "Continuing agent (page 2 · 7 of 30)": the live
  * status shows it as written, and the trace does not repeat it every round.
  */
 export function isAgentPageProgressText(text: string): boolean {
@@ -4159,6 +4469,9 @@ function isHiddenClaudeStartupStatus(text: string): boolean {
     // future rewording stays hidden instead of leaking into the trace.
     /^Claude runtime changed\./i.test(text) ||
     /^Claude bridge URL:/i.test(text) ||
+    // Claude Code's internal messages ("System event: thinking_tokens"),
+    // which runs recorded before the bridge stopped forwarding them.
+    /^System event(?::|$)/.test(text) ||
     text === "Claude bridge URL is empty. Falling back to local runtime."
   );
 }
@@ -4169,59 +4482,68 @@ function buildInitialAgentMessage(requestChips: AgentTraceChip[]): string {
     : "Checking the current request and Zotero context.";
 }
 
-function replaceInlineTextDedupeKey(
-  visibleInlineText: Set<string>,
-  previousText: string,
-  nextText: string,
-): void {
-  const previousKey = normalizeInlineTextForDedupe(previousText);
-  if (previousKey) visibleInlineText.delete(previousKey);
-  const nextKey = normalizeInlineTextForDedupe(nextText);
-  if (nextKey) visibleInlineText.add(nextKey);
+/**
+ * A replay repeats a whole streamed message, while a streamed token is a few
+ * characters that can match the tail by chance: `}` after `}`, `$` after `$`.
+ * Only a long chunk that starts on a word boundary counts as a replayed tail;
+ * a short one is new text and dropping it breaks math and Markdown mid-stream.
+ */
+const MIN_REPLAYED_TAIL_CHARS = 16;
+
+function isReplayedInlineTail(previousKey: string, chunkKey: string): boolean {
+  if (chunkKey.length < MIN_REPLAYED_TAIL_CHARS) return false;
+  if (!previousKey.endsWith(chunkKey)) return false;
+  const before = previousKey.length - chunkKey.length - 1;
+  return before < 0 || /\s/.test(previousKey[before]!);
 }
 
-/** `chunk` is already sanitized: the caller remembers it per payload. */
+/**
+ * `chunk` is already sanitized: the caller remembers it per payload. Keys
+ * come from `visibleInlineText`, which extends the growing passage's key by
+ * the chunk alone, so a rebuild costs the text's length, not chunks × length.
+ */
 function appendInterleavedInlineText(
   items: AgentTraceDisplayItem[],
   chunk: string,
-  visibleInlineText: Set<string>,
+  visibleInlineText: InlineTextDedupeIndex,
 ): void {
   if (!chunk) return;
 
   const lastItem = items[items.length - 1];
   if (lastItem?.type === "inline_text") {
     if (!chunk.trim()) {
+      const previousText = lastItem.text;
       lastItem.text += chunk;
+      visibleInlineText.noteAppended(lastItem, previousText, chunk, false);
       return;
     }
 
     const previousText = lastItem.text;
-    const previousKey = normalizeInlineTextForDedupe(previousText);
+    const previousKey = visibleInlineText.keyOf(lastItem);
     const chunkKey = normalizeInlineTextForDedupe(chunk);
     const chunkLooksLikeReplay = !/^\s/.test(chunk);
 
     if (!chunkKey) return;
     if (
       chunkLooksLikeReplay &&
-      (chunkKey === previousKey || previousKey.endsWith(chunkKey))
+      ((chunkKey === previousKey && chunkKey.length > 1) ||
+        isReplayedInlineTail(previousKey, chunkKey))
     ) {
       return;
     }
 
     if (
       chunkLooksLikeReplay &&
-      previousKey &&
+      previousKey.length > 1 &&
       chunkKey.startsWith(previousKey)
     ) {
-      const nextText = chunk.trim();
-      lastItem.text = nextText;
-      replaceInlineTextDedupeKey(visibleInlineText, previousText, nextText);
+      lastItem.text = chunk.trim();
+      visibleInlineText.noteReplaced(lastItem);
       return;
     }
 
-    const nextText = `${previousText}${chunk}`;
-    lastItem.text = nextText;
-    replaceInlineTextDedupeKey(visibleInlineText, previousText, nextText);
+    lastItem.text = `${previousText}${chunk}`;
+    visibleInlineText.noteAppended(lastItem, previousText, chunk);
     return;
   }
 
@@ -4229,8 +4551,12 @@ function appendInterleavedInlineText(
   if (!text) return;
   const dedupeKey = normalizeInlineTextForDedupe(text);
   if (!dedupeKey || visibleInlineText.has(dedupeKey)) return;
-  visibleInlineText.add(dedupeKey);
-  items.push({ type: "inline_text", text });
+  const passage: Extract<AgentTraceDisplayItem, { type: "inline_text" }> = {
+    type: "inline_text",
+    text,
+  };
+  visibleInlineText.add(passage);
+  items.push(passage);
 }
 
 function getFinalTraceText(events: readonly AgentRunEventRecord[]): string {
@@ -4255,11 +4581,41 @@ function shouldSuppressInlineFinalAnswer(
 ): boolean {
   if (item.type !== "inline_text") return false;
   const finalKey = normalizeInlineTextForDedupe(finalText);
-  const itemKey = normalizeInlineTextForDedupe(item.text);
+  // The streamed text still carries the web-source markers the final text
+  // leaves out.
+  const itemKey = normalizeInlineTextForDedupe(
+    stripWebSourceMarkersForDisplay(item.text),
+  );
   if (!finalKey || !itemKey) return false;
   if (finalKey === itemKey) return true;
   if (!intermediate) return finalKey.endsWith(` ${itemKey}`);
   return itemKey.length >= 40 && finalKey.includes(itemKey);
+}
+
+/**
+ * Codex sends its answer as an agent message too, and the run then reports the
+ * same text as its final answer. Once the final answer is known the bubble
+ * shows it, so the last agent message that is that text, or its closing part,
+ * leaves the steps. Other agent messages stay. The stored events are not
+ * changed, and no final text exists while the answer still streams.
+ */
+function dropAgentMessageRepeatingFinalAnswer(
+  items: AgentTraceDisplayItem[],
+  finalText: string,
+): AgentTraceDisplayItem[] {
+  const finalKey = normalizeInlineTextForDedupe(finalText);
+  if (!finalKey) return items;
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    const item = items[index];
+    if (item.type !== "message" || !item.agentMessage) continue;
+    const itemKey = normalizeInlineTextForDedupe(
+      stripWebSourceMarkersForDisplay(item.text),
+    );
+    if (!itemKey) continue;
+    if (finalKey === itemKey || finalKey.endsWith(` ${itemKey}`))
+      return [...items.slice(0, index), ...items.slice(index + 1)];
+  }
+  return items;
 }
 
 type AgentTraceAdapterContext = {
@@ -4273,12 +4629,18 @@ type AgentTraceAdapterContext = {
     string,
     Extract<AgentRunEventRecord["payload"], { type: "tool_result" }>
   >;
+  /** Each call's latest progress, by the call's row key. */
+  toolProgressByCallId: Map<string, ToolProgressRecord>;
+  /** Calls whose result is in: a reading row counts them as finished. */
+  finishedCallIds: Set<string>;
+  /** The reading row still taking calls; closed by any other shown row. */
+  readingRow: ReadingRow | null;
   lastMeaningfulStatus: string | null;
   reasoningLabels: Map<string, string>;
   reasoningSegmentCounts: Map<string, number>;
   reasoningStepCounter: number;
   fallbackReasoningStep: number;
-  visibleInlineText: Set<string>;
+  visibleInlineText: InlineTextDedupeIndex;
   intermediateInlineTextItems: Set<
     Extract<AgentTraceDisplayItem, { type: "inline_text" }>
   >;
@@ -4286,6 +4648,8 @@ type AgentTraceAdapterContext = {
   finalizedMaterials: Map<string, TraceMaterialAnnouncement>;
   /** Documents whose note write failed in this run. */
   failedMaterialWrites: Set<string>;
+  /** Image files already shown in this trace (separators normalized to "/"). */
+  shownImagePaths: Set<string>;
 };
 
 /**
@@ -4331,18 +4695,16 @@ function rollbackInlineTraceText(
     const item = ctx.items[index];
     if (item.type !== "inline_text") continue;
     const previousText = item.text;
-    const previousKey = normalizeInlineTextForDedupe(previousText);
-    if (previousKey) ctx.visibleInlineText.delete(previousKey);
     if (remaining >= previousText.length) {
       remaining -= previousText.length;
+      ctx.visibleInlineText.remove(item);
       ctx.intermediateInlineTextItems.delete(item);
       ctx.items.splice(index, 1);
       continue;
     }
     item.text = previousText.slice(0, previousText.length - remaining);
     remaining = 0;
-    const nextKey = normalizeInlineTextForDedupe(item.text);
-    if (nextKey) ctx.visibleInlineText.add(nextKey);
+    ctx.visibleInlineText.noteReplaced(item);
   }
 }
 
@@ -4365,6 +4727,7 @@ function replaceInlineTextWithDraftingAction(
         icon: NOTE_EDIT_PENCIL_ICON,
         text: "Drafting answer",
       },
+      bookkeeping: "answer",
     });
   }
   return result;
@@ -4402,13 +4765,12 @@ function appendReasoningTraceItem(
     label = ctx.reasoningLabels.get(logicalKey) || "";
   }
   if (!label) {
+    // The same word in every mode, as a Claude session uses.
     if (hasExplicitStepId) {
       ctx.reasoningStepCounter += 1;
-      label = ctx.isCodexTrace
-        ? `Codex reasoning ${ctx.reasoningStepCounter}`
-        : `Thinking for step ${ctx.reasoningStepCounter}`;
+      label = `Thinking for step ${ctx.reasoningStepCounter}`;
     } else {
-      label = ctx.isCodexTrace ? "Codex reasoning" : "Thinking";
+      label = "Thinking";
     }
     ctx.reasoningLabels.set(logicalKey, label);
   }
@@ -4450,19 +4812,6 @@ const agentTraceProjectionCounters = {
   /** Live states started over from the first event. */
   liveResets: 0,
 };
-
-export function readAgentTraceProjectionCountersForTests(): Readonly<
-  typeof agentTraceProjectionCounters
-> {
-  return { ...agentTraceProjectionCounters };
-}
-
-export function resetAgentTraceProjectionCountersForTests(): void {
-  for (const key of Object.keys(agentTraceProjectionCounters))
-    agentTraceProjectionCounters[
-      key as keyof typeof agentTraceProjectionCounters
-    ] = 0;
-}
 
 /*
  * What the trace reads from one event payload, remembered by that payload.
@@ -4617,7 +4966,10 @@ function appendLegacyAgentTraceEvent(
       if (
         isSessionStartStatus ||
         statusText === "Compacting context…" ||
-        isHiddenClaudeStartupStatus(statusText)
+        isHiddenClaudeStartupStatus(statusText) ||
+        // Claude Code's tool heartbeat, which runs recorded before this
+        // version as a status of that bare text; the call's row shows it.
+        statusText === "tool_progress"
       ) {
         return true;
       }
@@ -4629,11 +4981,17 @@ function appendLegacyAgentTraceEvent(
           icon: "…",
           text: statusText,
         },
+        running: "untilNext",
       });
       return true;
     }
     case "tool_call": {
-      if (isToolHiddenFromTrace(entry.payload.name)) return true;
+      // A call that reports counted work is told by the reading row.
+      if (
+        isToolHiddenFromTrace(entry.payload.name) ||
+        ctx.toolProgressByCallId.has(entry.payload.callId)
+      )
+        return true;
       const resultEvent = ctx.toolResultsByCallId.get(entry.payload.callId);
       const call = projectToolCall(entry.payload, resultEvent);
       let row = summarizeAgentTraceToolCall(
@@ -4655,6 +5013,7 @@ function appendLegacyAgentTraceEvent(
         ),
         details: call.details,
         detailKey: `tool-call:${entry.payload.callId}`,
+        ...(resultEvent ? {} : { running: true as const }),
       });
       ctx.fallbackReasoningStep += 1;
       return true;
@@ -4749,6 +5108,9 @@ function appendLegacyAgentTraceEvent(
           ctx,
           entry.payload.artifacts,
           `tool-result:${entry.payload.callId}`,
+          {
+            figures: isFiguresModeRecord(entry.payload.content),
+          },
         );
         if (hasImageGrid && !row) {
           const inserted = ctx.items.pop();
@@ -4799,19 +5161,27 @@ function appendCodexAgentTraceEvent(
           : []),
         ...buildAgentTraceArgsDetails(toolName, entry.payload.args),
       ].filter((detail): detail is AgentTraceDetail => Boolean(detail));
+      const activityRow = summarizeCodexToolActivity({
+        phase: entry.payload.phase,
+        toolName,
+        toolLabel: entry.payload.toolLabel,
+        serverName: entry.payload.serverName,
+        args: entry.payload.args,
+        ok: entry.payload.ok,
+        text: entry.payload.text,
+        codeBlock: entry.payload.codeBlock,
+        artifacts: entry.payload.artifacts,
+      });
+      // A call that reports counted work is told by the reading row, unless
+      // it failed: its error is its own.
+      if (
+        ctx.toolProgressByCallId.has(entry.payload.itemId) &&
+        entry.payload.ok !== false
+      )
+        return true;
       ctx.items.push({
         type: "action",
-        row: summarizeCodexToolActivity({
-          phase: entry.payload.phase,
-          toolName,
-          toolLabel: entry.payload.toolLabel,
-          serverName: entry.payload.serverName,
-          args: entry.payload.args,
-          ok: entry.payload.ok,
-          text: entry.payload.text,
-          codeBlock: entry.payload.codeBlock,
-          artifacts: entry.payload.artifacts,
-        }),
+        row: activityRow,
         workCategory: entry.payload.workCategory,
         // A write the connected client ran reaches the trace here, so its
         // receipts must be read for the same verdict an in-app write shows.
@@ -4827,12 +5197,16 @@ function appendCodexAgentTraceEvent(
         ],
         details,
         detailKey: `codex:${entry.payload.itemId}`,
+        ...(entry.payload.phase === "completed"
+          ? {}
+          : { running: true as const }),
       });
       if (entry.payload.phase === "completed" && entry.payload.ok !== false) {
         appendImageArtifactGrid(
           ctx,
           entry.payload.artifacts,
           `codex:${entry.payload.itemId}`,
+          { figures: isFiguresModeRecord(entry.payload.args) },
         );
       }
       return true;
@@ -4849,6 +5223,7 @@ function appendCodexAgentTraceEvent(
           tone: "neutral",
           text: progressText,
           markdown: true,
+          agentMessage: true,
         });
       }
       return true;
@@ -4892,6 +5267,15 @@ function appendSharedAgentTraceEvent(
     return true;
   }
   switch (entry.payload.type) {
+    // The call's progress joins the stretch's one reading row.
+    case "tool_progress":
+      joinReadingRow(ctx, entry.payload.callId);
+      return true;
+    case "user_steering": {
+      const text = readAgentTraceText(entry.payload.text);
+      if (text) ctx.items.push({ type: "steering", text });
+      return true;
+    }
     case "material_finalized": {
       const announced = readMaterialAnnouncement(entry.payload);
       if (!announced) return true;
@@ -4944,6 +5328,7 @@ function appendSharedAgentTraceEvent(
           entry.payload.approved,
           entry.payload.actionId,
           ctx.requestSummary,
+          entry.payload.data,
         ),
         ...(action.interaction === "user_input"
           ? {
@@ -4981,6 +5366,7 @@ function appendSharedAgentTraceEvent(
             icon: "✓",
             text: "Response ready",
           },
+          bookkeeping: "answer",
         });
       }
       return true;
@@ -5158,12 +5544,7 @@ function readAgentTraceEventScan(
  */
 /** The answer text's length and FNV-1a hash, as one cache key. */
 function answerTextKey(text: string): string {
-  let hash = 0x811c9dc5;
-  for (let index = 0; index < text.length; index += 1) {
-    hash ^= text.charCodeAt(index);
-    hash = Math.imul(hash, 0x01000193);
-  }
-  return `${text.length}:${(hash >>> 0).toString(36)}`;
+  return `${text.length}:${fnv1a32Raw(text).toString(36)}`;
 }
 
 export function buildAgentTraceDisplayItems(
@@ -5296,8 +5677,8 @@ function appendMaterialOutcomeFooter(ctx: AgentTraceAdapterContext): void {
         kind: "skip",
         icon: "!",
         text:
-          `Generated ${material.kind}: complete，Note write: failed` +
-          "，Retry available using the same material",
+          `Generated ${material.kind}: complete \u00b7 Note write: failed ` +
+          "\u00b7 Retry available using the same material",
       },
     });
   }
@@ -5487,6 +5868,43 @@ function createTraceStageGrouper(items: AgentTraceDisplayItem[]) {
   };
 }
 
+function collectDisplayItemFigureImages(
+  items: readonly AgentTraceDisplayItem[],
+): GeneratedChatImage[] {
+  const images: GeneratedChatImage[] = [];
+  forEachAgentTraceDisplayItem(items, (item) => {
+    if (item.type === "image_grid" && item.figures) images.push(...item.images);
+  });
+  return images;
+}
+
+/** The text of the trace's answer and message items, where tokens live. */
+function collectDisplayItemTexts(
+  items: readonly AgentTraceDisplayItem[],
+): string[] {
+  const texts: string[] = [];
+  forEachAgentTraceDisplayItem(items, (item) => {
+    if (item.type === "inline_text" || item.type === "message")
+      texts.push(item.text);
+  });
+  return texts;
+}
+
+/**
+ * The figure crops the strip shows: every crop except those the answer
+ * already shows. Paths compare with backslashes read as slashes.
+ */
+export function selectFigureStripImages(
+  images: readonly GeneratedChatImage[],
+  shownInAnswer: ReadonlySet<string>,
+): GeneratedChatImage[] {
+  if (!shownInAnswer.size) return [...images];
+  return images.filter(
+    (image) =>
+      !image.path || !shownInAnswer.has(image.path.replace(/\\/g, "/")),
+  );
+}
+
 /** Visit every item, inside a stage group or not, in the order produced. */
 function forEachAgentTraceDisplayItem(
   items: readonly AgentTraceDisplayItem[],
@@ -5574,9 +5992,22 @@ function projectAgentTrace(
     string,
     Extract<AgentRunEventRecord["payload"], { type: "tool_result" }>
   >();
+  const toolProgressByCallId = new Map<string, ToolProgressRecord>();
+  const finishedCallIds = new Set<string>();
   for (const entry of compactedEvents) {
     if (entry.payload.type === "tool_result") {
       toolResultsByCallId.set(entry.payload.callId, entry.payload);
+      finishedCallIds.add(entry.payload.callId);
+    } else if (entry.payload.type === "tool_progress") {
+      toolProgressByCallId.set(entry.payload.callId, {
+        progress: entry.payload,
+        at: entry.seq,
+      });
+    } else if (
+      entry.payload.type === "codex_tool_activity" &&
+      entry.payload.phase === "completed"
+    ) {
+      finishedCallIds.add(entry.payload.itemId);
     }
   }
   const requestChips = buildAgentTraceRequestChips(userMessage);
@@ -5589,15 +6020,19 @@ function projectAgentTrace(
     userMessage,
     pendingActions: new Map<string, AgentPendingAction>(),
     toolResultsByCallId,
+    toolProgressByCallId,
+    finishedCallIds,
+    readingRow: null,
     lastMeaningfulStatus: null,
     reasoningLabels: new Map<string, string>(),
     reasoningSegmentCounts: new Map<string, number>(),
     reasoningStepCounter: 0,
     fallbackReasoningStep: 1,
-    visibleInlineText: new Set<string>(),
+    visibleInlineText: new InlineTextDedupeIndex(),
     intermediateInlineTextItems: new Set(),
     finalizedMaterials: new Map<string, TraceMaterialAnnouncement>(),
     failedMaterialWrites: new Set<string>(),
+    shownImagePaths: new Set<string>(),
   };
 
   items.push({
@@ -5611,6 +6046,7 @@ function projectAgentTrace(
           : isCodexTrace
             ? "Request sent to Codex."
             : buildInitialAgentMessage(requestChips),
+    ...(planPhase ? {} : { bookkeeping: "request" as const }),
   });
   items.push({
     type: "action",
@@ -5632,6 +6068,7 @@ function projectAgentTrace(
     },
     chips: requestChips,
     detailKey: "request",
+    ...(planPhase ? {} : { bookkeeping: "request" as const }),
   });
 
   const stageGrouper = createTraceStageGrouper(items);
@@ -5663,6 +6100,13 @@ function projectAgentTrace(
     ) {
       markLatestInlineTextAsIntermediate(adapterContext, itemCountBeforeEvent);
     }
+    // Anything else shown ends the stretch of reading; the next reading
+    // opens a row of its own.
+    if (
+      items.length > itemCountBeforeEvent &&
+      items[itemCountBeforeEvent] !== adapterContext.readingRow?.item
+    )
+      adapterContext.readingRow = null;
     stageGrouper.noteEvent(entry);
     stageGrouper.routeProducedItems(itemCountBeforeEvent);
   }
@@ -5697,7 +6141,7 @@ function projectAgentTrace(
     isInterleaved &&
     !finalText &&
     (!hasTerminalInlineText || !hasCanonicalAssistantText);
-  const displayItems = isInterleaved
+  const shownItems = isInterleaved
     ? finalText
       ? items.filter(
           (item) =>
@@ -5724,10 +6168,27 @@ function projectAgentTrace(
           )
         : items
     : replaceInlineTextWithDraftingAction(items);
+  const displayItems = finalText
+    ? dropAgentMessageRepeatingFinalAnswer(shownItems, finalText)
+    : shownItems;
+  // Text that stands in for the answer takes the answer's look and place, so
+  // nothing changes when the bubble takes it over. Only the last item can be
+  // the answer; notes between tool calls keep the step look. Codex agent
+  // messages keep the answer's look in the steps instead (see the renderer).
+  const lastItem = displayItems[displayItems.length - 1];
+  const answerItem =
+    (assistantMessage?.streaming === true || inlineTextReplacesAssistantText) &&
+    lastItem?.type === "inline_text" &&
+    !adapterContext.intermediateInlineTextItems.has(lastItem)
+      ? lastItem
+      : undefined;
+  const answerMarkedItems = answerItem
+    ? [...displayItems.slice(0, -1), { ...answerItem, answer: true }]
+    : displayItems;
 
   const presentedItems = labels
-    ? projectPaperReferencesOntoTraceItems(displayItems, labels)
-    : displayItems;
+    ? projectPaperReferencesOntoTraceItems(answerMarkedItems, labels)
+    : answerMarkedItems;
   const lastShown = presentedItems[presentedItems.length - 1];
   return {
     projection: {
@@ -5757,14 +6218,20 @@ const AGENT_STAGE_STATUS_ICONS: Readonly<Record<AgentStageStatus, string>> = {
  * A stage with no rows of its own (a material announcement that became the
  * heading, for instance) is a plain row rather than an empty disclosure.
  */
+function hasDrawnChildren(
+  item: Extract<AgentTraceDisplayItem, { type: "stage" }>,
+): boolean {
+  return item.children.length > 0;
+}
+
 function renderAgentTraceStageShell(
   doc: Document,
   item: Extract<AgentTraceDisplayItem, { type: "stage" }>,
   runId: string,
 ): HTMLElement {
-  const expandable = item.children.length > 0;
+  const expandable = hasDrawnChildren(item);
   const node = doc.createElement(expandable ? "details" : "div") as HTMLElement;
-  node.className = `llm-agent-process-stage${
+  node.className = `llm-trace-step llm-agent-process-stage${
     expandable ? " llm-agent-process-stage-expandable" : ""
   }`;
   node.setAttribute("data-stage", item.stage);
@@ -5877,7 +6344,16 @@ function renderAgentTraceDetailsBody(
         row.addEventListener("click", (event) => {
           event.preventDefault();
           event.stopPropagation();
-          Zotero.launchURL(safeHref!);
+          // The side panel in the standalone window (⌘-click: the browser).
+          if (
+            !openWebSourceLink(
+              doc,
+              { url: safeHref!, title: detail.value },
+              event as MouseEvent,
+            )
+          ) {
+            Zotero.launchURL(safeHref!);
+          }
         });
       }
       row.title = detail.value;
@@ -5928,6 +6404,7 @@ function renderAgentTraceDetailsBody(
         value,
         `${fence}${detail.kind === "json" ? "json" : "text"}\n${detail.value}\n${fence}`,
         doc,
+        { sideItems: false },
       );
       item.append(label, value);
     } else {
@@ -5944,7 +6421,17 @@ function renderAgentTraceDetailsBody(
   return body;
 }
 
-export const renderAgentTraceDetailsBodyForTests = renderAgentTraceDetailsBody;
+function createPlanningDriveIcon(doc: Document): HTMLSpanElement {
+  const loader = doc.createElement("span") as HTMLSpanElement;
+  loader.className = "llm-at-planning-drive";
+  loader.setAttribute("aria-hidden", "true");
+  for (let index = 0; index < 9; index += 1) {
+    const pixel = doc.createElement("span") as HTMLSpanElement;
+    pixel.className = "llm-at-planning-drive-pixel";
+    loader.appendChild(pixel);
+  }
+  return loader;
+}
 
 const cardDisposers = new WeakMap<HTMLElement, () => void>();
 function disposePlanCard(node: HTMLElement): void {
@@ -6022,7 +6509,7 @@ function renderPlanProposal(
   artifact: StoredPlanArtifact,
 ): HTMLElement {
   const markdown = doc.createElement("div");
-  markdown.className = "llm-plan-markdown";
+  markdown.className = `llm-plan-markdown ${CONTENT_FLAT_SCOPE_CLASS}`;
   const rawSource =
     artifact.nativePlanning?.proposal?.markdown ||
     [
@@ -6052,7 +6539,7 @@ function renderPlanProposal(
       artifact.contract.effects?.libraryMutation
         ? `Library changes: ${artifact.contract.effects.libraryMutation.approval === "after_research" ? "review exact targets after research" : "within the approved scope"}`
         : "Library changes: none",
-    ].join("，");
+    ].join(" · ");
     markdown.appendChild(summary);
   }
   return markdown;
@@ -6145,7 +6632,7 @@ function renderPlanContainer(params: {
       snapshot.digest.length > 24
         ? `${snapshot.digest.slice(0, 16)}…${snapshot.digest.slice(-8)}`
         : snapshot.digest;
-    scope.textContent = `Frozen scope，${snapshot.itemCount.toLocaleString()} items，${createdAt}，policy v${snapshot.policyVersion}，${shortDigest}`;
+    scope.textContent = `Frozen scope · ${snapshot.itemCount.toLocaleString()} items · ${createdAt} · policy v${snapshot.policyVersion} · ${shortDigest}`;
     scope.title = `Scope snapshot ${snapshot.snapshotId}\nDigest: ${snapshot.digest}`;
     root.appendChild(scope);
   }
@@ -6228,8 +6715,8 @@ function renderCoverageInspector(
         void navigatePlanDocumentCitationSource(source);
       });
       const metadata = doc.createElement("span");
-      metadata.textContent = `${entry.status}，${entry.evidenceDepth}${
-        entry.reason ? `，${entry.reason}` : ""
+      metadata.textContent = `${entry.status} · ${entry.evidenceDepth}${
+        entry.reason ? ` · ${entry.reason}` : ""
       }`;
       row.append(link, metadata);
       list.appendChild(row);
@@ -6376,11 +6863,12 @@ function syncDocumentLead(
   if (documentView.lead?.text !== text) {
     documentView.lead?.node.remove();
     const node = doc.createElement("div");
-    node.className = "llm-agent-inline-text llm-plan-document-lead";
-    const markdown = buildAgentTraceMarkdownForRender(
+    node.className = `llm-agent-inline-text llm-plan-document-lead ${CONTENT_FLAT_SCOPE_CLASS}`;
+    const { markdown, occurrences } = planAgentTraceMarkdownForRender(
       text,
       documentView.message,
     );
+    bindQuoteRenderOccurrences(node, occurrences);
     try {
       renderRenderedMarkdownInto(node, markdown, doc);
     } catch {
@@ -6500,6 +6988,37 @@ function renderPlanDocumentCard(params: {
       }
     });
     actions.append(copy, note, exportButton, expand);
+    root.setAttribute(SIDE_ITEM_KIND_ATTRIBUTE, "plan");
+    appendMoveToSidePanelButton({
+      doc: params.doc,
+      parent: actions,
+      className: "llm-plan-document-action llm-plan-document-action-move-side",
+      buildRequest: () => ({
+        kind: "plan",
+        title: document.title,
+        source: document.visibleMarkdown,
+        documentId: document.documentId,
+        element: root,
+        renderBody: (targetDoc, target) =>
+          renderPlanDocumentContent({
+            doc: targetDoc,
+            root: target,
+            document,
+            citationContext: params.citationContext,
+          }),
+        saveAsNote: async () => {
+          const saved = await savePlanDocumentAsNote(document.documentId);
+          return saved.created ? "Saved as note" : "Note already saved";
+        },
+        openOwnWindow: () =>
+          openStandalonePlanDocumentWindow(
+            params.doc,
+            document,
+            params.citationContext,
+          ),
+      }),
+    });
+    content.classList.add(CONTENT_FLAT_SCOPE_CLASS);
     renderPlanDocumentContent({
       doc: params.doc,
       root: content,
@@ -6548,8 +7067,8 @@ function renderPlanDocumentCard(params: {
 type TraceItemView = {
   signature: string;
   node: HTMLElement;
-  /** A thinking block's text node host, found once when it is built. */
-  reasoningText?: HTMLElement | null;
+  /** The element a thought's text is drawn into, found once when built. */
+  reasoningText?: HTMLElement;
 };
 type TraceView = {
   activityClock?: { startedAt: number; paint: () => void; stop: () => void };
@@ -6574,6 +7093,16 @@ type TraceView = {
   quoteCitations?: Message["quoteCitations"];
   quoteOverride?: Message["quoteDisplayOverride"];
   formattingVersion?: number;
+  /** The figure strip below the activity; rebuilt only when its images change. */
+  figures?: { signature: string; node: HTMLElement };
+  /** Holds the item drawn as the answer, just below the disclosure. */
+  answerHost?: HTMLElement;
+  /** How long the answer was when the last step arrived. */
+  textLengthAtStep: number;
+  /** The row shown while the run has nothing newer to show. */
+  waiting?: HTMLElement;
+  /** The running step's text, which shimmers. */
+  runningText?: HTMLElement;
 };
 const traceViews = new WeakMap<HTMLElement, TraceView>();
 
@@ -6588,34 +7117,85 @@ export function disposeAgentTrace(root: HTMLElement): void {
 }
 
 /**
- * The text each thinking block last committed to its DOM, so a refresh never
- * reads a growing block back out of the document to diff it.
+ * The one sign of life a working run shows: the step that is running, or
+ * else a waiting row. Growing text, a thought or the answer, is its own sign.
  */
-const committedReasoningText = new WeakMap<HTMLElement, string>();
-
-function updateReasoningText(target: HTMLElement, next: string): void {
-  const previous =
-    committedReasoningText.get(target) ?? target.textContent ?? "";
-  if (previous === next) return;
-  const text = target.firstChild;
-  if (
-    text?.nodeType === 3 &&
-    target.childNodes.length === 1 &&
-    next.length > previous.length &&
-    next.startsWith(previous)
-  ) {
-    (text as Text).appendData(next.slice(previous.length));
-  } else target.textContent = next;
-  committedReasoningText.set(target, next);
+function readTraceProgress(
+  items: readonly AgentTraceDisplayItem[],
+  run: { streaming: boolean; planning: boolean; answerGrowing: boolean },
+): { runningKey?: string; waiting: boolean } {
+  if (!run.streaming || run.answerGrowing) return { waiting: false };
+  const leaves: { item: AgentTraceDisplayItem; key: string }[] = [];
+  const collect = (
+    source: readonly AgentTraceDisplayItem[],
+    prefix: string,
+  ) => {
+    source.forEach((item, index) => {
+      const key = prefix + traceItemKey(item, index);
+      if (item.type === "stage") collect(item.children, `${key}/`);
+      else leaves.push({ item, key });
+    });
+  };
+  collect(items, "");
+  for (let index = leaves.length - 1; index >= 0; index -= 1) {
+    const { item, key } = leaves[index];
+    const isLast = index === leaves.length - 1;
+    if (item.type === "reasoning" || item.type === "inline_text")
+      return { waiting: !isLast };
+    if (item.type === "message") {
+      if (item.agentMessage) return { waiting: !isLast };
+      break;
+    }
+    if (item.type === "steering") break;
+    if (item.type !== "action") continue;
+    if (item.bookkeeping === "answer") return { waiting: false };
+    if (item.bookkeeping) break;
+    // The planning row and a counted row's bar already move.
+    if (run.planning && /^planning\b/i.test(item.row.text.trim()))
+      return { waiting: false };
+    if (item.running === true || (isLast && item.running))
+      return item.row.progress
+        ? { waiting: false }
+        : { runningKey: key, waiting: false };
+  }
+  return { waiting: true };
 }
+
+/** An item's place in the retained view, stable while the run grows. */
+function traceItemKey(item: AgentTraceDisplayItem, index: number): string {
+  if (item.type === "reasoning") return `reasoning:${item.key}`;
+  if (item.type === "stage") return item.key;
+  if (item.type === "action" && item.detailKey)
+    return `action:${item.detailKey}`;
+  return `${item.type}:${index}`;
+}
+
+/** Trace text that is the answer, drawn like the answer in the bubble. */
+const INLINE_ANSWER_CLASS = "llm-agent-inline-answer";
 
 /**
  * A row's signature: the item itself, except where the projection shares a
  * remembered value. A shared details array stands in by identity, so a call
  * row holding a megabyte result preview is not reserialized every refresh.
  */
+/** The user's own words, steered into the turn: drawn as their message. */
+function renderSteeringTraceItem(doc: Document, text: string): HTMLElement {
+  const wrap = doc.createElement("div");
+  wrap.className = "llm-agent-steering";
+  const bubble = doc.createElement("div");
+  bubble.className = "llm-agent-steering-text";
+  bubble.textContent = text;
+  const label = doc.createElement("div");
+  label.className = "llm-agent-steering-label";
+  label.textContent = "Steered into this turn";
+  wrap.append(bubble, label);
+  return wrap;
+}
+
 function traceItemSignature(item: AgentTraceDisplayItem): string {
   return JSON.stringify(item, (key, value) => {
+    // Whether a step still runs is shown by its shimmer, not by a rebuild.
+    if (key === "running") return undefined;
     if (key === "details" && Array.isArray(value)) {
       const id = memoizedTraceDetailIds.get(value);
       if (id !== undefined) return `#details:${id}`;
@@ -6635,17 +7215,31 @@ export function renderAgentTrace({
   previous,
   actionCardNavigation,
   actionSummaryHost,
+  readOnly,
+  answerFigures,
 }: RenderAgentTraceParams): HTMLElement | null {
+  const renderPendingCard = (
+    pendingAction: Parameters<typeof renderPendingActionCard>[1],
+  ): HTMLDivElement => {
+    const card = renderPendingActionCard(doc, {
+      ...pendingAction,
+      quoteCitations: message.quoteCitations,
+    });
+    return readOnly ? lockPendingActionCard(card) : card;
+  };
   const runId = message.agentRunId?.trim() || "pending";
+  const answerFiguresKey = answerFigureIndexKey(answerFigures);
   // Temporary native events remain visible until the durable run is loaded.
   // The caller supplies this callback only while that run is absent from cache.
   onTraceMissing?.();
   if (!events.length && message.pendingAgentTraceEvents?.length)
     events = message.pendingAgentTraceEvents;
+  // A run that has just started has no events yet, and shows that it works.
   if (
     !events.length &&
     !message.pendingAgentTraceEvents?.length &&
-    !onTraceMissing
+    !onTraceMissing &&
+    !message.streaming
   ) {
     actionSummaryHost?.replaceChildren();
     return null;
@@ -6653,6 +7247,9 @@ export function renderAgentTrace({
   const retained = previous ? traceViews.get(previous) : undefined;
   const wrap = retained ? previous! : doc.createElement("div");
   if (!retained) wrap.className = "llm-agent-activity";
+  // Task progress's "Show in answer" finds an answer drawn in the trace by it.
+  if (message.agentRunId?.trim())
+    wrap.dataset.agentRunId = message.agentRunId.trim();
   if (!retained)
     applyStableAnimationPhase(
       wrap,
@@ -6662,7 +7259,11 @@ export function renderAgentTrace({
     );
   const list = retained?.list || doc.createElement("div");
   list.className = "llm-agent-activity-list";
-  const view: TraceView = retained || { list, items: new Map() };
+  const view: TraceView = retained || {
+    list,
+    items: new Map(),
+    textLengthAtStep: 0,
+  };
   traceViews.set(wrap, view);
   const added =
     retained &&
@@ -6677,32 +7278,43 @@ export function renderAgentTrace({
     view.formattingVersion = (view.formattingVersion || 0) + 1;
   view.quoteCitations = message.quoteCitations;
   view.quoteOverride = message.quoteDisplayOverride;
+  const onlyTextAdded = added?.every(
+    (entry) =>
+      entry.payload.type === "reasoning" ||
+      entry.payload.type === "message_delta",
+  );
   const textOnly =
     view.streaming === message.streaming &&
     message.streaming !== false &&
     !formattingChanged &&
-    added &&
-    added.every(
-      (entry) =>
-        entry.payload.type === "reasoning" ||
-        entry.payload.type === "message_delta",
-    );
+    onlyTextAdded;
+  if (retained && !onlyTextAdded)
+    view.textLengthAtStep = (message.text || "").length;
   view.streaming = message.streaming;
   view.eventCount = events.length;
   view.lastEvent = events[events.length - 1];
 
   if (!events.length) {
     actionSummaryHost?.replaceChildren();
-    const loadingRow = doc.createElement("div");
-    loadingRow.className = "llm-at-row llm-at-row-plan";
-    const loadingIcon = doc.createElement("span");
-    loadingIcon.className = "llm-at-icon";
-    loadingIcon.textContent = "…";
-    const loadingText = doc.createElement("span");
-    loadingText.className = "llm-at-text llm-at-plan-text";
-    loadingText.textContent = "Loading agent activity...";
-    loadingRow.append(loadingIcon, loadingText);
-    list.appendChild(loadingRow);
+    if (message.streaming) {
+      list.replaceChildren(
+        createWaitingRow(
+          doc,
+          message.waitingAnimationStartedAt || message.timestamp,
+        ),
+      );
+    } else {
+      const loadingRow = doc.createElement("div");
+      loadingRow.className = "llm-at-row llm-at-row-plan";
+      const loadingIcon = doc.createElement("span");
+      loadingIcon.className = "llm-at-icon";
+      loadingIcon.textContent = "…";
+      const loadingText = doc.createElement("span");
+      loadingText.className = "llm-at-text llm-at-plan-text";
+      loadingText.textContent = "Loading agent activity...";
+      loadingRow.append(loadingIcon, loadingText);
+      list.appendChild(loadingRow);
+    }
     appendAgentActivityDisclosure({
       doc,
       wrap,
@@ -6710,8 +7322,6 @@ export function renderAgentTrace({
       message,
       userMessage,
       scan: createAgentTraceEventScan(),
-      // Loading a saved trace must not override the reader's disclosure state.
-      // A live run already opens by default through message.streaming.
     });
     return wrap;
   }
@@ -6744,12 +7354,14 @@ export function renderAgentTrace({
       disposePlanCard(view.document.node);
       view.document = undefined;
     }
-    wrap.replaceChildren(renderPendingActionCard(doc, pending));
+    wrap.replaceChildren(renderPendingCard(pending));
     view.items.clear();
+    view.answerHost = undefined;
     return wrap;
   }
   const hasFinalResponse = scan.hasFinal;
   const nextViews = new Map<string, TraceItemView>();
+  let answerPlaced = false;
   // Stage groups nest their rows, so placement walks one container at a time
   // and recurses into a stage's body with the same retained-view cache.
   const renderTraceItemsInto = (
@@ -6760,9 +7372,23 @@ export function renderAgentTrace({
     let cursor: ChildNode | null = container.firstChild;
     let currentKey = "";
     let currentSignature = "";
-    const place = (node: HTMLElement, reasoningText?: HTMLElement | null) => {
-      if (node !== cursor) container.insertBefore(node, cursor);
-      cursor = node.nextSibling;
+    let currentIsAnswer = false;
+    const place = (node: HTMLElement, reasoningText?: HTMLElement) => {
+      if (currentIsAnswer) {
+        // The answer sits below the disclosure. A node already there is left
+        // in place: moving it would restart its fade-in.
+        if (node === cursor) cursor = node.nextSibling;
+        if (!view.answerHost) {
+          view.answerHost = doc.createElement("div");
+          view.answerHost.className = "llm-agent-activity-answer";
+        }
+        if (node.parentElement !== view.answerHost)
+          view.answerHost.replaceChildren(node);
+        answerPlaced = true;
+      } else {
+        if (node !== cursor) container.insertBefore(node, cursor);
+        cursor = node.nextSibling;
+      }
       nextViews.set(currentKey, {
         signature: currentSignature,
         node,
@@ -6770,15 +7396,11 @@ export function renderAgentTrace({
       });
     };
     for (const [itemIndex, itemEntry] of itemsToRender.entries()) {
-      currentKey =
-        keyPrefix +
-        (itemEntry.type === "reasoning"
-          ? `reasoning:${itemEntry.key}`
-          : itemEntry.type === "stage"
-            ? itemEntry.key
-            : itemEntry.type === "action" && itemEntry.detailKey
-              ? `action:${itemEntry.detailKey}`
-              : `${itemEntry.type}:${itemIndex}`);
+      currentIsAnswer =
+        keyPrefix === "" &&
+        itemEntry.type === "inline_text" &&
+        itemEntry.answer === true;
+      currentKey = keyPrefix + traceItemKey(itemEntry, itemIndex);
       if (itemEntry.type === "stage") {
         // The group's own signature covers its heading only: a row arriving
         // inside it must not rebuild the disclosure the reader has open.
@@ -6788,7 +7410,7 @@ export function renderAgentTrace({
           status: itemEntry.status,
           label: itemEntry.label,
           chips: itemEntry.chips,
-          expandable: itemEntry.children.length > 0,
+          expandable: hasDrawnChildren(itemEntry),
         });
         const previousStage = view.items.get(currentKey);
         const stageNode =
@@ -6804,19 +7426,18 @@ export function renderAgentTrace({
         continue;
       }
       if (itemEntry.type === "reasoning") {
-        // A thinking block only ever grows while it streams: its text is
-        // appended in place rather than reserialized into a signature.
+        // A thought only ever grows while it streams: its text is
+        // extended in place rather than reserialized into a signature.
         currentSignature = `reasoning:${itemEntry.key}`;
         const old = view.items.get(currentKey);
         const target = old?.reasoningText;
         if (old && target) {
-          updateReasoningText(
+          renderThought(
             target,
             itemEntry.summary || itemEntry.details || "",
+            doc,
+            message.streaming === true,
           );
-          const label = old.node.querySelector("summary");
-          if (label && label.textContent !== itemEntry.label)
-            label.textContent = itemEntry.label;
           place(old.node, target);
           continue;
         }
@@ -6824,8 +7445,15 @@ export function renderAgentTrace({
       if (
         itemEntry.type === "inline_text" ||
         (itemEntry.type === "message" && itemEntry.markdown)
-      )
+      ) {
         currentSignature += `:${view.formattingVersion || 0}`;
+        // Placed figures appear when the text finishes or their crops load.
+        if (itemEntry.text.includes("[[figure:"))
+          currentSignature += `:${message.streaming ? "streaming" : "done"}:${answerFiguresKey}`;
+        // A figure the text stopped inside of is drawn as stopped at the end.
+        else if (!message.streaming && findOpenFigureFence(itemEntry.text))
+          currentSignature += ":stopped";
+      }
       const old = view.items.get(currentKey);
       if (
         old?.signature === currentSignature &&
@@ -6834,25 +7462,40 @@ export function renderAgentTrace({
         place(old.node);
         continue;
       }
-      if (old && itemEntry.type === "inline_text" && message.streaming) {
-        renderStreamingMarkdownInto(
-          old.node,
-          buildAgentTraceMarkdownForRender(itemEntry.text, message),
-          doc,
-          () => {},
+      // A node that changes between answer and step is rebuilt in its look.
+      if (
+        old &&
+        message.streaming &&
+        ((itemEntry.type === "inline_text" &&
+          old.node.classList.contains(INLINE_ANSWER_CLASS) ===
+            Boolean(itemEntry.answer)) ||
+          (itemEntry.type === "message" &&
+            itemEntry.markdown &&
+            itemEntry.agentMessage))
+      ) {
+        const streamed = planAgentTraceMarkdownForRender(
+          itemEntry.text,
+          message,
         );
+        bindQuoteRenderOccurrences(old.node, streamed.occurrences);
+        renderStreamingMarkdownInto(old.node, streamed.markdown, doc, () => {});
         place(old.node);
         continue;
       }
       if (itemEntry.type === "inline_text") {
         const inlineEl = doc.createElement("div");
         inlineEl.className = "llm-agent-inline-text";
-        const inlineText = buildAgentTraceMarkdownForRender(
-          itemEntry.text,
-          message,
-        );
+        if (itemEntry.answer)
+          inlineEl.classList.add(INLINE_ANSWER_CLASS, CONTENT_FLAT_SCOPE_CLASS);
+        const { markdown: inlineText, occurrences } =
+          planAgentTraceMarkdownForRender(itemEntry.text, message);
+        bindQuoteRenderOccurrences(inlineEl, occurrences);
         try {
-          renderRenderedMarkdownInto(inlineEl, inlineText, doc);
+          renderRenderedMarkdownInto(inlineEl, inlineText, doc, {
+            openFigures: message.streaming ? "live" : undefined,
+          });
+          if (!message.streaming)
+            renderAnswerFigureTokens(inlineEl, answerFigures, doc);
         } catch {
           inlineEl.textContent = inlineText;
         }
@@ -6863,14 +7506,25 @@ export function renderAgentTrace({
       if (itemEntry.type === "message") {
         const messageEl = doc.createElement("div");
         messageEl.className = `llm-agent-process-message llm-agent-process-message-${itemEntry.tone}`;
+        // A Codex agent message may be the answer: it has the answer's look
+        // from its first word, so it never changes when a tool call follows.
+        if (itemEntry.agentMessage)
+          messageEl.classList.add(
+            INLINE_ANSWER_CLASS,
+            CONTENT_FLAT_SCOPE_CLASS,
+          );
         if (itemEntry.markdown) {
           messageEl.classList.add("llm-agent-process-message-markdown");
-          const markdownText = buildAgentTraceMarkdownForRender(
-            itemEntry.text,
-            message,
-          );
+          const { markdown: markdownText, occurrences } =
+            planAgentTraceMarkdownForRender(itemEntry.text, message);
+          bindQuoteRenderOccurrences(messageEl, occurrences);
           try {
-            renderRenderedMarkdownInto(messageEl, markdownText, doc);
+            renderRenderedMarkdownInto(messageEl, markdownText, doc, {
+              sideItems: false,
+              openFigures: message.streaming ? "live" : undefined,
+            });
+            if (!message.streaming)
+              renderAnswerFigureTokens(messageEl, answerFigures, doc);
           } catch {
             messageEl.textContent = markdownText;
           }
@@ -6878,6 +7532,11 @@ export function renderAgentTrace({
           messageEl.textContent = itemEntry.text;
         }
         place(messageEl);
+        continue;
+      }
+
+      if (itemEntry.type === "steering") {
+        place(renderSteeringTraceItem(doc, itemEntry.text));
         continue;
       }
 
@@ -6896,13 +7555,31 @@ export function renderAgentTrace({
       }
 
       if (itemEntry.type === "image_grid") {
+        // Extracted figures belong to the step that extracted them while the
+        // run works, so they scroll with the activity rows. Once it finishes,
+        // the answer shows the figures it places and the strip below the
+        // disclosure the rest, so the folded stage keeps only the action row.
+        // Other images always stay in the stage.
+        if (itemEntry.figures && !message.streaming) continue;
         const container = doc.createElement("div") as HTMLDivElement;
-        container.className = "llm-agent-image-artifacts";
+        container.className = itemEntry.figures
+          ? "llm-agent-image-artifacts llm-agent-trace-figure"
+          : "llm-agent-image-artifacts";
         const rendered = renderAssistantGeneratedImagesInto(
           container,
           itemEntry.images,
           doc,
           {
+            ...(itemEntry.figures
+              ? {
+                  // The look the figure keeps in the answer, with its caption.
+                  flatChrome: true,
+                  onImageActionStatus: figureActionStatusReporter(
+                    doc,
+                    container,
+                  ),
+                }
+              : {}),
             wrapClassName: "llm-agent-image-artifacts-grid",
             frameClassName: "llm-agent-image-artifact-frame",
           },
@@ -6912,62 +7589,22 @@ export function renderAgentTrace({
       }
 
       if (itemEntry.type === "reasoning") {
-        const details = doc.createElement("details") as HTMLDetailsElement;
-        details.className = "llm-agent-reasoning";
-        const expansionKey = `${runId}:${itemEntry.key}`;
-        details.open = Boolean(agentReasoningExpandedCache.get(expansionKey));
-
-        const summary = doc.createElement("summary") as HTMLElement;
-        summary.className = "llm-agent-reasoning-summary";
-        summary.textContent = itemEntry.label;
-        let reasoningToggleHandled = false;
-        const toggleReasoning = (event: Event) => {
-          if (reasoningToggleHandled) return;
-          reasoningToggleHandled = true;
-          event.preventDefault();
-          event.stopPropagation();
-          const next = !details.open;
-          details.open = next;
-          agentReasoningExpandedCache.set(expansionKey, next);
-          doc.defaultView?.setTimeout(() => {
-            reasoningToggleHandled = false;
-          }, 0);
-        };
-        summary.addEventListener("pointerdown", toggleReasoning);
-        summary.addEventListener("mousedown", toggleReasoning);
-        summary.addEventListener("click", (event: Event) => {
-          event.preventDefault();
-          event.stopPropagation();
-        });
-        summary.addEventListener("keydown", (event: KeyboardEvent) => {
-          if (event.key === "Enter" || event.key === " ") {
-            toggleReasoning(event);
-          }
-        });
-        details.appendChild(summary);
-
-        const bodyWrap = doc.createElement("div") as HTMLDivElement;
-        bodyWrap.className = "llm-agent-reasoning-body";
-
-        // Show only summary — details from most models duplicate the summary
-        const reasoningText = itemEntry.summary || itemEntry.details;
-        let reasoningTextNode: HTMLDivElement | null = null;
-        if (reasoningText) {
-          const summaryBlock = doc.createElement("div") as HTMLDivElement;
-          summaryBlock.className = "llm-agent-reasoning-block";
-          const text = doc.createElement("div") as HTMLDivElement;
-          text.className = "llm-agent-reasoning-text";
-          text.textContent = reasoningText;
-          committedReasoningText.set(text, reasoningText);
-          reasoningTextNode = text;
-          summaryBlock.appendChild(text);
-          bodyWrap.appendChild(summaryBlock);
-        }
-
-        // Details section removed — most models duplicate summary in details
-
-        details.appendChild(bodyWrap);
-        place(details, reasoningTextNode);
+        const thought = doc.createElement("div");
+        thought.className = "llm-trace-step llm-agent-reasoning";
+        const text = doc.createElement("div");
+        text.className = "llm-agent-reasoning-text";
+        text.setAttribute(NO_SIDE_ITEMS_ATTRIBUTE, "true");
+        thought.append(
+          createThinkingIcon(doc),
+          ...keepLatestLines(text, itemEntry.label),
+        );
+        renderThought(
+          text,
+          itemEntry.summary || itemEntry.details || "",
+          doc,
+          message.streaming === true,
+        );
+        place(thought, text);
         continue;
       }
 
@@ -6976,7 +7613,7 @@ export function renderAgentTrace({
       const actionWrap = doc.createElement(
         isExpandable ? "details" : "div",
       ) as HTMLElement;
-      actionWrap.className = `llm-agent-process-action${
+      actionWrap.className = `llm-trace-step llm-agent-process-action${
         isExpandable ? " llm-agent-process-action-expandable" : ""
       }`;
       if (itemEntry.workCategory) {
@@ -6999,11 +7636,9 @@ export function renderAgentTrace({
         row.classList.add("llm-at-row-planning-active");
       }
       const icon = isActivePlanningRow
-        ? createBeautifulUiDrive(doc)
+        ? createPlanningDriveIcon(doc)
         : doc.createElement("span");
-      if (isActivePlanningRow) {
-        icon.classList.add("llm-at-planning-drive");
-      } else {
+      if (!isActivePlanningRow) {
         icon.className = `llm-at-icon${
           itemEntry.row.iconName ? ` llm-at-icon-${itemEntry.row.iconName}` : ""
         }`;
@@ -7013,6 +7648,7 @@ export function renderAgentTrace({
       const text = doc.createElement("span");
       text.className = `llm-at-text llm-at-${itemEntry.row.kind}-text`;
       text.textContent = itemEntry.row.text;
+      if (itemEntry.row.progress) appendRowProgress(doc, text, itemEntry.row);
       if (isExpandable) {
         row.append(icon, text);
 
@@ -7022,9 +7658,25 @@ export function renderAgentTrace({
         const chips = renderAgentTraceChips(doc, itemEntry.chips);
         if (chips) summary.appendChild(chips);
         actionWrap.appendChild(summary);
-        actionWrap.appendChild(renderAgentTraceDetailsBody(doc, actionDetails));
+        // A row's details (a tool's arguments and results, often many
+        // kilobytes drawn as code) are built when the row first opens: a
+        // finished run's rows start closed, and building every one up front
+        // was most of the cost of opening a long conversation.
+        let detailsBuilt = false;
+        const buildDetails = () => {
+          if (detailsBuilt) return;
+          detailsBuilt = true;
+          actionWrap.appendChild(
+            renderAgentTraceDetailsBody(doc, actionDetails),
+          );
+        };
+        if ((actionWrap as HTMLDetailsElement).open) buildDetails();
+        // Built before the native toggle opens the row, so it never opens
+        // empty; `toggle` covers rows opened from code.
+        summary.addEventListener("click", buildDetails);
         actionWrap.addEventListener("toggle", () => {
           const open = Boolean((actionWrap as HTMLDetailsElement).open);
+          if (open) buildDetails();
           agentTraceActionExpandedCache.set(expansionKey, open);
         });
       } else {
@@ -7040,11 +7692,47 @@ export function renderAgentTrace({
     }
     while (cursor) {
       const next = cursor.nextSibling;
-      container.removeChild(cursor);
+      if (cursor !== view.waiting) container.removeChild(cursor);
       cursor = next;
     }
   };
   renderTraceItemsInto(list, processItems, "");
+  const progress = readTraceProgress(processItems, {
+    streaming: message.streaming === true && !pending,
+    planning: tracePlanPhase === "planning",
+    answerGrowing: (message.text || "").length > view.textLengthAtStep,
+  });
+  const runningText = progress.runningKey
+    ? nextViews
+        .get(progress.runningKey)
+        ?.node.querySelector<HTMLElement>(".llm-at-text")
+    : null;
+  if (view.runningText && view.runningText !== runningText)
+    view.runningText.classList.remove("llm-text-shimmer");
+  runningText?.classList.add("llm-text-shimmer");
+  view.runningText = runningText || undefined;
+  if (progress.waiting) {
+    view.waiting ||= createWaitingRow(
+      doc,
+      message.waitingAnimationStartedAt || message.timestamp,
+    );
+    if (list.lastChild !== view.waiting) list.appendChild(view.waiting);
+  } else {
+    view.waiting?.remove();
+    view.waiting = undefined;
+  }
+  if (!answerPlaced) {
+    view.answerHost?.remove();
+    view.answerHost = undefined;
+  }
+  // Right after the disclosure; moved only when something displaced it.
+  const mountAnswerHost = () => {
+    const details = list.parentElement;
+    const host = view.answerHost;
+    if (host && details?.parentElement === wrap && details.nextSibling !== host)
+      wrap.insertBefore(host, details.nextSibling);
+  };
+  mountAnswerHost();
   for (const [key, old] of view.items) {
     if (nextViews.get(key)?.node !== old.node)
       disposeStreamingMarkdown(old.node);
@@ -7067,7 +7755,9 @@ export function renderAgentTrace({
         child !== view.document?.node &&
         child !== view.document?.caption &&
         child !== view.document?.lead?.node &&
-        child !== view.discovery?.node
+        child !== view.discovery?.node &&
+        child !== view.figures?.node &&
+        child !== view.answerHost
       )
         child?.remove();
     }
@@ -7081,6 +7771,7 @@ export function renderAgentTrace({
     scan,
     forceOpen: Boolean(pending),
   });
+  mountAnswerHost();
 
   let hasSavedNote = false;
   let actionSummaryCard: AgentActionSummaryResultCard | undefined;
@@ -7128,7 +7819,8 @@ export function renderAgentTrace({
       actionCardNode = renderActionSummaryCard(doc, attached.card, {
         mode: noteMode ? "note" : "action",
         ...(noteMode ? { header: noteMode } : {}),
-        renderDetail: renderActionCardDetail,
+        renderDetail: (detailDoc, entry, status) =>
+          renderActionCardDetail(detailDoc, entry, status, { readOnly }),
         ...(actionCardNavigation ? { navigation: actionCardNavigation } : {}),
       });
     }
@@ -7137,9 +7829,59 @@ export function renderAgentTrace({
   for (const card of standaloneNoteCards)
     wrap.appendChild(
       card.kind === "note_change"
-        ? renderNoteChangeCard(doc, card)
+        ? renderNoteChangeCard(doc, card, { readOnly })
         : renderSavedNoteCard(doc, card),
     );
+
+  // The figures a finished run extracted and its answer does not place,
+  // shown once between the activity and the answer. While the run works
+  // they sit in the trace under the step that extracted them. The node is
+  // kept while its images are unchanged, so a refresh does not reload the
+  // pictures.
+  const stripImages = message.streaming
+    ? []
+    : selectFigureStripImages(
+        collectDisplayItemFigureImages(processItems),
+        placedAnswerFigurePaths(
+          [message.text || "", ...collectDisplayItemTexts(processItems)],
+          answerFigures,
+        ),
+      );
+  if (!stripImages.length) {
+    view.figures?.node.remove();
+    view.figures = undefined;
+  } else {
+    const signature = JSON.stringify(
+      stripImages.map((image) => [image.id, image.path, image.figure]),
+    );
+    if (view.figures?.signature !== signature) {
+      view.figures?.node.remove();
+      const strip = doc.createElement("div") as HTMLDivElement;
+      strip.className = "llm-agent-image-artifacts llm-agent-figure-strip";
+      renderAssistantGeneratedImagesInto(strip, stripImages, doc, {
+        // Below the activity disclosure, so part of the answer: flat style.
+        flatChrome: true,
+        wrapClassName: "llm-agent-image-artifacts-grid",
+        frameClassName: "llm-agent-image-artifact-frame",
+        onImageActionStatus: figureActionStatusReporter(doc, strip),
+      });
+      view.figures = { signature, node: strip };
+    }
+    // A fixed place: before the first plan, document or discovery card the
+    // run keeps, so the strip does not jump when those cards are retained.
+    const keptCards = new Set<Node | undefined>([
+      view.plan?.node,
+      view.document?.node,
+      view.document?.caption,
+      view.document?.lead?.node,
+      view.discovery?.node,
+    ]);
+    const anchorNode = Array.from(wrap.children).find((child) =>
+      keptCards.has(child),
+    );
+    if (anchorNode) wrap.insertBefore(view.figures.node, anchorNode);
+    else wrap.appendChild(view.figures.node);
+  }
 
   const planProjection = readPlanProjection(scan);
   if (!planProjection && view.plan) {
@@ -7298,7 +8040,7 @@ export function renderAgentTrace({
       const shell = doc.createElement("div");
       shell.className = "llm-agent-pending-action-shell";
       shell.dataset.discoverySession = identity.sessionId;
-      const card = renderPendingActionCard(doc, discovery.pending);
+      const card = renderPendingCard(discovery.pending);
       if (discovery.phase !== "pending") {
         for (const control of Array.from(
           card.querySelectorAll("input,button,select,textarea"),
@@ -7327,7 +8069,7 @@ export function renderAgentTrace({
   if (pending && !pending.action.discovery) {
     const pendingShell = doc.createElement("div");
     pendingShell.className = "llm-agent-pending-action-shell";
-    pendingShell.appendChild(renderPendingActionCard(doc, pending));
+    pendingShell.appendChild(renderPendingCard(pending));
     wrap.appendChild(pendingShell);
   }
 

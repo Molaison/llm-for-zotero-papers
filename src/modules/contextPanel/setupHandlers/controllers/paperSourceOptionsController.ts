@@ -1,5 +1,9 @@
 import type { PaperContentSourceMode } from "../../types";
 import type { PdfSupport } from "../../../../providers";
+import {
+  sendsLocalPdfFiles,
+  type RuntimeConversationSystem,
+} from "../../../../core/conversations/conversationSystems";
 import { resolveContextAttachmentSupport } from "../../../../services/paperContent/contextAttachmentSupport";
 import {
   getContextSourceModeBadgeLabel,
@@ -47,25 +51,28 @@ export type PaperSourceOption = {
   hideTextSource?: boolean;
 };
 
+/** A runtime reads a PDF paper from its local file; others per the model. */
 export function resolvePaperPdfSupportForConversation(params: {
   basePdfSupport: PdfSupport;
-  isClaudeCode: boolean;
-  isCodex: boolean;
+  isClaudeCode?: boolean;
+  isCodex?: boolean;
+  runtimeSystem?: RuntimeConversationSystem | null;
   modelName?: string;
   paperRegistry?: boolean;
 }): PdfSupport {
   // Papers conversations use the paper's PDF through their own transport,
   // regardless of the generic provider's file-input capability.
   if (params.paperRegistry === true) return "native";
-  return params.isClaudeCode || params.isCodex
+  return (params.runtimeSystem && sendsLocalPdfFiles(params.runtimeSystem)) || params.isClaudeCode || params.isCodex
     ? "local_path"
     : params.basePdfSupport;
 }
 
 export function shouldDowngradePdfSourceForConversation(params: {
   basePdfSupport: PdfSupport;
-  isClaudeCode: boolean;
-  isCodex: boolean;
+  isClaudeCode?: boolean;
+  isCodex?: boolean;
+  runtimeSystem?: RuntimeConversationSystem | null;
   modelName?: string;
   paperRegistry?: boolean;
 }): boolean {

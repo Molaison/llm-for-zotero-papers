@@ -1,3 +1,4 @@
+import { isMemoryFileWriteProposal } from "./memoryFiles";
 import type {
   ActionProposal,
   AuthorizationDecision,
@@ -20,7 +21,8 @@ export function authorizeOriginalAction(
   const chatLibraryID = context.executionContext?.chatLibraryID;
   const isLibraryWrite =
     proposal.domains.includes("zotero_library") &&
-    proposal.effects.some((effect) => effect !== "read");
+    (proposal.invocationPlan.impact === "state_change" ||
+      proposal.effects.some((effect) => effect !== "read"));
   if (context.executionContext && isLibraryWrite && !chatLibraryID) {
     return {
       kind: "block",
@@ -35,6 +37,11 @@ export function authorizeOriginalAction(
       reason: "Review the prepared changes before applying them, as requested.",
     };
   }
+  // The user's rule for memory files: kept up to date without asking, in
+  // every mode; each edit is shown afterwards with Undo.
+  if (isMemoryFileWriteProposal(proposal)) {
+    return { kind: "execute", authority: "auto_policy" };
+  }
   // YOLO delegates permission decisions, including risk and filesystem/library expansion.
   if (context.mode === "yolo") {
     return { kind: "execute", authority: "yolo_judgment" };
@@ -46,13 +53,28 @@ export function authorizeOriginalAction(
     };
   }
   const plan = proposal.invocationPlan;
+  // The user's rule for Zotero scripts: Auto runs them directly, as Yolo
+  // does; Safe asked above. Hard risk signals were blocked first
+  // (`actionIntegrityFailure`). Other mechanisms of unknown effect, such as
+  // an unparsed shell command, still go to the model review below.
+  if (plan.mechanism === "zotero_script") {
+    return { kind: "execute", authority: "auto_policy" };
+  }
   const known = plan.impact === "state_change" && plan.assurance !== "unknown";
-  const localEffects = proposal.effects.every((effect) =>
-    ["read", "create", "modify", "delete"].includes(effect),
-  );
-  const reversible = known && localEffects && proposal.reversibility === "full";
+  const hasEffects = proposal.effects.length > 0;
+  const localEffects =
+    hasEffects &&
+    proposal.effects.every((effect) =>
+      ["read", "create", "modify", "delete"].includes(effect),
+    );
+  const reversible =
+    known &&
+    !proposal.riskSignals.length &&
+    localEffects &&
+    proposal.reversibility === "full";
   const routineWrite =
     known &&
+    hasEffects &&
     !proposal.riskSignals.length &&
     proposal.effects.every((effect) =>
       ["read", "create", "modify"].includes(effect),

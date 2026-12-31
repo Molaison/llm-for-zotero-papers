@@ -10,6 +10,10 @@ export type WorkflowTestSendInterceptor = (
 export type WorkflowTestFinalRequestSnapshot = {
   prompt: string;
   historyTexts: string[];
+  /** The protocol the request would go out with. */
+  providerProtocol: string;
+  /** Roles of the messages sent after the input cap, system included. */
+  finalMessageRoles: string[];
   combinedContext: string;
   strategy: ContextAssemblyStrategy;
   systemMessages: string[];
@@ -27,6 +31,29 @@ export type WorkflowTestFinalRequestSnapshot = {
 export type WorkflowTestFinalRequestInterceptor = (
   snapshot: WorkflowTestFinalRequestSnapshot,
 ) => Promise<boolean | void> | boolean | void;
+
+/**
+ * Makes opening a library chat fail, as a refused open does: true for the
+ * conversation that must not open. Read where a library chat is opened
+ * (`switchGlobalConversation`), so a history row and a runtime switch fail
+ * alike.
+ */
+export type WorkflowTestConversationOpenFailure = (target: {
+  system: string;
+  conversationKey: number;
+}) => boolean;
+
+let conversationOpenFailure: WorkflowTestConversationOpenFailure | null = null;
+
+export function setWorkflowTestConversationOpenFailure(
+  fn: WorkflowTestConversationOpenFailure | null,
+): void {
+  conversationOpenFailure = fn;
+}
+
+export function getWorkflowTestConversationOpenFailure(): WorkflowTestConversationOpenFailure | null {
+  return conversationOpenFailure;
+}
 
 let sendInterceptor: WorkflowTestSendInterceptor | null = null;
 let finalRequestInterceptor: WorkflowTestFinalRequestInterceptor | null = null;

@@ -57,7 +57,7 @@ jobs:
         if: steps.version.outputs.publish == 'true'
         uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "24"
           cache: "npm"
 
       - name: Install deps
@@ -66,7 +66,7 @@ jobs:
 
       - name: Test papers contracts
         if: steps.version.outputs.publish == 'true'
-        run: node --import tsx node_modules/mocha/bin/mocha.js --require ./test/register.cjs test/cprPapersConfig.test.ts test/cprPapersRegistry.test.ts test/cprPaperHistoryDialog.test.ts test/chatStore.cprSnapshot.test.ts test/cprRichWidgets.test.ts test/cprLocalHistoryRecovery.test.ts test/reasoningProfiles.test.ts test/providerRequestContract.test.ts
+        run: npm run test:papers:unit
 
       - name: Build
         if: steps.version.outputs.publish == 'true'

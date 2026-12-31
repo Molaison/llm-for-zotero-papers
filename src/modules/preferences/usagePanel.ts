@@ -1,5 +1,5 @@
 /**
- * The Usage tab of the preferences window.
+ * The Usage section of the preferences window (bottom of the Models tab).
  *
  * Zotero's preferences window is a Gecko/XUL chrome document with no network
  * access and no bundler reach, so there is no chart library here and there
@@ -26,11 +26,16 @@
  * are how the panel is addressed, not what the user reads.
  */
 
+import {
+  loadOfferedRecapYear,
+  openYearlyRecap,
+} from "../yearlyRecap/recapInvite";
+import { recapInvitation } from "../yearlyRecap/recapText";
 import { config } from "../../../package.json";
 import { appLogger } from "../../core/logging";
 import { registerAddonDialog } from "../../utils/dialogRegistry";
 import { el } from "../../utils/domHelpers";
-import { t } from "../../utils/i18n";
+import { isChineseLocale, t } from "../../utils/i18n";
 import {
   MISSING_PAPER_LABEL,
   UNTITLED_CONVERSATION_LABEL,
@@ -189,6 +194,8 @@ type PanelState = {
   metric: UsageHeatmapMetric;
   /** Rows on file across all time; drives the never-used state and the reset copy. */
   totalEvents: number;
+  /** The year a recap is offered for; null when it has no questions. */
+  recapYear: number | null;
   snapshots: Map<UsageRangeKey, UsageSnapshot>;
   loading: Promise<void> | null;
   started: boolean;
@@ -1341,6 +1348,7 @@ async function reload(state: PanelState): Promise<void> {
   const pending = (async () => {
     const bounds = await loadUsageHistoryBounds();
     state.totalEvents = bounds.events;
+    state.recapYear = bounds.events > 0 ? await loadOfferedRecapYear() : null;
     if (bounds.events > 0 && !state.snapshots.has(state.range)) {
       state.snapshots.set(
         state.range,
@@ -1390,6 +1398,36 @@ function renderEmptyLedger(doc: Document): HTMLElement {
   return wrap;
 }
 
+/** "Your 2026": the yearly recap, to watch again after its card is gone. */
+function renderRecapRow(doc: Document, year: number): HTMLElement {
+  const words = recapInvitation(year, isChineseLocale());
+  const wrap = row(
+    doc,
+    "display: flex; align-items: center; justify-content: space-between; gap: 12px;",
+  );
+  wrap.setAttribute("data-usage-recap", String(year));
+  const text = el(
+    doc,
+    "div",
+    "display: flex; flex-direction: column; gap: 2px;",
+  );
+  text.appendChild(sectionHeading(doc, words.name));
+  text.appendChild(
+    el(
+      doc,
+      "div",
+      `font-size: 11px; line-height: 1.5; color: ${TEXT_SECONDARY};`,
+      words.again,
+    ),
+  );
+  const watch = el(doc, "button", "flex: none;", words.watch);
+  watch.className = "llm-pref-button";
+  watch.type = "button";
+  watch.addEventListener("click", () => openYearlyRecap(year, doc));
+  wrap.append(text, watch);
+  return wrap;
+}
+
 function render(state: PanelState): void {
   const { doc, root } = state;
   clear(root);
@@ -1406,6 +1444,8 @@ function render(state: PanelState): void {
     root.appendChild(renderEmptyLedger(doc));
     return;
   }
+  if (state.recapYear !== null)
+    root.appendChild(renderRecapRow(doc, state.recapYear));
   const controls = row(
     doc,
     "display: flex; align-items: center; justify-content: space-between; gap: 10px;",
@@ -1480,7 +1520,7 @@ function render(state: PanelState): void {
 }
 
 /**
- * What activating the Usage tab has to do.
+ * What returning to the Usage section has to do.
  *
  * The snapshots are cached for the life of the preferences window, which is
  * right while the user is working the range and sub-tab controls and wrong the
@@ -1515,10 +1555,11 @@ function resolveWindowLocale(win: Window): string | undefined {
 }
 
 /**
- * Wire the Usage tab.
+ * Wire the Usage section at the bottom of the Models tab.
  *
- * Nothing is queried here: the panel loads the first time its tab is opened,
- * so the preferences window opens at the same speed it always has.
+ * Nothing is queried here: the panel loads the first time it scrolls into
+ * view, so the preferences window and the Models tab open at the same speed
+ * they always have. Coming back to the Models tab later refreshes it.
  */
 export function registerUsagePreferencePanel(win: Window): void {
   const doc = win.document;
@@ -1538,6 +1579,7 @@ export function registerUsagePreferencePanel(win: Window): void {
     range: "last30",
     metric: "questions",
     totalEvents: 0,
+    recapYear: null,
     snapshots: new Map(),
     loading: null,
     started: false,
@@ -1549,18 +1591,27 @@ export function registerUsagePreferencePanel(win: Window): void {
     render(state);
     void reload(state);
   };
+  // The first load waits until the section is on screen. A hidden tab and a
+  // section still below the fold both report no intersection.
+  const IntersectionObserverCtor = (
+    win as unknown as { IntersectionObserver: typeof IntersectionObserver }
+  ).IntersectionObserver;
+  const visibility = new IntersectionObserverCtor((entries) => {
+    if (!entries.some((entry) => entry.isIntersecting)) return;
+    visibility.disconnect();
+    start();
+  });
+  visibility.observe(root);
   const tabButton = doc.querySelector(
-    '[data-pref-tab="usage"]',
+    '[data-pref-tab="models"]',
   ) as HTMLElement | null;
   tabButton?.addEventListener("click", () => {
+    // Before the first load, the visibility watch above owns starting.
+    if (!state.started) return;
     const plan = planUsageTabActivation({
       started: state.started,
       loading: Boolean(state.loading),
     });
-    if (plan.start) {
-      start();
-      return;
-    }
     if (!plan.refresh) return;
     // The cache is dropped but the pane is NOT repainted: what is on screen
     // is last visit's answer, which is better than a flash of "Loading usage…"
@@ -1570,7 +1621,7 @@ export function registerUsagePreferencePanel(win: Window): void {
     void reload(state);
   });
   // The data colours are fixed hexes chosen per scheme, so a theme switch
-  // while the tab is open has to repaint; the CSS variables around them
+  // while the section is open has to repaint; the CSS variables around them
   // already follow it on their own.
   try {
     const media = win.matchMedia?.("(prefers-color-scheme: dark)");
@@ -1580,6 +1631,4 @@ export function registerUsagePreferencePanel(win: Window): void {
   } catch (error) {
     log("Usage panel could not watch the colour scheme", error);
   }
-  // A build that somehow opens straight onto the tab must still load.
-  if (root.getBoundingClientRect().height > 0) start();
 }

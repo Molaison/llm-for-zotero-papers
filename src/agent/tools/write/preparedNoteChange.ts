@@ -1,12 +1,23 @@
-import { noteHtmlMatches, canonicalNoteHtml } from "../../../utils/noteHtml";
+import {
+  canonicalNoteHtml,
+  editorNoteHtml,
+  noteHtmlMatches,
+  noteUndoIdentity,
+} from "../../../utils/noteHtml";
+import {
+  mergeNoteCitationItems,
+  type NoteCitationItem,
+} from "../../../utils/noteCitations";
 import {
   persistVerifiedNoteHtml,
+  saveOpenNoteEditors,
   verifyNativeNoteHtml,
 } from "../../../services/notePersistence";
 import {
   appendNoteHtml,
-  normalizeNoteSourceText,
+  noteHtmlToModelText,
 } from "../../../services/notes/noteRendering";
+import { storedNoteImages } from "../../../services/notes/noteImages";
 import { invalidateCachedContextText } from "../../../services/paperContent/pdfContext";
 import {
   executeExternalMutation,
@@ -14,6 +25,7 @@ import {
   type ExternalMutationOutcome,
 } from "../../services/externalMutationCoordinator";
 import {
+  inJournalTransaction,
   isAgentChangeJournalAvailable,
   updateJournalStep,
   registerJournalRecoveryPayloads,
@@ -39,9 +51,30 @@ type PreparedNoteChange = {
   mode: "edit" | "append";
   before: RecoveryPayload;
   after: RecoveryPayload;
+  /** For a change that adds pictures: the pictures the note already had. */
+  imageKeys?: string[];
 };
 
 const pending = new Map<number, Promise<unknown>>();
+
+/**
+ * The note after an append, as it is stored: the new part joins the note's
+ * root, and the works its new chips cite are registered in that root.
+ */
+export function composeNoteAppend(
+  base: string,
+  next: string,
+  citationItems: readonly NoteCitationItem[] = [],
+): string {
+  return editorNoteHtml(
+    mergeNoteCitationItems(
+      appendNoteHtml(base, next),
+      citationItems.filter((item) =>
+        item.uris.some((uri) => next.includes(encodeURIComponent(uri))),
+      ),
+    ),
+  );
+}
 
 /** Serialize the complete read/prepare/write/verify interval for this native note. */
 export async function executePreparedNoteChange(params: {
@@ -51,6 +84,9 @@ export async function executePreparedNoteChange(params: {
   html: string;
   expectedOriginalHtml?: string;
   finalizeHtml?: () => Promise<string>;
+  /** Works cited by new chips in an appended part, registered in the note's
+   *  root so Zotero can display them. */
+  citationItems?: NoteCitationItem[];
 }) {
   const previous = pending.get(params.note.id) || Promise.resolve();
   const operation = previous.catch(() => undefined).then(() => execute(params));
@@ -67,6 +103,10 @@ async function execute(
   params: Parameters<typeof executePreparedNoteChange>[0],
 ) {
   const { note, context, mode, html } = params;
+  const compose = (base: string, next: string) =>
+    mode === "append"
+      ? composeNoteAppend(base, next, params.citationItems)
+      : next;
   if (
     !note.id ||
     !note.key ||
@@ -118,6 +158,9 @@ async function execute(
       );
     }
   } else {
+    // The prepared change is decided against what the user sees, including
+    // typing an open editor has not saved yet.
+    await saveOpenNoteEditors(note.id);
     const current = await verifyNativeNoteHtml(
       note,
       params.expectedOriginalHtml ?? note.getNote(),
@@ -134,9 +177,10 @@ async function execute(
       key: note.key,
       mode,
       before: await storeRecoveryText(current.html),
-      after: await storeRecoveryText(
-        mode === "append" ? appendNoteHtml(current.html, html) : html,
-      ),
+      after: await storeRecoveryText(compose(current.html, html)),
+      ...(params.finalizeHtml
+        ? { imageKeys: storedNoteImages(note).map((image) => image.key) }
+        : {}),
     };
   }
   const before = await readRecoveryText(prepared.before);
@@ -161,7 +205,7 @@ async function execute(
         status: mode === "append" ? "appended" : "updated",
         noteId: note.id,
         title: note.getNoteTitle?.() || "Note",
-        noteText: normalizeNoteSourceText(verification.html),
+        noteText: noteHtmlToModelText(verification.html),
         preparedAfter: await storeRecoveryText(expected),
         noteVerification: verification,
         noteChange: await captureNoteChange(
@@ -174,7 +218,7 @@ async function execute(
         kind: "note_html",
         noteId: note.id,
         canonicalChecksum: await sha256Text(
-          canonicalNoteHtml(verification.html),
+          noteUndoIdentity(verification.html),
         ),
       },
       effect: changed ? ("applied" as const) : ("none" as const),
@@ -182,6 +226,9 @@ async function execute(
     };
   };
   const write = async () => {
+    // Typing since preparation is saved first, so the check below refuses
+    // the write instead of the write replacing that typing.
+    await saveOpenNoteEditors(note.id);
     const current = await verifyNativeNoteHtml(note, expected);
     if (finalized && current.matches) return result();
     if (!noteHtmlMatches(current.html, before))
@@ -195,18 +242,23 @@ async function execute(
         );
       finalizationStarted = true;
       const html = await params.finalizeHtml!();
-      expected = mode === "append" ? appendNoteHtml(before, html) : html;
+      expected = compose(before, html);
       const preparedAfter = await storeRecoveryText(expected);
       if (actionId) {
-        await registerJournalRecoveryPayloads({
-          actionId,
-          stepId: `${actionId}:1`,
-          value: preparedAfter,
-        });
-        await updateJournalStep({
-          stepId: `${actionId}:1`,
-          status: "applying",
-          result: { preparedAfter },
+        // Its own transaction, so another flow's rollback cannot drop it.
+        // This runs as the journaled step's write, after its transactional
+        // claim and after finalization's awaited saves.
+        await inJournalTransaction(async () => {
+          await registerJournalRecoveryPayloads({
+            actionId,
+            stepId: `${actionId}:1`,
+            value: preparedAfter,
+          });
+          await updateJournalStep({
+            stepId: `${actionId}:1`,
+            status: "applying",
+            result: { preparedAfter },
+          });
         });
       }
       finalized = true;
@@ -242,16 +294,14 @@ async function execute(
         kind: "note_html",
         noteId: note.id,
         payload: prepared.before,
+        ...(prepared.imageKeys ? { imageKeys: prepared.imageKeys } : {}),
       },
       precondition: {
         kind: "note_html",
         noteId: note.id,
         checksum: prepared.before.checksum,
       },
-      reversibility: params.finalizeHtml ? "partial" : "full",
-      reason: params.finalizeHtml
-        ? "Imported image attachments may remain after restoring the original note"
-        : undefined,
+      reversibility: "full",
     },
     execute: write,
     reconcileAfterError: async (): Promise<ExternalMutationOutcome<

@@ -3,7 +3,15 @@
  * This file has zero imports — all types are pure data shapes.
  */
 
-export type SelectedTextSource = "pdf" | "model" | "note" | "note-edit";
+export type SelectedTextSource =
+  | "pdf"
+  | "model"
+  | "note"
+  | "note-edit"
+  /** A side chat's transcript attached to the main chat. */
+  | "sidechat"
+  /** Inline Ask turns handed to a Claude Code or Codex app-server chat. */
+  | "inlineask";
 
 export type ChatAttachmentCategory =
   | "image"
@@ -25,12 +33,37 @@ export type ChatAttachment = {
   contentHash?: string;
 };
 
+/** Where an extracted paper figure came from, so its box can reopen the page. */
+export type GeneratedChatImageFigure = {
+  pageIndex?: number;
+  pageLabel?: string;
+  paper?: {
+    itemId: number;
+    contextItemId: number;
+    title?: string;
+  };
+};
+
 export type GeneratedChatImage = {
   id: string;
   label?: string;
   path?: string;
   src?: string;
+  /**
+   * The file's content, by which it travels to the other computers (sync
+   * names files by content, never by this computer's path).
+   */
+  contentHash?: string;
+  sizeBytes?: number;
+  mimeType?: string;
+  /**
+   * The picture's own file name, kept when its file moves into the store
+   * (whose copies are named by content), so the caption and "Save as" still
+   * show it on every computer.
+   */
+  fileName?: string;
   revisedPrompt?: string;
+  figure?: GeneratedChatImageFigure;
 };
 
 export type PaperContentSourceMode =
@@ -137,18 +170,41 @@ export type NoteContextRef = {
   title: string;
 };
 
+/**
+ * Which occurrence of a text in a note (1-based, in reading order), out of
+ * how many the note held when it was counted.
+ */
+export type NoteTextOccurrence = { index: number; count: number };
+
 /** Stable user-selected text state persisted with a conversation turn. */
 export type SelectedTextContext = {
   text: string;
   source: SelectedTextSource;
   paperContext?: PaperContextRef;
   noteContext?: NoteContextRef;
+  /**
+   * For a note selection whose place in the note is known: which of the
+   * note's occurrences of `text` it is. An edit of the selection changes
+   * that one; without it, `text` must occur exactly once.
+   */
+  noteOccurrence?: NoteTextOccurrence;
   /** Zotero attachment or note item that owns the selected text. */
   contextItemId?: number;
   /** Zero-based PDF page index used for machine operations. */
   pageIndex?: number;
   /** User-facing PDF page label, which may be non-numeric. */
   pageLabel?: string;
+  /**
+   * Text selected in a chat answer: its words as the chat draws them
+   * (folded, no spaces), so the chip finds the selection again; `text`
+   * keeps it as Markdown for the model.
+   */
+  answerWords?: string;
+  /**
+   * The user's question about this text, attached from the inline box.
+   * Trimmed, whitespace-collapsed, at most 2000 characters; absent when empty.
+   */
+  userQuery?: string;
 };
 
 export type SelectedTextAnchorResolution = "chunks" | "page" | "locator-only";
@@ -200,13 +256,32 @@ export type TagContextRef = {
   excludedItemIds?: number[];
 };
 
+/**
+ * A past conversation attached to a user message as context.
+ * Reference only: no conversation text is copied into the message.
+ */
+export type AttachedConversationRef = {
+  system: ConversationSystem;
+  conversationKey: number;
+  /** Catalog conversationID, used to detect a reused conversationKey. */
+  conversationID?: string;
+  title: string;
+  libraryID: number;
+  kind?: "paper" | "global";
+  paperItemID?: number;
+  /**
+   * "agent" when the agent attached it with past_chat_attach; absent when
+   * the user attached it from the picker.
+   */
+  via?: "agent";
+};
+
 export type ActiveNoteSession = {
   noteKind: "item" | "standalone";
   noteId: number;
   libraryID: number;
   title: string;
   parentItemId?: number;
-  conversationKind: "paper" | "global";
 };
 
 export type ActiveNoteContext = {
@@ -220,7 +295,14 @@ export type ActiveNoteContext = {
   noteHtml?: string;
 };
 
-export type ConversationSystem = "upstream" | "claude_code" | "codex";
+import type { ConversationSystem } from "../core/conversations/conversationSystems";
+export type { ConversationSystem };
+
+/**
+ * The order a history list reads its chats in: by latest activity, or by
+ * when each chat was made. Both newest first.
+ */
+export type ConversationCatalogOrder = "recent" | "created";
 
 export type GlobalConversationSummary = {
   conversationID: string;
@@ -332,4 +414,12 @@ export type AnnotationReplyBatch = {
   linkedNotes?: Record<string, string>;
   rawAnswer?: string;
   error?: string;
+};
+/** A stored message as text: what a reader of a past chat needs. */
+export type StoredMessageText = {
+  role: string;
+  text: string;
+  timestamp: number;
+  /** A compaction marker row (runtime stores only). */
+  compactMarker?: boolean;
 };

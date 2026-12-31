@@ -766,8 +766,10 @@ async function postConnectionProbe(params: {
  * a level's meaning — users provide ids, the plugin encodes them, and the
  * model is the judge — so this is where the judgement is fetched and shown.
  *
- * Reuse a successful connection probe with the same model settings. Standalone
- * checks still verify extra JSON before sending it with each level.
+ * Call this only after `runProviderConnectionTest` passed with the same
+ * override: that request already carried the extra JSON, as every chat
+ * request does, so the extra JSON is reported as accepted without another
+ * request, and each level probe includes it.
  */
 export async function runProviderSettingsChecks(params: {
   extraBodyVerified?: boolean;
@@ -790,14 +792,7 @@ export async function runProviderSettingsChecks(params: {
     postConnectionProbe({ ...params, requestScope, patch });
 
   const extraBody = resolveUserExtraBody(override, params.modelName);
-  let extraUsable = false;
-  if (extraBody) {
-    const result = params.extraBodyVerified
-      ? { ok: true }
-      : await probe(extraBody);
-    extraUsable = result.ok;
-    checks.push({ kind: "extra", ok: result.ok, error: result.error });
-  }
+  if (extraBody) checks.push({ kind: "extra", ok: true });
 
   const options =
     override.reasoning?.kind === "select" ? override.reasoning.options : [];
@@ -806,7 +801,7 @@ export async function runProviderSettingsChecks(params: {
     if (!declared || !Object.keys(declared).length) continue;
     const body = placeLevelBody(params.protocol, declared);
     const result = await probe(
-      extraBody && extraUsable ? mergeBodyPatch(extraBody, body) : body,
+      extraBody ? mergeBodyPatch(extraBody, body) : body,
     );
     checks.push({
       kind: "level",

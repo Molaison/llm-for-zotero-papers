@@ -1,8 +1,7 @@
 import { getClaudeCommandCatalog } from "../claudeCode/commandCatalog";
-import {
-  getConversationSystemPref,
-  isClaudeCodeModeEnabled,
-} from "../claudeCode/prefs";
+import type { ClaudeBridgeGateOptions } from "./externalBackendBridge";
+import { getConversationSystemPref } from "../shared/conversationSystemPrefs";
+import { isClaudeCodeModeEnabled } from "../claudeCode/prefs";
 import {
   getClaudeBridgeRuntime,
   resetClaudeBridgeRuntime,
@@ -11,13 +10,23 @@ import { clearCodexZoteroMcpPreflightCache } from "../codexAppServer/mcpSetup";
 import { getConversationWriteGeneration } from "../shared/conversationWriteFence";
 import { libraryIndexService } from "../services/libraryIndexService";
 import { createBuiltInActionRegistry, type ActionRegistry } from "./actions";
+import {
+  saveSelectionAnnotation,
+  type SaveSelectionAnnotationInput,
+} from "./actions/saveSelectionAnnotation";
+import {
+  replaceNoteSelection,
+  type ReplaceNoteSelectionInput,
+} from "./actions/replaceNoteSelection";
 import { undoNoteChange } from "./actions/undoNoteChange";
 import { initAgentEvidenceStore } from "./context/cacheManagement";
 import { initAgentCoverageStore } from "./context/coverageLedger";
 import { setLibraryOverviewGateway } from "./context/libraryOverview";
+import { setOutsidePaperPrefetchLookup } from "./context/outsidePaperRecords";
 import {
   resolveTaskPaperScopeSet,
   taskPaperScopeContextsOf,
+  withScopeItemKeys,
 } from "./context/taskPaperScopeListing";
 import { initPlanDocumentStore } from "./documents/store";
 import { registerMcpServer, unregisterMcpServer } from "./mcp/server";
@@ -25,6 +34,7 @@ import { createAgentModelAdapter } from "./model/factory";
 import { initDormantPlanTables } from "./store/dormantPlanTables";
 import { initDormantResearchTables } from "./store/dormantResearchTables";
 import { AgentRuntime } from "./runtime";
+import { LiteratureSearchService } from "./services/literatureSearchService";
 import { PdfPageService } from "./services/pdfPageService";
 import { PdfService } from "./services/pdfService";
 import { RetrievalService } from "./services/retrievalService";
@@ -34,7 +44,9 @@ import {
   sweepInterruptedBatchJobs,
 } from "./store/batchJobStore";
 import { initAgentBatchItemStore } from "./store/batchItemStore";
+import { appLogger } from "../core/logging";
 import { initAgentChangeJournal } from "./store/changeJournal";
+import { sweepTemporaryConversationRecords } from "./store/temporaryConversationRecords";
 import { initConversationMemoryStore } from "./store/conversationMemory";
 import { initAgentToolResultHandleStore } from "./store/toolResultHandles";
 import { getAgentRunTrace, initAgentTraceStore } from "./store/traceStore";
@@ -44,9 +56,12 @@ import { createLibraryBatchTool } from "./tools/write/libraryBatch";
 import type {
   AgentConfirmationResolution,
   AgentEvent,
+  AgentRuntimeOutcome,
   AgentRuntimeRequestInput,
+  AgentRuntimeUnansweredOutcome,
   AgentToolDefinition,
 } from "./types";
+import { unansweredTurnError } from "./execution/unansweredTurn";
 
 let runtime: AgentRuntime | null = null;
 let runtimeInitTask: Promise<AgentRuntime> | null = null;
@@ -114,9 +129,12 @@ async function createAgentSubsystemRuntime(
     resolveTurnScopePapers: async (request) => {
       const libraryID = request.turnPaperScope.libraryID || request.libraryID;
       if (!libraryID) return undefined;
-      return resolveTaskPaperScopeSet(
-        await libraryIndexService.getSnapshot(libraryID),
-        taskPaperScopeContextsOf(request.turnPaperScope),
+      return withScopeItemKeys(
+        resolveTaskPaperScopeSet(
+          await libraryIndexService.getSnapshot(libraryID),
+          taskPaperScopeContextsOf(request.turnPaperScope),
+        ),
+        (itemId) => zoteroGateway.getItem(itemId)?.key,
       );
     },
   });
@@ -140,6 +158,11 @@ async function createAgentSubsystemRuntime(
   // can race with a newly started job and misclassify live work as failed.
   await sweepInterruptedBatchJobs({ now: Date.now() });
   await initAgentChangeJournal();
+  // A side chat's change records last only while it is open; what a quit or
+  // crash left goes before a new side chat can reuse the key.
+  await sweepTemporaryConversationRecords().catch((error) =>
+    appLogger.warn("LLM Agent: side chat change record sweep failed", error),
+  );
 
   assertAgentInitCurrent(generation);
   registerMcpServer({
@@ -152,6 +175,13 @@ async function createAgentSubsystemRuntime(
   // The prompt layer cannot import this module without creating a cycle,
   // so the gateway is pushed to it instead.
   setLibraryOverviewGateway(zoteroGateway);
+  // Recording an outside paper cannot import the search service without a
+  // cycle, so the lookup it starts in the background is installed here: the
+  // Crossref citation lookup submit_document uses by default.
+  const citationLookup = new LiteratureSearchService(zoteroGateway);
+  setOutsidePaperPrefetchLookup((doi) =>
+    citationLookup.lookupCitationMetadataByDoi(doi),
+  );
   _toolRegistry = toolRegistry;
   runtime = nextRuntime;
   _actionRegistry = actionRegistry;
@@ -187,6 +217,7 @@ export function shutdownAgentSubsystem(): void {
   runtime = null;
   _zoteroGateway = null;
   setLibraryOverviewGateway(null);
+  setOutsidePaperPrefetchLookup(null);
 }
 
 export function getCoreAgentRuntime(): AgentRuntime {
@@ -207,17 +238,6 @@ export function getAgentRuntime(): AgentRuntime {
   return coreRuntime;
 }
 
-/**
- * Returns the shared ZoteroGateway instance for use outside the agent runtime
- * (e.g. UI components that need to trigger Zotero operations directly).
- */
-export function getSharedZoteroGateway(): ZoteroGateway {
-  if (!_zoteroGateway) {
-    throw new Error("Agent subsystem is not initialized");
-  }
-  return _zoteroGateway;
-}
-
 export function getAgentApi() {
   return {
     undoNoteChange: (card: import("./types").AgentNoteChangeResultCard) => {
@@ -225,18 +245,55 @@ export function getAgentApi() {
         throw new Error("Agent subsystem is not initialized");
       return undoNoteChange(_toolRegistry, _zoteroGateway, card);
     },
+    /**
+     * Saves a reader selection as a highlight (Inline Ask's Save). The
+     * card's Save click confirms the payload it shows; authorization, the
+     * write lock and the change journal still apply. Resolves `ok` only for
+     * a verified receipt.
+     */
+    saveSelectionAnnotation: (input: SaveSelectionAnnotationInput) => {
+      if (!_toolRegistry || !_zoteroGateway)
+        throw new Error("Agent subsystem is not initialized");
+      return saveSelectionAnnotation(_toolRegistry, _zoteroGateway, input);
+    },
+    /**
+     * Replaces the text selected in a note with an inline answer (the note
+     * editor's inline card). The card's Replace click confirms the change it
+     * shows; the change journal records it for undo. Resolves `ok` only for
+     * an applied, verified change.
+     */
+    replaceNoteSelection: (input: ReplaceNoteSelectionInput) => {
+      if (!_toolRegistry || !_zoteroGateway)
+        throw new Error("Agent subsystem is not initialized");
+      return replaceNoteSelection(_toolRegistry, _zoteroGateway, input);
+    },
     // ── Core turn API ──────────────────────────────────────────────────────
     /**
      * Runs one agent turn. `options.signal` is the caller's Stop: aborting it
      * ends the run as the panel's Stop button does (cancelled, resumable on
      * "continue"). Without it the turn runs to its own end, as before.
+     *
+     * Resolves to a completed or fallback outcome. A stopped turn rejects
+     * with what the stopped run threw, or `Error("Aborted")`; a turn that an
+     * error escaped (a provider error the runtime does not retry, such as a
+     * 401 or a 400) rejects with that error.
+     *
+     * A turn the runtime ended by one of its own stop rules resolves with
+     * the stop text as `text`, not a verdict: `runStatus: "failed"` marks
+     * `connection_lost` (a network, rate-limit or 5xx error after its
+     * retries), `budget_reached` (a per-turn safety limit),
+     * `prompt_budget_exceeded`, and the failure rules such as
+     * `repeated_tool_errors` or `segment_without_progress`;
+     * `search_exhausted` resolves with `runStatus` unset and an answer that
+     * says what was not confirmed. The rule is the `agent_run_stop`
+     * provider event the turn emits (`payload.rule`), also in its trace.
      */
-    runTurn: (
+    runTurn: async (
       request: AgentRuntimeRequestInput,
       onEvent?: (event: AgentEvent) => void | Promise<void>,
       options?: { signal?: AbortSignal },
-    ) =>
-      getAgentRuntime().runTurn({
+    ): Promise<Exclude<AgentRuntimeOutcome, AgentRuntimeUnansweredOutcome>> => {
+      const outcome = await getAgentRuntime().runTurn({
         request:
           request.conversationGeneration === undefined
             ? {
@@ -247,8 +304,14 @@ export function getAgentApi() {
               }
             : request,
         onEvent,
+        // The wait for a stopped prior run reaches the caller as a status.
+        onWaiting: (text) => onEvent?.({ type: "status", text }),
         ...(options?.signal ? { signal: options.signal } : {}),
-      }),
+      });
+      if (outcome.kind === "cancelled" || outcome.kind === "failed")
+        throw unansweredTurnError(outcome);
+      return outcome;
+    },
     listTools: () => getAgentRuntime().listTools(),
     getToolDefinition: (name: string) =>
       getAgentRuntime().getToolDefinition(name),
@@ -270,7 +333,12 @@ export function getAgentApi() {
       requestId: string,
       resolve: (resolution: AgentConfirmationResolution) => void,
     ) => getAgentRuntime().registerPendingConfirmation(requestId, resolve),
-    listSlashCommands: () => getClaudeCommandCatalog(getCoreAgentRuntime()),
+    /**
+     * Claude Code's slash commands. A panel names its own conversation
+     * system; without one, the saved system decides.
+     */
+    listSlashCommands: (options?: ClaudeBridgeGateOptions) =>
+      getClaudeCommandCatalog(getCoreAgentRuntime(), options),
 
     // ── Extension API ──────────────────────────────────────────────────────
     /**

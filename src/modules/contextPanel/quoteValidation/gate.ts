@@ -5,17 +5,24 @@
  * allowed to display comes out: which citations survive, which are demoted,
  * and what secondary evidence an open PDF could still supply.
  */
+import {
+  finalizeQuoteCitationsOffMainThread,
+  collectLiveRequestsOffMainThread,
+} from "./workerClient";
 import { getAllOpenReaders } from "../../../services/pdf/zoteroReaderTabs";
 import {
   buildQuoteSourceIndex,
-  collectDisplayedQuoteVerificationRequests,
   finalizeAssistantQuoteCitations,
-  finalizeAssistantQuoteCitationsCooperatively,
+  hasVerifiedQuoteLocation,
+  locateParagraphCitationOnPageText,
+  locateParagraphCitationOnPageTextCooperatively,
+  recheckPartialPageLocation,
   type QuoteSecondaryEvidence,
+  type QuoteSourceIndex,
 } from "../../../services/quotes/quoteCitations";
 import type { QuoteCitation } from "../../../shared/types";
 import { paragraphCitationIds } from "../../../services/quotes/paragraphCitations";
-import { verifyCompleteQuoteInLivePdfJs } from "../livePdfSelectionLocator";
+import { verifyCompleteQuoteInLivePdfJs } from "../../../services/pdf/livePdfSelectionLocator";
 import type { Message } from "../types";
 import { buildQuoteExpandedMarkdown } from "../quoteRenderPlan";
 import {
@@ -28,8 +35,11 @@ import {
   QUOTE_VALIDATION_POLICY_VERSION,
 } from "./caches";
 import {
+  addCitedAbstractEvidence,
+  addCitedAttachmentPageEvidence,
   hasOpenEndedQuoteSourceScope,
   registeredQuoteCitationsForReview,
+  warmQuoteSourceCachesForPaperContexts,
   shouldRequireBodyEvidenceQuoteSearch,
   type AssistantQuoteFinalizationOptions,
   type QuoteSourceEvidence,
@@ -52,13 +62,88 @@ function quoteDisplayOverridesEqual(
   );
 }
 
+/**
+ * Upgrade each unverified paragraph citation that its attachment's page text
+ * locates; the rest pass through unchanged. Null means the run was cancelled.
+ */
+async function locateParagraphCitations(
+  citations: QuoteCitation[] | undefined,
+  sourceIndex: QuoteSourceIndex,
+  cooperativeOptions?: {
+    yieldToMain: () => Promise<void>;
+    shouldContinue?: () => boolean;
+  },
+): Promise<QuoteCitation[] | undefined | null> {
+  if (!citations?.length) return citations;
+  const out: QuoteCitation[] = [];
+  for (const original of citations) {
+    const citation = hasVerifiedQuoteLocation(original)
+      ? recheckPartialPageLocation(original, sourceIndex)
+      : original;
+    if (hasVerifiedQuoteLocation(citation)) {
+      out.push(citation);
+      continue;
+    }
+    if (cooperativeOptions) {
+      await cooperativeOptions.yieldToMain();
+      if (cooperativeOptions.shouldContinue?.() === false) return null;
+    }
+    const located = cooperativeOptions
+      ? await locateParagraphCitationOnPageTextCooperatively(
+          { citation, sourceIndex },
+          cooperativeOptions.yieldToMain,
+        )
+      : locateParagraphCitationOnPageText({ citation, sourceIndex });
+    out.push(located || citation);
+  }
+  return out;
+}
+
+/** A proposed note can precede the answer's quote validation. Resolve only
+ * the requested host records and only against their own attachments. */
+export async function locateReviewPassages(
+  ids: readonly string[],
+  citations: readonly QuoteCitation[],
+  shouldContinue: () => boolean,
+): Promise<QuoteCitation[]> {
+  const byId = new Map(citations.map((citation) => [citation.id, citation]));
+  const requested = [...new Set(ids)].flatMap((id) => byId.get(id) ?? []);
+  if (!requested.length) return [];
+  const yieldToMain = async () => {
+    await Zotero.Promise.delay(0);
+  };
+  await yieldToMain();
+  if (!shouldContinue()) return [];
+  await warmQuoteSourceCachesForPaperContexts([], {
+    priorityContextItemIds: requested.flatMap(
+      (citation) => citation.contextItemId ?? [],
+    ),
+    shouldContinue,
+    yieldToMain,
+  });
+  if (!shouldContinue()) return [];
+  const evidence = addCitedAttachmentPageEvidence(
+    { sourceTexts: [], complete: false },
+    requested,
+  );
+  const sourceIndex = buildQuoteSourceIndex({
+    sourceTexts: evidence.sourceTexts,
+  });
+  return (
+    (await locateParagraphCitations(requested, sourceIndex, {
+      yieldToMain,
+      shouldContinue,
+    })) ?? []
+  );
+}
+
 export async function applyAssistantMessageQuoteGate(
   assistantMessage: Message,
   markdown: string,
   quoteCitations: QuoteCitation[] | undefined,
-  evidence: QuoteSourceEvidence,
+  contextEvidence: QuoteSourceEvidence,
   options: AssistantQuoteFinalizationOptions,
-  preparedSourceIndex?: ReturnType<typeof buildQuoteSourceIndex>,
+  contextSourceIndex?: ReturnType<typeof buildQuoteSourceIndex>,
   secondaryEvidence: readonly QuoteSecondaryEvidence[] = [],
   cooperativeOptions?: {
     yieldToMain: () => Promise<void>;
@@ -70,13 +155,22 @@ export async function applyAssistantMessageQuoteGate(
     pairedUserMessage: options.pairedUserMessage,
     runtimeRequest: options.runtimeRequest,
   });
-  const sourceEvidenceComplete =
-    evidence.complete && !hasOpenEndedQuoteSourceScope(options);
-  const evidenceSignature = buildQuoteValidationEvidenceSignature(evidence);
   const reviewCitations = registeredQuoteCitationsForReview(
     markdown,
     quoteCitations,
   );
+  // A citation's own attachment is evidence even when no paper context of
+  // the message names it; the prepared index then no longer matches. So is
+  // the Zotero abstract field of an item an abstract-kind citation names.
+  const evidence = addCitedAbstractEvidence(
+    addCitedAttachmentPageEvidence(contextEvidence, reviewCitations),
+    reviewCitations,
+  );
+  const preparedSourceIndex =
+    evidence === contextEvidence ? contextSourceIndex : undefined;
+  const sourceEvidenceComplete =
+    evidence.complete && !hasOpenEndedQuoteSourceScope(options);
+  const evidenceSignature = buildQuoteValidationEvidenceSignature(evidence);
   const validationSignature = evidenceSignature
     ? [
         `policy:${QUOTE_VALIDATION_POLICY_VERSION}`,
@@ -124,13 +218,7 @@ export async function applyAssistantMessageQuoteGate(
     // user sees so bare anchors and handwritten quotes take one path.
     const reviewMarkdown = buildQuoteExpandedMarkdown(
       { markdown, quoteCitations },
-      { preserveParagraphCitations: true },
-    );
-    // Preserve paragraph source bindings while reviewing the separate cards.
-    // These records never enter the independent evidence sources below.
-    const paragraphIds = paragraphCitationIds(markdown);
-    const paragraphCitations = quoteCitations?.filter((citation) =>
-      paragraphIds.has(citation.id),
+      { paragraphCitations: "preserve" },
     );
     const independentIndex =
       preparedSourceIndex ||
@@ -147,8 +235,18 @@ export async function applyAssistantMessageQuoteGate(
         (source) => source.origin !== "quote-citation",
       ),
     };
+    // Paragraph citations keep their ids and their cards. Each one is looked
+    // up on its own attachment's page text; the records never become
+    // evidence for anything else.
+    const paragraphIds = paragraphCitationIds(markdown);
+    const paragraphCitations = await locateParagraphCitations(
+      quoteCitations?.filter((citation) => paragraphIds.has(citation.id)),
+      sourceIndex,
+      cooperativeOptions,
+    );
+    if (paragraphCitations === null) return false;
     finalized = cooperativeOptions
-      ? await finalizeAssistantQuoteCitationsCooperatively(
+      ? await finalizeQuoteCitationsOffMainThread(
           {
             markdown: reviewMarkdown,
             quoteCitations: paragraphCitations,
@@ -215,10 +313,15 @@ export async function collectLivePdfQuoteSecondaryEvidence(params: {
     }
   }
   if (!readersByItemId.size) return [];
-  const requests = collectDisplayedQuoteVerificationRequests({
-    markdown: params.markdown,
-    sourceIndex: params.sourceIndex,
-  }).filter((request) => readersByItemId.has(request.contextItemId));
+  const requests = (
+    await collectLiveRequestsOffMainThread(
+      {
+        markdown: params.markdown,
+        sourceIndex: params.sourceIndex,
+      },
+      params.shouldContinue,
+    )
+  ).filter((request) => readersByItemId.has(request.contextItemId));
   const out: QuoteSecondaryEvidence[] = [];
   for (const request of requests) {
     if (!params.shouldContinue()) break;

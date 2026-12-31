@@ -1,3 +1,5 @@
+import { isOnScreen } from "../../utils/domHelpers";
+
 function positionSourceCard(wrapper: HTMLElement, popover: HTMLElement): void {
   const doc = wrapper.ownerDocument;
   const win = doc.defaultView;
@@ -69,6 +71,13 @@ export function createSourcePopover(
     icon: Node;
     activation?: "hover" | "click";
     populate: (popover: HTMLElement, close: () => void) => void;
+    /** Extra classes on the chip button. */
+    chipClassName?: string;
+    /**
+     * A click on the chip; return true when it was handled (the card then
+     * closes instead of pinning open).
+     */
+    onChipClick?: (event: MouseEvent) => boolean;
   },
 ): HTMLElement {
   const wrapper = doc.createElement("span");
@@ -81,7 +90,9 @@ export function createSourcePopover(
 
   const chip = doc.createElement("button");
   chip.type = "button";
-  chip.className = "llm-web-source-chip";
+  chip.className = options.chipClassName
+    ? `llm-web-source-chip ${options.chipClassName}`
+    : "llm-web-source-chip";
   chip.setAttribute("aria-label", options.label);
   chip.setAttribute("aria-haspopup", "dialog");
   chip.setAttribute("aria-expanded", "false");
@@ -123,8 +134,21 @@ export function createSourcePopover(
     }, 120);
   };
 
+  // The card's content is built when it first opens: an answer can carry
+  // many marks, and most are never opened.
+  let populated = false;
+  const populate = () => {
+    if (populated) return;
+    populated = true;
+    options.populate(popover, () => {
+      pinned = false;
+      close();
+    });
+  };
+
   const open = () => {
     clearCloseTimer();
+    populate();
     if (!popover.isConnected) {
       (doc.body || doc.documentElement).appendChild(popover);
     }
@@ -154,6 +178,7 @@ export function createSourcePopover(
     };
     const scrollHost = wrapper.closest(".llm-messages");
     doc.addEventListener("mousedown", onOutsideMouseDown, true);
+    doc.addEventListener("keydown", handleEscape, true);
     scrollHost?.addEventListener("scroll", reposition, { passive: true });
     doc.defaultView?.addEventListener("resize", reposition);
     const MutationObserverCtor = doc.defaultView?.MutationObserver;
@@ -171,16 +196,12 @@ export function createSourcePopover(
     });
     removeOpenListeners = () => {
       doc.removeEventListener("mousedown", onOutsideMouseDown, true);
+      doc.removeEventListener("keydown", handleEscape, true);
       scrollHost?.removeEventListener("scroll", reposition);
       doc.defaultView?.removeEventListener("resize", reposition);
       connectionObserver?.disconnect();
     };
   };
-
-  options.populate(popover, () => {
-    pinned = false;
-    close();
-  });
 
   const handleFocusOut = () => {
     doc.defaultView?.setTimeout(() => {
@@ -190,10 +211,13 @@ export function createSourcePopover(
     }, 0);
   };
   const handleEscape = (event: KeyboardEvent) => {
-    if (event.key !== "Escape") return;
+    if (event.key !== "Escape" || event.defaultPrevented) return;
+    if (!isOnScreen(popover)) return;
     event.preventDefault();
+    event.stopPropagation();
     pinned = false;
-    chip.focus();
+    // A card opened by the pointer leaves the keyboard where it was.
+    if (focusIsInside()) chip.focus();
     close();
   };
   wrapper.addEventListener("mouseenter", () => {
@@ -218,8 +242,6 @@ export function createSourcePopover(
   }
   wrapper.addEventListener("focusout", handleFocusOut);
   popover.addEventListener("focusout", handleFocusOut);
-  wrapper.addEventListener("keydown", handleEscape);
-  popover.addEventListener("keydown", handleEscape);
   chip.addEventListener("keydown", (event: KeyboardEvent) => {
     if (event.key !== "ArrowDown") return;
     event.preventDefault();
@@ -233,12 +255,19 @@ export function createSourcePopover(
   chip.addEventListener("click", (event) => {
     event.preventDefault();
     event.stopPropagation();
+    if (options.onChipClick?.(event)) {
+      pinned = false;
+      close();
+      return;
+    }
     pinned = !pinned;
     wrapper.classList.toggle("expanded", pinned);
     if (!pinned) {
       close();
       return;
     }
+    // Clicking a button on macOS does not necessarily give it keyboard focus.
+    if (options.activation === "click") chip.focus({ preventScroll: true });
     open();
   });
 

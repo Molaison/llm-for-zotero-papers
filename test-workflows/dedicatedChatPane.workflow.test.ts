@@ -1,4 +1,4 @@
-import { AssertionError, assert } from "chai";
+import { assert } from "chai";
 import type { WorkflowTestApi } from "../src/modules/contextPanel/workflowTestTypes";
 import { getReaderContextPanelForTab } from "../src/modules/contextPanel/readerPopupPanelRouting";
 
@@ -11,15 +11,7 @@ describe("workflow: dedicated native chat pane", function () {
   >[];
   const readers: any[] = [];
   const layoutPref = "extensions.zotero.llmforzotero.sidebarLayout";
-  // Gecko returns subpixel geometry; keep the precision already used by the
-  // sidebar's outer-edge assertions without hiding a real 0.5px overflow.
-  const GEOMETRY_PRECISION = 0.05;
   let originalLayout: unknown;
-
-  type NativeCollapsibleSection = HTMLElement & {
-    collapsible: boolean;
-    open: boolean;
-  };
 
   async function until(check: () => boolean, message: string) {
     const deadline = Date.now() + 10000;
@@ -86,161 +78,15 @@ describe("workflow: dedicated native chat pane", function () {
     return details;
   }
 
-  async function waitForSidebarLayout(layout: "independent" | "stacked") {
-    await until(() => {
-      return (
-        win.document.documentElement.getAttribute("data-llm-sidebar-layout") ===
-        layout
-      );
-    }, `${layout} layout applies`);
-  }
-
-  async function waitForNativeLayoutFrame() {
-    await new Promise<void>((resolve) => {
-      win.requestAnimationFrame(() => resolve());
-    });
-  }
-
-  async function waitForMountedChat(
-    layout: "independent" | "stacked",
-  ): Promise<Element> {
-    await waitForSidebarLayout(layout);
-    const expectedView = layout === "stacked" ? "stacked" : "chat";
-    await until(() => {
-      const details = activeDetails();
-      const panel = details?.querySelector(
-        ".llm-dedicated-chat-pane #llm-main",
-      ) as HTMLElement | null;
-      const composer = panel?.querySelector(":scope > .llm-input-section");
-      return Boolean(
-        win.document.documentElement.getAttribute("data-llm-pane-view") ===
-          expectedView &&
-        details?.isConnected &&
-        !details.sidenav._collapsed &&
-        panel?.isConnected &&
-        composer?.isConnected &&
-        panel.getBoundingClientRect().height > 0 &&
-        composer.getBoundingClientRect().width > 0,
-      );
-    }, `${layout} chat and composer are mounted`);
-    await waitForNativeLayoutFrame();
-    const details = activeDetails();
-    assert.isOk(details, `${layout} sidebar host is mounted`);
-    return details;
-  }
-
-  function elementGeometry(node: Element | null) {
-    if (!node) return null;
-    const rect = node.getBoundingClientRect();
-    return {
-      connected: node.isConnected,
-      left: rect.left,
-      top: rect.top,
-      width: rect.width,
-      height: rect.height,
-    };
-  }
-
-  function collapsibleSectionDiagnostics(
-    section: NativeCollapsibleSection | null,
-  ) {
-    return {
-      geometry: elementGeometry(section),
-      collapsible: section?.collapsible ?? null,
-      open: section?.open ?? null,
-      openHeight:
-        section?.style.getPropertyValue("--open-height").trim() || null,
-      children: section
-        ? Array.from(section.children).map((child) => ({
-            tag: child.tagName.toLowerCase(),
-            id: child.id,
-            className: child.getAttribute("class"),
-            geometry: elementGeometry(child),
-          }))
-        : [],
-    };
-  }
-
-  function stackedSectionDiagnostics(
-    previous: {
-      outer: HTMLElement;
-      collapsible: NativeCollapsibleSection | null;
-    },
-    currentOuter: HTMLElement | null,
-    currentCollapsible: NativeCollapsibleSection | null,
-  ) {
-    return {
-      outer: {
-        sameElement: previous.outer === currentOuter,
-        previous: elementGeometry(previous.outer),
-        current: elementGeometry(currentOuter),
-      },
-      collapsible: {
-        sameElement: previous.collapsible === currentCollapsible,
-        previous: elementGeometry(previous.collapsible),
-        current: collapsibleSectionDiagnostics(currentCollapsible),
-      },
-    };
-  }
-
-  async function ensureStackedSectionOpen(details: Element) {
-    const initial = details.querySelector(
-      ".llm-dedicated-chat-pane > collapsible-section",
-    ) as NativeCollapsibleSection | null;
-    assert.isOk(initial, "stacked collapsible section is mounted");
-    assert.isTrue(initial!.collapsible, "stacked section is collapsible");
-    if (!initial!.open) {
-      const head = initial!.querySelector(":scope > .head") as HTMLElement;
-      assert.isOk(head, "stacked section head is visible");
-      head.dispatchEvent(
-        new win.MouseEvent("click", { bubbles: true, detail: 1, button: 0 }),
-      );
-    }
-    let current: NativeCollapsibleSection | null = initial;
-    try {
-      // Zotero 9.0.6 collapsibleSection.js clears the measured --open-height
-      // to auto only after the body's transitionend event:
-      // https://raw.githubusercontent.com/zotero/zotero/9.0.6/chrome/content/zotero/elements/collapsibleSection.js
-      await until(() => {
-        current = details.querySelector(
-          ".llm-dedicated-chat-pane > collapsible-section",
-        ) as NativeCollapsibleSection | null;
-        const panel = current?.querySelector("#llm-main") as HTMLElement | null;
-        return Boolean(
-          current?.isConnected &&
-          current.open &&
-          current.style.getPropertyValue("--open-height").trim() === "auto" &&
-          panel?.isConnected &&
-          panel.getBoundingClientRect().height > 0,
-        );
-      }, "stacked section finishes its native open transition");
-    } catch (error) {
-      const original =
-        error instanceof Error
-          ? `${error.name}: ${error.message}\n${error.stack || ""}`
-          : String(error);
-      const diagnostics = collapsibleSectionDiagnostics(current);
-      throw new AssertionError(
-        `${original}; stacked section transition state=${JSON.stringify(diagnostics)}`,
-        { cause: error, diagnostics },
-      );
-    }
-    await waitForNativeLayoutFrame();
-    assert.isOk(current, "stacked collapsible section remains mounted");
-    return { initial, current: current! };
-  }
-
   /**
-   * Both layouts keep the header info and actions in one nav row. Independent
-   * shows the toggle controls and hides the chip; Stacked does the reverse.
-   * The responsive grid puts actions below info only when it marks the nav
-   * wrapped; otherwise both cells remain side by side.
+   * Independent: the toggle row, then the actions row. Stacked: one row, with
+   * the mode chip in the actions row and no toggle row. Neither has a docked
+   * title row or a divider under the header.
    */
-  async function assertHeaderRows(
+  function assertHeaderRows(
     details: Element,
     layout: "independent" | "stacked",
   ) {
-    await waitForNativeLayoutFrame();
     const section = details.querySelector(".llm-dedicated-chat-pane")!;
     assert.isNull(
       section.querySelector(".llm-docked-title-row"),
@@ -249,18 +95,14 @@ describe("workflow: dedicated native chat pane", function () {
     const toggleRow = section.querySelector(".llm-header-toggle-row")!;
     const navRow = section.querySelector(".llm-header-nav-row")!;
     const chip = section.querySelector("#llm-mode-capsule")!;
-    const headerInfo = navRow.querySelector(
-      ":scope > .llm-header-info",
-    ) as HTMLElement;
-    const headerActions = navRow.querySelector(
-      ":scope > .llm-header-actions",
-    ) as HTMLElement;
-    assert.isOk(headerInfo, "header info is in the nav row");
-    assert.isOk(headerActions, "header actions are in the nav row");
-    assert.isTrue(navRow.contains(toggleRow), "toggle row is in the nav row");
-    assert.isTrue(navRow.contains(chip), "mode chip is in the nav row");
+    const firstRow = layout === "independent" ? toggleRow : navRow;
     if (layout === "independent") {
       assert.isAbove(toggleRow.getBoundingClientRect().height, 0);
+      assert.isAtMost(
+        toggleRow.getBoundingClientRect().bottom,
+        navRow.getBoundingClientRect().top + 0.5,
+        `the toggle row sits above the actions row (${layout})`,
+      );
       assert.equal(
         chip.getBoundingClientRect().width,
         0,
@@ -279,76 +121,35 @@ describe("workflow: dedicated native chat pane", function () {
       );
       assert.isTrue(navRow.contains(chip), `the chip is in the one row`);
     }
-
-    const navRect = navRow.getBoundingClientRect();
-    const infoRect = headerInfo.getBoundingClientRect();
-    const actionsRect = headerActions.getBoundingClientRect();
-    const modeControl =
-      layout === "independent" ? toggleRow : (chip as HTMLElement);
-    const modeRect = modeControl.getBoundingClientRect();
-    for (const [name, rect] of [
-      ["mode controls", modeRect],
-      ["header info", infoRect],
-      ["header actions", actionsRect],
-    ] as const) {
-      assert.isAtLeast(
-        rect.left,
-        navRect.left - GEOMETRY_PRECISION,
-        `${name} stay in nav row`,
-      );
-      assert.isAtMost(
-        rect.right,
-        navRect.right + GEOMETRY_PRECISION,
-        `${name} stay in nav row`,
-      );
-      assert.isAtLeast(
-        rect.top,
-        navRect.top - GEOMETRY_PRECISION,
-        `${name} stay in nav row`,
-      );
-      assert.isAtMost(
-        rect.bottom,
-        navRect.bottom + GEOMETRY_PRECISION,
-        `${name} stay in nav row`,
-      );
-    }
-    if (navRow.classList.contains("llm-header-nav-wrapped")) {
-      assert.isAtLeast(
-        actionsRect.top,
-        infoRect.bottom - GEOMETRY_PRECISION,
-        `wrapped ${layout} actions follow the info row`,
-      );
-    } else {
-      assert.isAtMost(
-        infoRect.right,
-        actionsRect.left + GEOMETRY_PRECISION,
-        `unwrapped ${layout} info and actions do not overlap`,
-      );
-    }
-
-    const navStyle = win.getComputedStyle(navRow);
     assert.equal(
-      navStyle.borderBottomStyle,
-      "solid",
-      `the nav row closes with the design divider (${layout})`,
+      win.getComputedStyle(navRow).borderBottomStyle,
+      "none",
+      `no divider under the actions row (${layout})`,
     );
-    const dividerWidth = parseFloat(navStyle.borderBottomWidth);
-    assert.isTrue(Number.isFinite(dividerWidth) && dividerWidth > 0);
-    assert.notEqual(navStyle.borderBottomColor, "transparent");
-    assert.notEqual(navStyle.borderBottomColor, "rgba(0, 0, 0, 0)");
-
-    const panel = section.querySelector(".llm-panel") as HTMLElement;
-    const header = section.querySelector(".llm-header") as HTMLElement;
-    const headerPaddingTop = parseFloat(
-      win.getComputedStyle(header).paddingTop,
-    );
-    assert.equal(headerPaddingTop, 0, "header has no invented top padding");
-    assert.closeTo(
-      navRect.top - panel.getBoundingClientRect().top,
-      headerPaddingTop,
-      GEOMETRY_PRECISION,
-      `the nav row is the first header content (${layout})`,
-    );
+    // The first row opens the header, a few pixels under the panel's top.
+    const panelTop = section
+      .querySelector(".llm-panel")!
+      .getBoundingClientRect().top;
+    const gap = firstRow.getBoundingClientRect().top - panelTop;
+    assert.isAtLeast(gap, 0, `first row starts inside the panel (${layout})`);
+    assert.isAtMost(gap, 12, `first row leads the header (${layout})`);
+    // The trailing actions keep the leading icons' step, with no overlap.
+    const lefts = (selector: string) =>
+      (Array.from(section.querySelectorAll(selector)) as HTMLElement[])
+        .map((node) => node.getBoundingClientRect())
+        .filter((rect) => rect.width > 0)
+        .map((rect) => rect.left);
+    const leading = lefts(".llm-history-bar > button");
+    const trailing = lefts(".llm-header-actions > .llm-btn-icon");
+    assert.isAtLeast(trailing.length, 2, `trailing actions show (${layout})`);
+    const step = leading[1] - leading[0];
+    for (let index = 1; index < trailing.length; index++)
+      assert.closeTo(
+        trailing[index] - trailing[index - 1],
+        step,
+        0.5,
+        `trailing action ${index} keeps the leading step (${layout})`,
+      );
   }
 
   /**
@@ -378,264 +179,43 @@ describe("workflow: dedicated native chat pane", function () {
     ).click();
   }
 
-  function assertComposerGeometry(
-    details: Element,
-    layout: "independent" | "stacked",
-  ) {
-    assert.equal(
-      win.document.documentElement.getAttribute("data-llm-sidebar-layout"),
-      layout,
-      `measure the ${layout} layout`,
-    );
-    const panel = details.querySelector(".llm-dedicated-chat-pane .llm-panel")!;
-    const panelRect = panel.getBoundingClientRect();
-    const composer = panel.querySelector(
-      ":scope > .llm-input-section",
-    ) as HTMLElement;
-    const composerRect = composer.getBoundingClientRect();
-    assert.isAbove(composerRect.width, 0, "composer is visible");
-    assert.closeTo(
-      composerRect.left - panelRect.left,
+  function assertSidebarGaps(details: Element) {
+    const panel = details.querySelector(".llm-panel")!;
+    const chip = panel.querySelector(".llm-shortcuts .llm-shortcut-btn")!;
+    assert.isAbove(
+      chip.getBoundingClientRect().width,
       0,
-      GEOMETRY_PRECISION,
-      "composer left edge is flush with the panel",
+      "shortcut is visible",
+    );
+    // 12px: the row of chips and the composer keep clear of the chat's scrollbar strip
+    // at the right edge, and keep the same gap on the left (#582).
+    assert.closeTo(
+      chip.closest(".llm-shortcuts")!.getBoundingClientRect().left -
+        panel.getBoundingClientRect().left,
+      12,
+      0.05,
+      "shortcut row's outer edge is 12px from the Independent sidebar boundary",
+    );
+    const composer = panel.querySelector(":scope > .llm-input-section")!;
+    assert.isAbove(
+      composer.getBoundingClientRect().width,
+      0,
+      "composer is visible",
     );
     assert.closeTo(
-      panelRect.right - composerRect.right,
-      0,
-      GEOMETRY_PRECISION,
-      "composer right edge is flush with the panel",
+      composer.getBoundingClientRect().left -
+        panel.getBoundingClientRect().left,
+      12,
+      0.05,
+      "composer outer edge aligns with the shortcuts at 12px",
     );
-    const style = win.getComputedStyle(composer);
-    const expectedInlinePadding = panelRect.width <= 500 ? 10 : 14;
-    assert.equal(style.paddingTop, "0px", "composer has no top padding");
-    assert.equal(
-      style.paddingBottom,
-      "14px",
-      "composer keeps its bottom breathing room",
+    assert.closeTo(
+      panel.getBoundingClientRect().right -
+        composer.getBoundingClientRect().right,
+      12,
+      0.05,
+      "composer right edge is 12px from the Independent sidebar boundary",
     );
-    assert.equal(
-      style.paddingLeft,
-      `${expectedInlinePadding}px`,
-      "composer left padding follows the active container width",
-    );
-    assert.equal(
-      style.paddingRight,
-      `${expectedInlinePadding}px`,
-      "composer right padding follows the active container width",
-    );
-    const contentLeft = composerRect.left + parseFloat(style.paddingLeft);
-    const contentRight = composerRect.right - parseFloat(style.paddingRight);
-    const contentTop = composerRect.top + parseFloat(style.paddingTop);
-    const contentBottom = composerRect.bottom - parseFloat(style.paddingBottom);
-    for (const [name, node] of [
-      ["compose area", composer.querySelector(":scope > .llm-compose-area")],
-      ["input", composer.querySelector("#llm-input")],
-      ["Send", composer.querySelector("#llm-send")],
-    ] as const) {
-      const rect = node!.getBoundingClientRect();
-      assert.isAbove(rect.width, 0, `${name} is visible`);
-      assert.isAbove(rect.height, 0, `${name} has height`);
-      assert.isAtLeast(
-        rect.left,
-        contentLeft - GEOMETRY_PRECISION,
-        `${name} starts inside padding`,
-      );
-      assert.isAtMost(
-        rect.right,
-        contentRight + GEOMETRY_PRECISION,
-        `${name} ends inside padding`,
-      );
-      assert.isAtLeast(
-        rect.top,
-        contentTop - GEOMETRY_PRECISION,
-        `${name} starts below top padding`,
-      );
-      assert.isAtMost(
-        rect.bottom,
-        contentBottom + GEOMETRY_PRECISION,
-        `${name} ends above bottom padding`,
-      );
-    }
-  }
-
-  async function assertQuickQuestions(details: Element) {
-    const panel = details.querySelector(".llm-dedicated-chat-pane .llm-panel")!;
-    const tools = panel.querySelector(
-      ".llm-conversation-tools",
-    ) as HTMLDetailsElement;
-    const more = tools.querySelector(":scope > summary") as HTMLElement;
-    const toolsBody = tools.querySelector(
-      ".llm-conversation-tools-body",
-    ) as HTMLElement;
-    const disclosure = tools.querySelector(
-      "#llm-shortcuts-disclosure",
-    ) as HTMLDetailsElement;
-    const quickQuestions = disclosure.querySelector(
-      ":scope > summary",
-    ) as HTMLElement;
-    const shortcuts = disclosure.querySelector("#llm-shortcuts") as HTMLElement;
-    const original = { tools: tools.open, disclosure: disclosure.open };
-    try {
-      assert.isFalse(tools.open, "More starts closed");
-      assert.isFalse(disclosure.open, "Quick questions starts closed");
-      assert.isAbove(more.getBoundingClientRect().width, 0, "More is visible");
-      assert.isAbove(more.getBoundingClientRect().height, 0, "More has height");
-
-      more.click();
-      await until(
-        () =>
-          tools.open &&
-          toolsBody.getBoundingClientRect().width > 0 &&
-          toolsBody.getBoundingClientRect().height > 0,
-        "More opens",
-      );
-      quickQuestions.click();
-      await until(() => {
-        const buttons = Array.from(
-          shortcuts.querySelectorAll(":scope > .llm-shortcut-btn"),
-        ) as HTMLElement[];
-        return (
-          disclosure.open &&
-          shortcuts.isConnected &&
-          buttons.length > 0 &&
-          buttons.every((button) => {
-            const rect = button.getBoundingClientRect();
-            return rect.width > 0 && rect.height > 0;
-          })
-        );
-      }, "Quick questions opens with visible prompt buttons");
-
-      const buttons = Array.from(
-        shortcuts.querySelectorAll(":scope > .llm-shortcut-btn"),
-      ) as HTMLElement[];
-      const toolsRect = toolsBody.getBoundingClientRect();
-      const disclosureRect = disclosure.getBoundingClientRect();
-      const shortcutsRect = shortcuts.getBoundingClientRect();
-      assert.isAtMost(
-        toolsBody.scrollWidth,
-        toolsBody.clientWidth,
-        "More does not overflow horizontally",
-      );
-      assert.isAtMost(
-        disclosure.scrollWidth,
-        disclosure.clientWidth,
-        "Quick questions does not overflow its disclosure",
-      );
-      assert.isAtMost(
-        shortcuts.scrollWidth,
-        shortcuts.clientWidth,
-        "prompt rows do not overflow horizontally",
-      );
-      for (const [index, button] of buttons.entries()) {
-        const rect = button.getBoundingClientRect();
-        assert.isAtLeast(
-          rect.left,
-          disclosureRect.left - GEOMETRY_PRECISION,
-          `prompt ${index} starts inside Quick questions`,
-        );
-        assert.isAtMost(
-          rect.right,
-          disclosureRect.right + GEOMETRY_PRECISION,
-          `prompt ${index} ends inside Quick questions`,
-        );
-        assert.isAtLeast(
-          rect.left,
-          shortcutsRect.left - GEOMETRY_PRECISION,
-          `prompt ${index} starts inside the prompt row`,
-        );
-        assert.isAtMost(
-          rect.right,
-          shortcutsRect.right + GEOMETRY_PRECISION,
-          `prompt ${index} ends inside the prompt row`,
-        );
-        assert.isAtLeast(
-          rect.left,
-          toolsRect.left - GEOMETRY_PRECISION,
-          `prompt ${index} stays inside More`,
-        );
-        assert.isAtMost(
-          rect.right,
-          toolsRect.right + GEOMETRY_PRECISION,
-          `prompt ${index} stays inside More`,
-        );
-      }
-    } finally {
-      tools.open = original.tools;
-      disclosure.open = original.disclosure;
-    }
-  }
-
-  async function assertAdvancedMoreActions(details: Element) {
-    const panel = details.querySelector(".llm-dedicated-chat-pane .llm-panel")!;
-    const tools = panel.querySelector(
-      ".llm-conversation-tools",
-    ) as HTMLDetailsElement;
-    const more = tools.querySelector(":scope > summary") as HTMLElement;
-    const toolsBody = tools.querySelector(
-      ".llm-conversation-tools-body",
-    ) as HTMLElement;
-    const original = tools.open;
-    try {
-      assert.isFalse(tools.open, "More starts closed before advanced actions");
-      more.click();
-      await until(() => {
-        const actions = [
-          "llm-popout",
-          "llm-settings",
-          "llm-export",
-          "llm-clear",
-        ]
-          .map((id) => tools.querySelector<HTMLElement>(`#${id}`))
-          .filter((node): node is HTMLElement => Boolean(node));
-        return Boolean(
-          tools.open &&
-          toolsBody.getBoundingClientRect().width > 0 &&
-          actions.length === 4 &&
-          actions.every((action) => {
-            const rect = action.getBoundingClientRect();
-            return rect.width > 0 && rect.height > 0;
-          }),
-        );
-      }, "More exposes its advanced actions");
-      assert.isAtMost(
-        toolsBody.scrollWidth,
-        toolsBody.clientWidth,
-        "More advanced actions do not overflow horizontally",
-      );
-      const bounds = toolsBody.getBoundingClientRect();
-      for (const id of [
-        "llm-popout",
-        "llm-settings",
-        "llm-export",
-        "llm-clear",
-      ]) {
-        const action = tools.querySelector(`#${id}`)!;
-        const rect = action.getBoundingClientRect();
-        assert.isAtLeast(
-          rect.left,
-          bounds.left - GEOMETRY_PRECISION,
-          `${id} stays inside More`,
-        );
-        assert.isAtMost(
-          rect.right,
-          bounds.right + GEOMETRY_PRECISION,
-          `${id} stays inside More`,
-        );
-        assert.isAtLeast(
-          rect.top,
-          bounds.top - GEOMETRY_PRECISION,
-          `${id} stays inside More`,
-        );
-        assert.isAtMost(
-          rect.bottom,
-          bounds.bottom + GEOMETRY_PRECISION,
-          `${id} stays inside More`,
-        );
-      }
-    } finally {
-      tools.open = original;
-    }
   }
 
   async function captureWindow(target: any, filename: string) {
@@ -696,16 +276,17 @@ describe("workflow: dedicated native chat pane", function () {
     ) as any;
   }
 
-  it("keeps More > Quick questions controls and composer geometry across sidebar layouts", async function () {
-    Zotero.Prefs.set(layoutPref, "independent", true);
-    await waitForSidebarLayout("independent");
-    await openChatPane();
-    let details = await waitForMountedChat("independent");
-    await assertQuickQuestions(details);
-    await assertHeaderRows(details, "independent");
-    assertComposerGeometry(details, "independent");
+  it("aligns shortcuts and the composer at a 12px gap after switching sidebar layouts", async function () {
+    const details = await openChatPane();
+    assertSidebarGaps(details);
+    assertHeaderRows(details, "independent");
     Zotero.Prefs.set(layoutPref, "stacked", true);
-    details = await waitForMountedChat("stacked");
+    await until(
+      () =>
+        win.document.documentElement.getAttribute("data-llm-pane-view") ===
+        "stacked",
+      "Stacked layout applies",
+    );
     await until(
       () =>
         ((
@@ -715,14 +296,10 @@ describe("workflow: dedicated native chat pane", function () {
         )?.getBoundingClientRect().width ?? 0) > 0,
       "stacked chat header is laid out",
     );
-    await assertHeaderRows(details, "stacked");
-    assertComposerGeometry(details, "stacked");
+    assertHeaderRows(details, "stacked");
     Zotero.Prefs.set(layoutPref, "independent", true);
-    await waitForSidebarLayout("independent");
     await openChatPane();
-    details = await waitForMountedChat("independent");
-    await assertHeaderRows(details, "independent");
-    assertComposerGeometry(details, "independent");
+    assertSidebarGaps(details);
   });
 
   it("greys out the library rail with no selection and blocks activation", async function () {
@@ -762,253 +339,174 @@ describe("workflow: dedicated native chat pane", function () {
 
   for (const layout of ["independent", "stacked"] as const) {
     it(`drops multiple papers into a fresh sidebar Library chat in ${layout} layout`, async function () {
-      let previousKey: string | undefined;
-      try {
-        Zotero.Prefs.set(layoutPref, layout, true);
-        await until(
-          () =>
-            win.document.documentElement.getAttribute(
-              "data-llm-sidebar-layout",
-            ) === layout,
-          "requested layout applies",
+      Zotero.Prefs.set(layoutPref, layout, true);
+      await until(
+        () =>
+          win.document.documentElement.getAttribute(
+            "data-llm-sidebar-layout",
+          ) === layout,
+        "requested layout applies",
+      );
+      await win.ZoteroPane.selectItem(fixtures[0].parentItemId);
+      await openChatPane();
+      const details = win.document.getElementById("zotero-item-details");
+      const section = details.querySelector(".llm-dedicated-chat-pane");
+      const panel = () => section.querySelector("#llm-main");
+      const previousKey = panel().dataset.itemId;
+      const input = panel().querySelector("#llm-input");
+      input.value = "Preserve the previous draft";
+      input.dispatchEvent(new win.Event("input", { bubbles: true }));
+      await win.ZoteroPane.selectItems(fixtures.map((f) => f.parentItemId));
+      await until(
+        () => !libraryIcon().hasAttribute("disabled"),
+        "multiple selection enables rail",
+      );
+      await openChatPane();
+      const transfer = new win.DataTransfer();
+      transfer.setData(
+        "zotero/item",
+        fixtures.map((f) => f.parentItemId).join(","),
+      );
+      // Cover both the body shown in the request and the existing composer target.
+      const dropInput = panel().querySelector("#llm-input");
+      if (dropInput.disabled) {
+        assert.equal(
+          win.getComputedStyle(dropInput).pointerEvents,
+          "none",
+          "disabled textarea lets native drops reach the composer surface",
         );
-        await win.ZoteroPane.selectItem(fixtures[0].parentItemId);
-        await openChatPane();
-        const details = win.document.getElementById(
-          "zotero-item-details",
-        ) as HTMLElement;
-        const section = details.querySelector(
-          ".llm-dedicated-chat-pane",
-        ) as HTMLElement;
-        const panel = () =>
-          section.querySelector("#llm-main") as HTMLElement | null;
-        const requirePanel = (): HTMLElement => {
-          const current = panel();
-          assert.isOk(current, "the dedicated chat panel remains mounted");
-          return current!;
-        };
-        const fixtureParentItemId = fixtures[0].parentItemId;
-        const fixturePdfAttachmentId = fixtures[0].pdfAttachmentId;
-        const initialPanel = panel();
-        if (initialPanel?.dataset.conversationKind === "global")
-          pickMode(initialPanel, "paper");
-        await until(() => {
-          const current = panel();
-          if (!current) return false;
-          const basePaperItemId = Number(current.dataset.basePaperItemId || 0);
-          const rawContextItemId = Number(
-            current.dataset.rawContextItemId || 0,
-          );
-          const handlersInitialized = Number(
-            current.dataset.handlersInitialized || 0,
-          );
-          return (
-            current.dataset.conversationKind === "paper" &&
-            basePaperItemId === fixtureParentItemId &&
-            [fixtureParentItemId, fixturePdfAttachmentId].includes(
-              rawContextItemId,
-            ) &&
-            handlersInitialized > 0 &&
-            current.dataset.handlersInitialized ===
-              current.dataset.handlersAttached
-          );
-        }, `fresh paper panel for fixture ${fixtureParentItemId}/${fixturePdfAttachmentId}`);
-        previousKey = requirePanel().dataset.itemId;
-        const input =
-          requirePanel().querySelector<HTMLTextAreaElement>("#llm-input")!;
-        input.value = "Preserve the previous draft";
-        input.dispatchEvent(new win.Event("input", { bubbles: true }));
-        await win.ZoteroPane.selectItems(fixtures.map((f) => f.parentItemId));
-        await until(
-          () => !libraryIcon().hasAttribute("disabled"),
-          "multiple selection enables rail",
-        );
-        await openChatPane();
-        const transfer = new win.DataTransfer();
-        transfer.setData(
-          "zotero/item",
-          fixtures.map((f) => f.parentItemId).join(","),
-        );
-        // Cover both the body shown in the request and the existing composer target.
-        const dropInput =
-          requirePanel().querySelector<HTMLTextAreaElement>("#llm-input")!;
-        if (dropInput.disabled) {
-          assert.equal(
-            win.getComputedStyle(dropInput).pointerEvents,
-            "none",
-            "disabled textarea lets native drops reach the composer surface",
-          );
-        }
-        const inputRect = dropInput.getBoundingClientRect();
-        const dropTarget =
-          layout === "independent"
-            ? section
-            : win.document.elementFromPoint(
-                inputRect.left + inputRect.width / 2,
-                inputRect.top + inputRect.height / 2,
-              );
-        for (const type of ["dragenter", "dragover"]) {
-          dropTarget.dispatchEvent(
-            new win.DragEvent(type, {
-              bubbles: true,
-              cancelable: true,
-              dataTransfer: transfer,
-            }),
-          );
-        }
-        assert.isOk(requirePanel().querySelector(".llm-input-drop-active"));
+      }
+      const inputRect = dropInput.getBoundingClientRect();
+      const dropTarget =
+        layout === "independent"
+          ? section
+          : win.document.elementFromPoint(
+              inputRect.left + inputRect.width / 2,
+              inputRect.top + inputRect.height / 2,
+            );
+      for (const type of ["dragenter", "dragover"]) {
         dropTarget.dispatchEvent(
-          new win.DragEvent("drop", {
+          new win.DragEvent(type, {
             bubbles: true,
             cancelable: true,
             dataTransfer: transfer,
           }),
         );
-        await until(() => {
-          const current = panel();
-          return Boolean(
-            current &&
-            current.dataset.conversationKind === "global" &&
-            current.querySelectorAll("[data-paper-context-item-id]").length ===
-              2,
-          );
-        }, "drop prepares a library chat and renders both context chips");
-        // The header shows the moment the library chat lands, before any
-        // history refresh: the mode control and the history bar never diverge.
-        for (const selector of [
-          ...(layout === "independent"
-            ? [".llm-header-toggle-row", "#llm-library-chat-tab"]
-            : ["#llm-mode-capsule", "#llm-mode-option-library"]),
-          "#llm-history-bar",
-          "#llm-history-new",
-        ]) {
-          const rect = requirePanel()
-            .querySelector(selector)!
-            .getBoundingClientRect();
-          assert.isAbove(rect.height, 0, `${selector} is visible (${layout})`);
-        }
-        assert.isTrue(
-          requirePanel()
-            .querySelector("#llm-library-chat-tab")!
-            .classList.contains("active"),
-          "Library chat is the active tab",
-        );
-        assert.equal(
-          requirePanel()
-            .querySelector("#llm-mode-option-library")!
-            .getAttribute("aria-pressed"),
-          "true",
-          "the chip shows Library chat",
-        );
-        await assertHeaderRows(details, layout);
-        await until(
-          () => Boolean(panel()?.querySelector(".llm-standalone-start-page")),
-          "the fresh Library chat shows the Library start page",
-        );
-        assert.isNull(
-          requirePanel().querySelector(".llm-start-page"),
-          `no Paper chat start page in a Library chat (${layout})`,
-        );
-        const key = requirePanel().dataset.itemId;
-        assert.isNull(
-          requirePanel().querySelector(".llm-input-drop-active"),
-          "drop feedback clears",
-        );
-        const persisted = await api.getWorkflowConversationPersistenceSnapshot(
-          "upstream",
-          Number(key),
-        );
-        assert.equal(
-          persisted.catalogRows,
-          1,
-          "new chat has a native catalog row",
-        );
-        assert.equal(persisted.messageRows, 0, "drop does not send a question");
-        assert.notEqual(key, previousKey, "drop creates its own conversation");
-        assert.sameMembers(
-          Array.from(
-            requirePanel().querySelectorAll("[data-paper-context-item-id]"),
-          ).map((chip: any) => Number(chip.dataset.paperContextItemId)),
-          fixtures.map((f) => f.pdfAttachmentId),
-        );
-        assert.equal(
-          requirePanel().querySelector<HTMLTextAreaElement>("#llm-input")!
-            .value,
-          "",
-        );
-        assert.isFalse(
-          requirePanel().querySelector<HTMLTextAreaElement>("#llm-input")!
-            .disabled,
-        );
-        assert.strictEqual(
-          win.document.activeElement,
-          requirePanel().querySelector<HTMLTextAreaElement>("#llm-input"),
-        );
-        await captureWindow(win, `multi-paper-sidebar-${layout}.png`);
-        win.ZoteroPane.itemsView.selection.clearSelection();
-        await until(
-          () => Boolean(libraryIcon()?.hasAttribute("disabled")),
-          "clearing selection disables rail",
-        );
-        await win.ZoteroPane.selectItem(fixtures[1].parentItemId);
-        await openChatPane();
-        await until(
-          () => panel()?.dataset.itemId === key,
-          "prepared library chat survives selection changes",
-        );
-        assert.lengthOf(
-          requirePanel().querySelectorAll("[data-paper-context-item-id]"),
-          2,
-        );
-        pickMode(requirePanel(), "paper");
-        await until(
-          () => panel()?.dataset.conversationKind === "paper",
-          "paper mode remains available",
-        );
-        await win.ZoteroPane.selectItem(fixtures[0].parentItemId);
-        await until(
-          () => panel()?.dataset.itemId === previousKey,
-          `return to the original paper chat; previousKey=${previousKey}; fixtures=${fixtures[0].parentItemId}/${fixtures[0].pdfAttachmentId}`,
-        );
-        assert.equal(
-          requirePanel().querySelector<HTMLTextAreaElement>("#llm-input")!
-            .value,
-          "Preserve the previous draft",
-        );
-        Zotero.Prefs.set(layoutPref, "independent", true);
-        await until(
-          () =>
-            win.document.documentElement.getAttribute(
-              "data-llm-sidebar-layout",
-            ) === "independent",
-          "independent layout is restored",
-        );
-      } catch (error) {
-        const mountedNodes = win.document.querySelectorAll(
-          "#llm-main",
-        ) as NodeListOf<HTMLElement>;
-        const mountedPanels = (Array.from(mountedNodes) as HTMLElement[]).map(
-          (node) => ({
-            ...node.dataset,
-            height: node.getBoundingClientRect().height,
-          }),
-        );
-        const original =
-          error instanceof Error
-            ? `${error.name}: ${error.message}\n${error.stack || ""}`
-            : String(error);
-        throw new AssertionError(
-          `${original}; layout=${layout}; previousKey=${previousKey ?? "<unset>"}; fixtures=${fixtures[0].parentItemId}/${fixtures[0].pdfAttachmentId}; selected=${win.Zotero_Tabs.selectedID}; view=${win.document.documentElement.getAttribute("data-llm-pane-view")}; collapsed=${activeDetails()?.sidenav?._collapsed}; mounted=${JSON.stringify(mountedPanels)}`,
-          {
-            cause: error,
-            previousKey,
-            layout,
-            fixtureParentItemId: fixtures[0].parentItemId,
-            fixturePdfAttachmentId: fixtures[0].pdfAttachmentId,
-            mountedPanels,
-          },
-        );
       }
+      assert.isOk(panel().querySelector(".llm-input-drop-active"));
+      dropTarget.dispatchEvent(
+        new win.DragEvent("drop", {
+          bubbles: true,
+          cancelable: true,
+          dataTransfer: transfer,
+        }),
+      );
+      await until(
+        () =>
+          panel().dataset.conversationKind === "global" &&
+          panel().querySelectorAll("[data-paper-context-item-id]").length === 2,
+        "drop prepares a library chat and renders both context chips",
+      );
+      // The header shows the moment the library chat lands, before any
+      // history refresh: the mode control and the history bar never diverge.
+      for (const selector of [
+        ...(layout === "independent"
+          ? [".llm-header-toggle-row", "#llm-library-chat-tab"]
+          : ["#llm-mode-capsule", "#llm-mode-option-library"]),
+        "#llm-history-bar",
+        "#llm-history-new",
+      ]) {
+        const rect = panel().querySelector(selector).getBoundingClientRect();
+        assert.isAbove(rect.height, 0, `${selector} is visible (${layout})`);
+      }
+      assert.isTrue(
+        panel()
+          .querySelector("#llm-library-chat-tab")
+          .classList.contains("active"),
+        "Library chat is the active tab",
+      );
+      assert.equal(
+        panel()
+          .querySelector("#llm-mode-option-library")
+          .getAttribute("aria-pressed"),
+        "true",
+        "the chip shows Library chat",
+      );
+      assertHeaderRows(details, layout);
+      await until(
+        () => Boolean(panel().querySelector(".llm-standalone-start-page")),
+        "the fresh Library chat shows the Library start page",
+      );
+      assert.isNull(
+        panel().querySelector(".llm-start-page"),
+        `no Paper chat start page in a Library chat (${layout})`,
+      );
+      const key = panel().dataset.itemId;
+      assert.isNull(
+        panel().querySelector(".llm-input-drop-active"),
+        "drop feedback clears",
+      );
+      const persisted = await api.getWorkflowConversationPersistenceSnapshot(
+        "upstream",
+        Number(key),
+      );
+      assert.equal(
+        persisted.catalogRows,
+        1,
+        "new chat has a native catalog row",
+      );
+      assert.equal(persisted.messageRows, 0, "drop does not send a question");
+      assert.notEqual(key, previousKey, "drop creates its own conversation");
+      assert.sameMembers(
+        Array.from(
+          panel().querySelectorAll("[data-paper-context-item-id]"),
+        ).map((chip: any) => Number(chip.dataset.paperContextItemId)),
+        fixtures.map((f) => f.pdfAttachmentId),
+      );
+      assert.equal(panel().querySelector("#llm-input").value, "");
+      assert.isFalse(panel().querySelector("#llm-input").disabled);
+      assert.strictEqual(
+        win.document.activeElement,
+        panel().querySelector("#llm-input"),
+      );
+      await captureWindow(win, `multi-paper-sidebar-${layout}.png`);
+      win.ZoteroPane.itemsView.selection.clearSelection();
+      await until(
+        () => Boolean(libraryIcon()?.hasAttribute("disabled")),
+        "clearing selection disables rail",
+      );
+      await win.ZoteroPane.selectItem(fixtures[1].parentItemId);
+      await openChatPane();
+      await until(
+        () => panel().dataset.itemId === key,
+        "prepared library chat survives selection changes",
+      );
+      assert.lengthOf(
+        panel().querySelectorAll("[data-paper-context-item-id]"),
+        2,
+      );
+      pickMode(panel(), "paper");
+      await until(
+        () => panel().dataset.conversationKind === "paper",
+        "paper mode remains available",
+      );
+      await win.ZoteroPane.selectItem(fixtures[0].parentItemId);
+      await until(
+        () => panel().dataset.itemId === previousKey,
+        "return to the original paper chat",
+      );
+      assert.equal(
+        panel().querySelector("#llm-input").value,
+        "Preserve the previous draft",
+      );
+      Zotero.Prefs.set(layoutPref, "independent", true);
+      await until(
+        () =>
+          win.document.documentElement.getAttribute(
+            "data-llm-sidebar-layout",
+          ) === "independent",
+        "independent layout is restored",
+      );
     });
   }
 
@@ -1113,19 +611,12 @@ describe("workflow: dedicated native chat pane", function () {
       "composer stays in the pane",
     );
     const root = section.querySelector("#llm-main");
-    await assertHeaderRows(details, "independent");
+    const toolbar = section.querySelector(".llm-header-top");
+    assertHeaderRows(details, "independent");
     const navRow = section.querySelector(".llm-header-nav-row");
-    const panel = section.querySelector(".llm-panel") as HTMLElement;
-    const headerRoot = section.querySelector(".llm-header") as HTMLElement;
-    const panelStyle = win.getComputedStyle(panel);
-    const headerStyle = win.getComputedStyle(headerRoot);
-    assert.equal(panelStyle.paddingLeft, "0px");
-    assert.equal(panelStyle.paddingRight, "0px");
-    assert.equal(headerStyle.paddingLeft, "0px");
-    assert.equal(headerStyle.paddingRight, "0px");
     assert.closeTo(
       navRow.getBoundingClientRect().width,
-      panel.getBoundingClientRect().width,
+      root.getBoundingClientRect().width,
       0.5,
       "the header divider spans the whole panel",
     );
@@ -1142,15 +633,18 @@ describe("workflow: dedicated native chat pane", function () {
       "llm-history-toggle",
       "llm-paper-chat-tab",
       "llm-library-chat-tab",
+      "llm-popout",
+      "llm-settings",
+      "llm-export",
+      "llm-clear",
     ]) {
-      const action = section.querySelector(`#${id}`)!;
+      const action = toolbar.querySelector(`#${id}`);
       assert.isAbove(
         action.getBoundingClientRect().width,
         0,
-        `${id} is visible in the pinned header`,
+        `${id} is visible in the classic toolbar`,
       );
     }
-    await assertAdvancedMoreActions(details);
     // With no docked close button, the plugin's rail icon closes the chat.
     const icon: any = Array.from(
       details.sidenav.querySelectorAll("[data-pane]"),
@@ -1270,12 +764,6 @@ describe("workflow: dedicated native chat pane", function () {
         "setting is in Customization",
       );
       await captureWindow(preferences, "sidebar-layout-customization.png");
-      const previousSection = {
-        outer: section as HTMLElement,
-        collapsible: section.querySelector(
-          ".llm-dedicated-chat-pane > collapsible-section",
-        ) as NativeCollapsibleSection | null,
-      };
       choose(select, "stacked");
       await until(
         () =>
@@ -1289,7 +777,7 @@ describe("workflow: dedicated native chat pane", function () {
         0,
         "native details return",
       );
-      await assertHeaderRows(details, "stacked");
+      assertHeaderRows(details, "stacked");
       assert.isTrue(
         section.querySelector("collapsible-section").collapsible,
         "stacked section is collapsible",
@@ -1303,22 +791,10 @@ describe("workflow: dedicated native chat pane", function () {
       preferences.close();
       await until(() => preferences.closed, "preferences close");
       await clickPane("llm-context-panel");
-      const { current: currentCollapsible } =
-        await ensureStackedSectionOpen(details);
-      const currentOuter = currentCollapsible.closest(
-        ".llm-dedicated-chat-pane",
-      ) as HTMLElement | null;
-      assert.isOk(currentOuter, "fresh stacked outer section is mounted");
       assert.isAbove(
-        currentOuter!.getBoundingClientRect().height,
+        section.getBoundingClientRect().height,
         100,
-        `stacked chat is visible after clicking its rail icon; state=${JSON.stringify(
-          stackedSectionDiagnostics(
-            previousSection,
-            currentOuter,
-            currentCollapsible,
-          ),
-        )}`,
+        "stacked chat is visible after clicking its rail icon",
       );
       await captureWindow(win, "stacked-sidebar.png");
       select = await openPreferences();
@@ -1330,7 +806,7 @@ describe("workflow: dedicated native chat pane", function () {
           "chat",
         "independent layout returns",
       );
-      await assertHeaderRows(details, "independent");
+      assertHeaderRows(details, "independent");
       assert.equal(
         details.querySelector("item-pane-header").getBoundingClientRect()
           .height,
@@ -1359,7 +835,7 @@ describe("workflow: dedicated native chat pane", function () {
       await reader._waitForReader();
     }
     await openChatPane();
-    await assertHeaderRows(activeDetails(), "independent");
+    assertHeaderRows(activeDetails(), "independent");
     const panel = () =>
       activeDetails().querySelector("#llm-main") as HTMLElement;
     await until(
@@ -1368,7 +844,7 @@ describe("workflow: dedicated native chat pane", function () {
         String(fixtures[1].parentItemId),
       `paper B context follows its tab; selected=${win.Zotero_Tabs.selectedID}, roots=${JSON.stringify(Array.from(win.document.querySelectorAll("#llm-main")).map((node: any) => ({ ...node.dataset })))}`,
     );
-    assertComposerGeometry(activeDetails(), "independent");
+    assertSidebarGaps(activeDetails());
     win.Zotero_Tabs.select(readers[0].tabID);
     await until(
       () =>
@@ -1417,7 +893,6 @@ describe("workflow: dedicated native chat pane", function () {
     try {
       Zotero.Prefs.set(key, "stacked", true);
       await clickPane("llm-context-panel");
-      await ensureStackedSectionOpen(activeDetails());
       const panel = () => activeDetails().querySelector("#llm-main");
       assert.equal(
         win.document.documentElement.getAttribute("data-llm-pane-view"),

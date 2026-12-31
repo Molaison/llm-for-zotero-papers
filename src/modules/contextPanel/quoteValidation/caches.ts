@@ -8,6 +8,7 @@
  * into one module instance, so one conversation's warm cache is every
  * panel's warm cache.
  */
+import { fnv1a32Raw } from "../../../utils/fnv1a";
 import {
   buildQuoteSourceIndex,
   finalizeAssistantQuoteCitations,
@@ -52,12 +53,7 @@ let quoteSourceIndexCacheHits = 0;
 let quoteSourceIndexBuilds = 0;
 
 function hashQuoteValidationText(value: string): string {
-  let hash = 0x811c9dc5;
-  for (let index = 0; index < value.length; index += 1) {
-    hash ^= value.charCodeAt(index);
-    hash = Math.imul(hash, 0x01000193) >>> 0;
-  }
-  return hash.toString(36);
+  return fnv1a32Raw(value).toString(36);
 }
 
 export function quoteValidationCacheKey(signature: string): string {
@@ -195,76 +191,4 @@ export function cacheQuoteValidationDecision(
     quoteValidationDecisionCache.delete(oldestKey);
     quoteValidationDecisionCacheBytes -= oldest?.estimatedBytes || 0;
   }
-}
-
-export function resetQuoteValidationDecisionCacheForTests(): void {
-  quoteValidationDecisionCache.clear();
-  quoteValidationDecisionCacheBytes = 0;
-  quoteValidationDecisionCacheHits = 0;
-  quoteValidationDecisionComputations = 0;
-  quoteSourceIndexCache.clear();
-  quoteSourceIndexCacheBytes = 0;
-  quoteSourceIndexCacheHits = 0;
-  quoteSourceIndexBuilds = 0;
-}
-
-export function getQuoteValidationDecisionCacheStatsForTests(): {
-  entries: number;
-  bytes: number;
-  hits: number;
-  computations: number;
-  sourceIndexEntries: number;
-  sourceIndexBytes: number;
-  sourceIndexHits: number;
-  sourceIndexBuilds: number;
-} {
-  return {
-    entries: quoteValidationDecisionCache.size,
-    bytes: quoteValidationDecisionCacheBytes,
-    hits: quoteValidationDecisionCacheHits,
-    computations: quoteValidationDecisionComputations,
-    sourceIndexEntries: quoteSourceIndexCache.size,
-    sourceIndexBytes: quoteSourceIndexCacheBytes,
-    sourceIndexHits: quoteSourceIndexCacheHits,
-    sourceIndexBuilds: quoteSourceIndexBuilds,
-  };
-}
-
-export function primeQuoteValidationDecisionCacheForTests(
-  validationSignature: string,
-  payloadChars = 1,
-): void {
-  cacheQuoteValidationDecision(
-    quoteValidationCacheKey(validationSignature),
-    validationSignature,
-    {
-      markdown: "x".repeat(Math.max(1, payloadChars)),
-      quoteCitations: [],
-    },
-  );
-}
-
-export function hasQuoteValidationDecisionForTests(
-  validationSignature: string,
-): boolean {
-  const cached = quoteValidationDecisionCache.get(
-    quoteValidationCacheKey(validationSignature),
-  );
-  return cached?.validationSignature === validationSignature;
-}
-
-export function primeQuoteSourceIndexCacheForTests(
-  evidenceSignature: string,
-  sourceTexts: QuoteSourceText[],
-): void {
-  getOrBuildCachedQuoteSourceIndex(evidenceSignature, sourceTexts);
-}
-
-export function hasQuoteSourceIndexForTests(
-  evidenceSignature: string,
-): boolean {
-  const cached = quoteSourceIndexCache.get(
-    quoteValidationCacheKey(evidenceSignature),
-  );
-  return cached?.evidenceSignature === evidenceSignature;
 }

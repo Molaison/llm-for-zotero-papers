@@ -1,7 +1,9 @@
 declare const Zotero: any;
 
-import { getNoteConversation } from "../../services/notes/conversationItem";
-
+import {
+  buildDefaultAntigravityGlobalConversationKey,
+  buildDefaultAntigravityPaperConversationKey,
+} from "../../antigravity/conversationKeys";
 import {
   buildDefaultClaudeGlobalConversationKey,
   buildDefaultClaudePaperConversationKey,
@@ -10,7 +12,10 @@ import {
   buildDefaultCodexGlobalConversationKey,
   buildDefaultCodexPaperConversationKey,
 } from "../../codexAppServer/constants";
-import { buildDefaultUpstreamGlobalConversationKey } from "../../shared/conversationKeySpace";
+import {
+  buildDefaultUpstreamGlobalConversationKey,
+  isEphemeralConversationKey,
+} from "../../shared/conversationKeySpace";
 import {
   getConversationKeyLedgerEntry,
   initConversationKeyLedgerStore,
@@ -23,54 +28,53 @@ import {
 import { resolveConversationStorageSystem } from "../../shared/conversationStorageRouting";
 import type { ConversationSystem } from "../../shared/types";
 import {
+  assertNeverConversationSystem,
+  type RuntimeConversationSystem,
+} from "../../core/conversations/conversationSystems";
+import {
   bindProvisionedConversationKey,
   getConversationKey,
 } from "./conversationIdentity";
 import {
-  activeGlobalConversationByLibrary,
-  activePaperConversationByPaper,
-} from "./state";
+  isRemembered,
+  rememberProvisioned,
+  type SelectionScope,
+} from "./conversationSelection";
 import {
-  buildPaperStateKey,
-  getLastUsedPaperConversationKey,
-  getLastUsedUpstreamGlobalConversationKey,
-  setLastUsedPaperConversationKey,
-  setLastUsedUpstreamGlobalConversationKey,
-} from "./prefHelpers";
-import {
-  activeClaudeGlobalConversationByLibrary,
-  activeClaudePaperConversationByPaper,
-  buildClaudeLibraryStateKey,
-  buildClaudePaperStateKey,
-} from "../../claudeCode/state";
-import {
-  getLastUsedClaudeGlobalConversationKey,
-  getLastUsedClaudePaperConversationKey,
-  setLastUsedClaudeGlobalConversationKey,
-  setLastUsedClaudePaperConversationKey,
-} from "../../claudeCode/prefs";
-import {
-  activeCodexGlobalConversationByLibrary,
-  activeCodexPaperConversationByPaper,
-  buildCodexLibraryStateKey,
-  buildCodexPaperStateKey,
-} from "../../codexAppServer/state";
-import {
-  getLastUsedCodexGlobalConversationKey,
-  getLastUsedCodexPaperConversationKey,
-  setLastUsedCodexGlobalConversationKey,
-  setLastUsedCodexPaperConversationKey,
-} from "../../codexAppServer/prefs";
-import {
-  resolveActiveNoteSession,
   resolveConversationBaseItem,
-  resolveConversationKeyForNoteFocus,
   resolveConversationSystemForItem,
   resolveDisplayConversationKind,
   resolvePreferredConversationSystem,
 } from "./portalScope";
+import {
+  isAnyRuntimeGlobalPortalItem,
+  runtimePaperPortalSystemOf,
+} from "../../services/context/runtimePortalItems";
+import { positiveIntOrNull } from "../../core/values";
 
 type ConversationKind = "global" | "paper";
+
+// Each runtime's deterministic default keys for a library chat and a paper chat.
+const RUNTIME_DEFAULT_CONVERSATION_KEY_BUILDERS: Record<
+  RuntimeConversationSystem,
+  {
+    global: (libraryID: number) => number;
+    paper: (paperItemID: number) => number;
+  }
+> = {
+  claude_code: {
+    global: buildDefaultClaudeGlobalConversationKey,
+    paper: buildDefaultClaudePaperConversationKey,
+  },
+  codex: {
+    global: buildDefaultCodexGlobalConversationKey,
+    paper: buildDefaultCodexPaperConversationKey,
+  },
+  antigravity: {
+    global: buildDefaultAntigravityGlobalConversationKey,
+    paper: buildDefaultAntigravityPaperConversationKey,
+  },
+};
 
 // A full item-pane render intentionally starts conversation loading from both
 // the deferred onRender path and onAsyncRender.  Provisioning performs several
@@ -81,12 +85,6 @@ const inFlightConversationProvisions = new Map<
   string,
   Promise<ConversationCatalogEntry | null>
 >();
-
-function normalizePositiveInt(value: unknown): number | null {
-  const parsed = Number(value);
-  if (!Number.isFinite(parsed) || parsed <= 0) return null;
-  return Math.floor(parsed);
-}
 
 function sameRuntimeScope(
   summary: ConversationCatalogEntry | null,
@@ -110,27 +108,16 @@ function bindSyntheticPortalItemToEntry(
   entry: ConversationCatalogEntry | null,
 ): void {
   if (!entry || !item || typeof item !== "object") return;
-  const noteConversation = getNoteConversation(item);
-  if (noteConversation) {
-    noteConversation.conversationKey = entry.conversationKey;
-    return;
-  }
   const candidate = item as Zotero.Item & {
     __llmGlobalPortalItem?: boolean;
     __llmPaperPortalItem?: boolean;
-    __llmClaudeGlobalPortalItem?: boolean;
-    __llmClaudePaperPortalItem?: boolean;
-    __llmCodexGlobalPortalItem?: boolean;
-    __llmCodexPaperPortalItem?: boolean;
     id: number;
   };
   if (
     candidate.__llmGlobalPortalItem ||
     candidate.__llmPaperPortalItem ||
-    candidate.__llmClaudeGlobalPortalItem ||
-    candidate.__llmClaudePaperPortalItem ||
-    candidate.__llmCodexGlobalPortalItem ||
-    candidate.__llmCodexPaperPortalItem
+    isAnyRuntimeGlobalPortalItem(candidate) ||
+    Boolean(runtimePaperPortalSystemOf(candidate))
   ) {
     candidate.id = entry.conversationKey;
   }
@@ -145,16 +132,11 @@ function resolveProvisionScope(
   libraryID: number;
   paperItemID?: number;
 } | null {
-  const noteScope = resolveActiveNoteSession(item);
-  const conversationKey = normalizePositiveInt(
-    noteScope
-      ? resolveConversationKeyForNoteFocus(item, { conversationSystem: system })
-      : getConversationKey(item),
-  );
+  const conversationKey = positiveIntOrNull(getConversationKey(item));
   const kind = resolveDisplayConversationKind(item);
   if (!conversationKey || !kind) return null;
   if (kind === "global") {
-    const libraryID = normalizePositiveInt(item?.libraryID);
+    const libraryID = positiveIntOrNull(item?.libraryID);
     return libraryID
       ? {
           conversationKey,
@@ -164,10 +146,8 @@ function resolveProvisionScope(
       : null;
   }
   const baseItem = resolveConversationBaseItem(item);
-  const paperItemID = normalizePositiveInt(baseItem?.id);
-  const libraryID = normalizePositiveInt(
-    baseItem?.libraryID || item?.libraryID,
-  );
+  const paperItemID = positiveIntOrNull(baseItem?.id);
+  const libraryID = positiveIntOrNull(baseItem?.libraryID || item?.libraryID);
   if (!libraryID || !paperItemID) return null;
   return {
     conversationKey,
@@ -187,58 +167,20 @@ function isRememberedScopeKey(
   },
 ): boolean {
   if (scope.kind === "global") {
-    if (system === "upstream") {
-      return (
-        activeGlobalConversationByLibrary.get(scope.libraryID) ===
-          scope.conversationKey ||
-        getLastUsedUpstreamGlobalConversationKey(scope.libraryID) ===
-          scope.conversationKey
-      );
-    }
-    if (system === "claude_code") {
-      return (
-        activeClaudeGlobalConversationByLibrary.get(
-          buildClaudeLibraryStateKey(scope.libraryID),
-        ) === scope.conversationKey ||
-        getLastUsedClaudeGlobalConversationKey(scope.libraryID) ===
-          scope.conversationKey
-      );
-    }
-    return (
-      activeCodexGlobalConversationByLibrary.get(
-        buildCodexLibraryStateKey(scope.libraryID),
-      ) === scope.conversationKey ||
-      getLastUsedCodexGlobalConversationKey(scope.libraryID) ===
-        scope.conversationKey
+    return isRemembered(
+      { system, libraryID: scope.libraryID, kind: "global" },
+      scope.conversationKey,
     );
   }
   if (!scope.paperItemID) return false;
-  if (system === "upstream") {
-    return (
-      activePaperConversationByPaper.get(
-        buildPaperStateKey(scope.libraryID, scope.paperItemID),
-      ) === scope.conversationKey ||
-      getLastUsedPaperConversationKey(scope.libraryID, scope.paperItemID) ===
-        scope.conversationKey
-    );
-  }
-  if (system === "claude_code") {
-    return (
-      activeClaudePaperConversationByPaper.get(
-        buildClaudePaperStateKey(scope.libraryID, scope.paperItemID),
-      ) === scope.conversationKey ||
-      getLastUsedClaudePaperConversationKey(
-        scope.libraryID,
-        scope.paperItemID,
-      ) === scope.conversationKey
-    );
-  }
-  return (
-    activeCodexPaperConversationByPaper.get(
-      buildCodexPaperStateKey(scope.libraryID, scope.paperItemID),
-    ) === scope.conversationKey ||
-    getLastUsedCodexPaperConversationKey(scope.libraryID, scope.paperItemID) ===
-      scope.conversationKey
+  return isRemembered(
+    {
+      system,
+      libraryID: scope.libraryID,
+      kind: "paper",
+      paperItemID: scope.paperItemID,
+    },
+    scope.conversationKey,
   );
 }
 
@@ -246,21 +188,7 @@ export function resolveConversationStorageSystemForItem(params: {
   item: Zotero.Item;
   conversationSystem?: ConversationSystem | null;
 }): ConversationSystem | null {
-  const noteScope = resolveActiveNoteSession(params.item);
-  const requestedSystem =
-    params.conversationSystem ||
-    resolveConversationSystemForItem(params.item) ||
-    (noteScope
-      ? resolvePreferredConversationSystem({ item: params.item })
-      : null) ||
-    "upstream";
-  const conversationKey = normalizePositiveInt(
-    noteScope
-      ? resolveConversationKeyForNoteFocus(params.item, {
-          conversationSystem: requestedSystem,
-        })
-      : getConversationKey(params.item),
-  );
+  const conversationKey = positiveIntOrNull(getConversationKey(params.item));
   if (!conversationKey) return null;
   const itemSystem = resolveConversationSystemForItem(params.item);
   return resolveConversationStorageSystem({
@@ -434,13 +362,20 @@ async function provisionConversationEntryUncoalesced(
   if (system === "upstream") {
     return provisionUpstreamConversation(scope);
   }
-  return system === "claude_code"
-    ? provisionClaudeConversation(scope)
-    : provisionCodexConversation(scope);
+  switch (system) {
+    case "claude_code":
+      return provisionClaudeConversation(scope);
+    case "codex":
+      return provisionCodexConversation(scope);
+    case "antigravity":
+      return provisionRuntimeConversationUncoalesced("antigravity", scope);
+    default:
+      return assertNeverConversationSystem(system);
+  }
 }
 
 async function provisionRuntimeConversationUncoalesced(
-  system: "claude_code" | "codex",
+  system: RuntimeConversationSystem,
   scope: {
     conversationKey: number;
     kind: ConversationKind;
@@ -472,10 +407,9 @@ async function provisionRuntimeConversationUncoalesced(
     return rememberProvisionedConversation(scope, ensured) ? ensured : null;
   }
   if (scope.kind === "global") {
-    const expectedKey =
-      system === "claude_code"
-        ? buildDefaultClaudeGlobalConversationKey(scope.libraryID)
-        : buildDefaultCodexGlobalConversationKey(scope.libraryID);
+    const expectedKey = RUNTIME_DEFAULT_CONVERSATION_KEY_BUILDERS[
+      system
+    ].global(scope.libraryID);
     const rememberedKey = isRememberedScopeKey(system, scope);
     if (scope.conversationKey !== expectedKey && !rememberedKey) return null;
     if (!existing && expectedKey !== scope.conversationKey) {
@@ -530,10 +464,9 @@ async function provisionRuntimeConversationUncoalesced(
       : null;
   }
   if (!scope.paperItemID) return null;
-  const expectedPaperKey =
-    system === "claude_code"
-      ? buildDefaultClaudePaperConversationKey(scope.paperItemID)
-      : buildDefaultCodexPaperConversationKey(scope.paperItemID);
+  const expectedPaperKey = RUNTIME_DEFAULT_CONVERSATION_KEY_BUILDERS[
+    system
+  ].paper(scope.paperItemID);
   const rememberedKey = isRememberedScopeKey(system, scope);
   if (scope.conversationKey !== expectedPaperKey && !rememberedKey) return null;
   if (!existing && expectedPaperKey !== scope.conversationKey) {
@@ -590,8 +523,11 @@ async function provisionRuntimeConversationUncoalesced(
     : null;
 }
 
+// Re-points only the surface selections that asked for this conversation; a
+// load in the standalone window must not move the sidebar's choice.
 function rememberProvisionedConversation(
   scope: {
+    conversationKey: number;
     kind: ConversationKind;
     libraryID: number;
     paperItemID?: number;
@@ -599,61 +535,25 @@ function rememberProvisionedConversation(
   entry: ConversationCatalogEntry | null,
 ): boolean {
   if (!entry || !sameRuntimeScope(entry, scope)) return false;
-  if (entry.system === "upstream") {
-    if (scope.kind === "global") {
-      activeGlobalConversationByLibrary.set(
-        scope.libraryID,
-        entry.conversationKey,
-      );
-      setLastUsedUpstreamGlobalConversationKey(
-        scope.libraryID,
-        entry.conversationKey,
-      );
-    } else if (scope.paperItemID) {
-      activePaperConversationByPaper.set(
-        buildPaperStateKey(scope.libraryID, scope.paperItemID),
-        entry.conversationKey,
-      );
-      setLastUsedPaperConversationKey(
-        scope.libraryID,
-        scope.paperItemID,
-        entry.conversationKey,
-      );
-    }
-    return true;
-  }
-  if (entry.system === "claude_code") {
-    if (scope.kind === "global") {
-      const key = buildClaudeLibraryStateKey(scope.libraryID);
-      activeClaudeGlobalConversationByLibrary.set(key, entry.conversationKey);
-      setLastUsedClaudeGlobalConversationKey(
-        scope.libraryID,
-        entry.conversationKey,
-      );
-    } else if (scope.paperItemID) {
-      const key = buildClaudePaperStateKey(scope.libraryID, scope.paperItemID);
-      activeClaudePaperConversationByPaper.set(key, entry.conversationKey);
-      setLastUsedClaudePaperConversationKey(
-        scope.libraryID,
-        scope.paperItemID,
-        entry.conversationKey,
-      );
-    }
-    return true;
-  }
+  let selectionScope: SelectionScope | null = null;
   if (scope.kind === "global") {
-    const key = buildCodexLibraryStateKey(scope.libraryID);
-    activeCodexGlobalConversationByLibrary.set(key, entry.conversationKey);
-    setLastUsedCodexGlobalConversationKey(
-      scope.libraryID,
-      entry.conversationKey,
-    );
+    selectionScope = {
+      system: entry.system,
+      libraryID: scope.libraryID,
+      kind: "global",
+    };
   } else if (scope.paperItemID) {
-    const key = buildCodexPaperStateKey(scope.libraryID, scope.paperItemID);
-    activeCodexPaperConversationByPaper.set(key, entry.conversationKey);
-    setLastUsedCodexPaperConversationKey(
-      scope.libraryID,
-      scope.paperItemID,
+    selectionScope = {
+      system: entry.system,
+      libraryID: scope.libraryID,
+      kind: "paper",
+      paperItemID: scope.paperItemID,
+    };
+  }
+  if (selectionScope) {
+    rememberProvisioned(
+      selectionScope,
+      scope.conversationKey,
       entry.conversationKey,
     );
   }
@@ -683,16 +583,16 @@ export async function provisionDefaultPaperConversation(params: {
   libraryID: number;
   paperItemID: number;
 }): Promise<ConversationCatalogEntry | null> {
-  const libraryID = normalizePositiveInt(params.libraryID);
-  const paperItemID = normalizePositiveInt(params.paperItemID);
+  const libraryID = positiveIntOrNull(params.libraryID);
+  const paperItemID = positiveIntOrNull(params.paperItemID);
   if (!libraryID || !paperItemID) return null;
   await initConversationKeyLedgerStore();
   const conversationKey =
-    params.system === "claude_code"
-      ? buildDefaultClaudePaperConversationKey(paperItemID)
-      : params.system === "codex"
-        ? buildDefaultCodexPaperConversationKey(paperItemID)
-        : paperItemID;
+    params.system === "upstream"
+      ? paperItemID
+      : RUNTIME_DEFAULT_CONVERSATION_KEY_BUILDERS[params.system].paper(
+          paperItemID,
+        );
   // Paper restoration and host loading must share the complete lookup/create
   // decision, including the identity allocated for a retired default key.
   return provisionConversationEntry(params.system, {
@@ -716,6 +616,9 @@ export async function provisionConversationScopeForItem(params: {
   if (!storageSystem) return false;
   const scope = resolveProvisionScope(params.item, storageSystem);
   if (!scope) return false;
+  // A temporary side chat's key (reserved band) gets no catalog, registry,
+  // or ledger row; it is always "provisioned" in memory.
+  if (isEphemeralConversationKey(scope.conversationKey)) return true;
   try {
     const entry = await provisionConversationEntry(storageSystem, scope);
     if (entry && entry.conversationKey !== scope.conversationKey) {

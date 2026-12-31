@@ -135,11 +135,3 @@ export function getWebChatConversationId(
     return null;
   }
 }
-
-export function getWebChatTargetDisplayName(modelName: string): string {
-  return getWebChatTargetByModelName(modelName)?.displayName || modelName;
-}
-
-export function getDefaultWebChatTarget(): WebChatTargetEntry {
-  return WEBCHAT_TARGETS[0];
-}

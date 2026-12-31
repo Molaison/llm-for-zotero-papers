@@ -10,6 +10,8 @@
 
 import { sweepOrphanRecoveryBlobs } from "./journalRecoveryBlobStore";
 import { appLogger } from "../../core/logging";
+import { deleteIfPresent, type AgentPurgeDb } from "./inTransactionDelete";
+import { getZoteroDb, type ZoteroDb } from "../../core/zoteroDb";
 
 export const LEGACY_JOURNAL_TABLE = "llm_for_zotero_agent_change_journal";
 export const JOURNAL_ACTIONS_TABLE = "llm_for_zotero_agent_journal_actions_v2";
@@ -80,35 +82,40 @@ export type JournalUndoSelection = {
   newerIrreversible: JournalAction[];
 };
 
-type DbLike = {
-  queryAsync: (sql: string, params?: unknown[]) => Promise<unknown>;
-  executeTransaction?: (task: () => Promise<void>) => Promise<void>;
-};
-
-let initializedDb: DbLike | null = null;
-
-function getDb(): DbLike | null {
-  try {
-    const db = (Zotero as unknown as { DB?: DbLike }).DB;
-    return typeof db?.queryAsync === "function" ? db : null;
-  } catch {
-    return null;
-  }
-}
+let initializedDb: ZoteroDb | null = null;
 
 export function isAgentChangeJournalAvailable(): boolean {
-  const db = getDb();
+  const db = getZoteroDb();
   return db !== null && db === initializedDb;
 }
 
 async function inTransaction(task: () => Promise<void>): Promise<void> {
-  const db = getDb();
+  const db = getZoteroDb();
   if (!db) return;
   if (typeof db.executeTransaction === "function") {
     await db.executeTransaction(task);
   } else {
     await task();
   }
+}
+
+/**
+ * Runs journal writes in a transaction of their own.
+ *
+ * Zotero.DB.queryAsync does not wait for a transaction another flow holds: a
+ * plain statement issued meanwhile runs inside it and is lost if that flow
+ * rolls back. A prepared action or step lost that way can no longer be
+ * claimed, and a lost outcome leaves a finished step "applying" without its
+ * inverse, so callers wrap prepare, outcome, final and audit writes in this.
+ * Never call it while the same flow holds a Zotero transaction: Zotero waits
+ * for that one to end, which stalls the flow until the 30 s wait times out.
+ */
+export async function inJournalTransaction(
+  task: () => Promise<unknown>,
+): Promise<void> {
+  await inTransaction(async () => {
+    await task();
+  });
 }
 
 function stringify(value: unknown): string | null {
@@ -202,7 +209,7 @@ function toStep(row: Record<string, unknown>): JournalStep {
 }
 
 export async function initAgentChangeJournal(): Promise<void> {
-  const db = getDb();
+  const db = getZoteroDb();
   initializedDb = null;
   if (!db) return;
   await inTransaction(async () => {
@@ -496,7 +503,7 @@ export async function prepareJournalAction(input: {
   recovery?: string;
   now?: number;
 }): Promise<string | null> {
-  const db = getDb();
+  const db = getZoteroDb();
   if (!db) return null;
   const now = input.now ?? Date.now();
   const actionId = input.actionId || createJournalId("action");
@@ -535,7 +542,7 @@ export async function prepareJournalStep(input: {
   error?: string;
   now?: number;
 }): Promise<string> {
-  const db = getDb();
+  const db = getZoteroDb();
   if (!db) throw new Error("The durable change journal is unavailable");
   const now = input.now ?? Date.now();
   const stepId = input.stepId || `${input.actionId}:${input.sequence}`;
@@ -578,7 +585,7 @@ export async function updateJournalStep(input: {
   error?: string;
   now?: number;
 }): Promise<void> {
-  const db = getDb();
+  const db = getZoteroDb();
   if (!db) return;
   const now = input.now ?? Date.now();
   await db.queryAsync(
@@ -611,7 +618,7 @@ export async function updateJournalAction(input: {
   recovery?: string;
   now?: number;
 }): Promise<void> {
-  const db = getDb();
+  const db = getZoteroDb();
   if (!db) return;
   const now = input.now ?? Date.now();
   await db.queryAsync(
@@ -645,7 +652,7 @@ export async function claimJournalStep(input: {
   to: JournalStatus;
   now?: number;
 }): Promise<boolean> {
-  const db = getDb();
+  const db = getZoteroDb();
   if (!db || !input.from.length) return false;
   let claimed = false;
   await inTransaction(async () => {
@@ -672,7 +679,7 @@ export async function claimJournalAction(input: {
   to: JournalStatus;
   now?: number;
 }): Promise<boolean> {
-  const db = getDb();
+  const db = getZoteroDb();
   if (!db || !input.from.length) return false;
   let claimed = false;
   await inTransaction(async () => {
@@ -702,7 +709,7 @@ export async function recordJournalObservation(input: {
   extra?: unknown;
   now?: number;
 }): Promise<void> {
-  const db = getDb();
+  const db = getZoteroDb();
   if (!db) return;
   await db.queryAsync(
     `INSERT INTO ${JOURNAL_OBSERVATIONS_TABLE}
@@ -761,7 +768,7 @@ export async function registerJournalRecoveryPayloads(input: {
   stepId?: string;
   value: unknown;
 }): Promise<void> {
-  const db = getDb();
+  const db = getZoteroDb();
   if (!db) return;
   for (const payload of findRecoveryPayloads(input.value)) {
     await db.queryAsync(
@@ -786,6 +793,63 @@ export async function registerJournalRecoveryPayloads(input: {
   }
 }
 
+/** The payload kind of a checkpointed batch's frozen per-item operations. */
+const FROZEN_OPERATIONS_KIND = "frozen_operations";
+
+/**
+ * Freeze the per-item operations a checkpointed batch will run, once, at
+ * prepare time. A resume is this list minus the steps already done, so it
+ * never asks the model which items were left. Call it in the transaction
+ * that prepares the action, so the action never exists without its list.
+ */
+export async function freezeJournalActionOperations(input: {
+  actionId: string;
+  operations: readonly unknown[];
+  now?: number;
+}): Promise<void> {
+  const db = getZoteroDb();
+  if (!db) throw new Error("The durable change journal is unavailable");
+  const json = JSON.stringify({ version: 1, operations: input.operations });
+  await db.queryAsync(
+    `INSERT INTO ${JOURNAL_PAYLOADS_TABLE}
+      (payload_id, action_id, step_id, kind, storage_kind, inline_json,
+       blob_path, checksum, size_bytes, created_at)
+     VALUES (?, ?, NULL, ?, 'inline', ?, NULL, NULL, ?, ?)`,
+    [
+      `${input.actionId}:${FROZEN_OPERATIONS_KIND}`,
+      input.actionId,
+      FROZEN_OPERATIONS_KIND,
+      json,
+      json.length,
+      input.now ?? Date.now(),
+    ],
+  );
+}
+
+/**
+ * The operations a checkpointed batch froze, or null for every other action,
+ * including every action journalled before batches were checkpointed.
+ */
+export async function readFrozenJournalActionOperations(
+  actionId: string,
+): Promise<unknown[] | null> {
+  const db = getZoteroDb();
+  if (!db || !actionId) return null;
+  const rows = (await db.queryAsync(
+    `SELECT inline_json FROM ${JOURNAL_PAYLOADS_TABLE}
+     WHERE action_id = ? AND kind = ? AND storage_kind = 'inline'`,
+    [actionId, FROZEN_OPERATIONS_KIND],
+  )) as Array<Record<string, unknown>> | null;
+  const json = Array.isArray(rows) ? rows[0]?.inline_json : undefined;
+  if (typeof json !== "string") return null;
+  try {
+    const parsed = JSON.parse(json) as { operations?: unknown };
+    return Array.isArray(parsed?.operations) ? parsed.operations : null;
+  } catch {
+    return null;
+  }
+}
+
 async function removeRecoveryBlobPaths(paths: string[]): Promise<void> {
   const io = (globalThis as { IOUtils?: any }).IOUtils;
   if (typeof io?.remove !== "function") return;
@@ -803,7 +867,7 @@ async function removeRecoveryBlobPaths(paths: string[]): Promise<void> {
 export async function queueJournalRecoveryBlobCleanupInTransaction(
   conversationKey: number,
 ): Promise<void> {
-  const db = getDb();
+  const db = getZoteroDb();
   if (!db) return;
   await db.queryAsync(
     `INSERT OR IGNORE INTO ${JOURNAL_BLOB_CLEANUP_TABLE}
@@ -818,10 +882,34 @@ export async function queueJournalRecoveryBlobCleanupInTransaction(
   );
 }
 
+/**
+ * The turn form of `queueJournalRecoveryBlobCleanupInTransaction`: queues
+ * the recovery blobs of the given runs' actions only.
+ */
+export async function queueJournalRecoveryBlobCleanupForRunsInTransaction(
+  conversationKey: number,
+  runIds: readonly string[],
+): Promise<void> {
+  const db = getZoteroDb();
+  if (!db || !runIds.length) return;
+  const placeholders = runIds.map(() => "?").join(", ");
+  await db.queryAsync(
+    `INSERT OR IGNORE INTO ${JOURNAL_BLOB_CLEANUP_TABLE}
+      (cleanup_id, conversation_key, blob_path, created_at)
+     SELECT payload_id, ?, blob_path, ? FROM ${JOURNAL_PAYLOADS_TABLE}
+     WHERE storage_kind = 'blob' AND blob_path IS NOT NULL
+       AND action_id IN (
+         SELECT action_id FROM ${JOURNAL_ACTIONS_TABLE}
+         WHERE conversation_key = ? AND run_id IN (${placeholders})
+       )`,
+    [conversationKey, Date.now(), conversationKey, ...runIds],
+  );
+}
+
 export async function sweepJournalRecoveryBlobCleanup(
   conversationKey?: number,
 ): Promise<void> {
-  const db = getDb();
+  const db = getZoteroDb();
   if (!db) return;
   const params: unknown[] = [];
   const where =
@@ -858,7 +946,7 @@ async function listRecoveryBlobPaths(
   whereSql = "",
   params: unknown[] = [],
 ): Promise<string[]> {
-  const db = getDb();
+  const db = getZoteroDb();
   if (!db) return [];
   const rows = (await db.queryAsync(
     `SELECT blob_path FROM ${JOURNAL_PAYLOADS_TABLE}
@@ -873,7 +961,7 @@ async function listRecoveryBlobPaths(
 export async function listJournalObservationObjectIds(
   actionId: string,
 ): Promise<number[]> {
-  const db = getDb();
+  const db = getZoteroDb();
   if (!db) return [];
   const rows = (await db.queryAsync(
     `SELECT object_ids_json FROM ${JOURNAL_OBSERVATIONS_TABLE}
@@ -899,7 +987,7 @@ export async function listJournalObservationObjectIds(
 export async function listJournalSteps(
   actionId: string,
 ): Promise<JournalStep[]> {
-  const db = getDb();
+  const db = getZoteroDb();
   if (!db) return [];
   const rows = (await db.queryAsync(
     `SELECT * FROM ${JOURNAL_STEPS_TABLE}
@@ -910,7 +998,7 @@ export async function listJournalSteps(
 }
 
 async function retireTerminalJournalRecoveryPayloads(): Promise<void> {
-  const db = getDb();
+  const db = getZoteroDb();
   if (!db) return;
   const now = Date.now();
   await inTransaction(async () => {
@@ -926,16 +1014,31 @@ async function retireTerminalJournalRecoveryPayloads(): Promise<void> {
            OR s.status IN ('failed','no_effect','irreversible'))`,
       [now],
     );
+    // A step of a live checkpointed batch keeps its forward payload: the
+    // batch's remaining work is its frozen list minus the steps whose forward
+    // matches an item, so a wiped no-effect step would be run again.
+    const liveBatchActions = `SELECT a.action_id FROM ${JOURNAL_ACTIONS_TABLE} a
+           WHERE a.status NOT IN ('failed','no_effect','irreversible')
+             AND EXISTS (
+               SELECT 1 FROM ${JOURNAL_PAYLOADS_TABLE} p
+               WHERE p.action_id = a.action_id
+                 AND p.kind = '${FROZEN_OPERATIONS_KIND}'
+             )`;
     await db.queryAsync(
       `UPDATE ${JOURNAL_STEPS_TABLE}
-       SET forward_json = '{}', inverse_json = NULL,
+       SET forward_json = CASE
+             WHEN action_id IN (${liveBatchActions}) THEN forward_json
+             ELSE '{}' END,
+           inverse_json = NULL,
            precondition_json = NULL, expected_postcondition_json = NULL,
            result_json = NULL
        WHERE (status IN ('failed','no_effect','irreversible')
          OR action_id IN (
            SELECT action_id FROM ${JOURNAL_ACTIONS_TABLE}
            WHERE status IN ('failed','no_effect','irreversible')
-         )) AND (forward_json <> '{}' OR inverse_json IS NOT NULL
+         )) AND ((forward_json <> '{}'
+           AND action_id NOT IN (${liveBatchActions}))
+         OR inverse_json IS NOT NULL
          OR precondition_json IS NOT NULL
          OR expected_postcondition_json IS NOT NULL
          OR result_json IS NOT NULL)`,
@@ -957,7 +1060,7 @@ async function journalActionState(actionId: string): Promise<{
   status: JournalStatus;
   conversationKey: number;
 } | null> {
-  const db = getDb();
+  const db = getZoteroDb();
   if (!db || !actionId) return null;
   const rows = (await db.queryAsync(
     `SELECT status, conversation_key FROM ${JOURNAL_ACTIONS_TABLE}
@@ -977,7 +1080,7 @@ async function journalActionState(actionId: string): Promise<{
 }
 
 async function compactJournalActionPayloadsInTransaction(input: {
-  db: DbLike;
+  db: ZoteroDb;
   actionId: string;
   conversationKey: number;
   now: number;
@@ -1033,7 +1136,7 @@ export async function finalizeRevertedJournalAction(input: {
   actionId: string;
   now?: number;
 }): Promise<boolean> {
-  const db = getDb();
+  const db = getZoteroDb();
   if (!db || !input.actionId) return false;
   const state = await journalActionState(input.actionId);
   if (!state || state.status !== "reverting") return false;
@@ -1055,30 +1158,6 @@ export async function finalizeRevertedJournalAction(input: {
   return true;
 }
 
-/**
- * Drop heavy recovery material from historical reverted actions while
- * retaining the lightweight action and step metadata used by audit surfaces.
- */
-export async function compactRevertedJournalAction(
-  actionId: string,
-): Promise<boolean> {
-  const db = getDb();
-  if (!db || !actionId) return false;
-  const state = await journalActionState(actionId);
-  if (!state || state.status !== "reverted") return false;
-  const now = Date.now();
-  await inTransaction(async () => {
-    await compactJournalActionPayloadsInTransaction({
-      db,
-      actionId,
-      conversationKey: state.conversationKey,
-      now,
-    });
-  });
-  await sweepActionBlobCleanupBestEffort(actionId, state.conversationKey);
-  return true;
-}
-
 export async function listJournalActions(input: {
   actionId?: string;
   actionIds?: readonly string[];
@@ -1086,8 +1165,19 @@ export async function listJournalActions(input: {
   runId?: string;
   limit?: number;
   pendingOnly?: boolean;
+  /** Only actions recorded under this tool name. */
+  toolName?: string;
+  /** Only actions created at or after this time (ms). */
+  createdAtOrAfter?: number;
+  /** Only actions holding an `uncertain` step of this operation. */
+  withUncertainStep?: string;
+  /**
+   * Every matching action instead of the newest `limit`, for a caller that
+   * must not miss one; the other filters keep the set small.
+   */
+  unbounded?: boolean;
 }): Promise<JournalActionWithSteps[]> {
-  const db = getDb();
+  const db = getZoteroDb();
   if (!db) return [];
   if (input.actionIds && !input.actionIds.length) return [];
   const clauses: string[] = [];
@@ -1111,15 +1201,30 @@ export async function listJournalActions(input: {
   if (input.pendingOnly) {
     clauses.push("status NOT IN ('reverted','no_effect','failed')");
   }
+  if (input.toolName !== undefined) {
+    clauses.push("tool_name = ?");
+    params.push(input.toolName);
+  }
+  if (input.createdAtOrAfter !== undefined) {
+    clauses.push("created_at >= ?");
+    params.push(input.createdAtOrAfter);
+  }
+  if (input.withUncertainStep !== undefined) {
+    clauses.push(
+      `action_id IN (SELECT action_id FROM ${JOURNAL_STEPS_TABLE}
+        WHERE operation = ? AND status = 'uncertain')`,
+    );
+    params.push(input.withUncertainStep);
+  }
   const limit =
     Number.isFinite(input.limit) && Number(input.limit) > 0
       ? Math.floor(Number(input.limit))
       : 50;
-  params.push(limit);
+  if (!input.unbounded) params.push(limit);
   const rows = (await db.queryAsync(
     `SELECT * FROM ${JOURNAL_ACTIONS_TABLE}
      ${clauses.length ? `WHERE ${clauses.join(" AND ")}` : ""}
-     ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+     ORDER BY created_at DESC, rowid DESC${input.unbounded ? "" : " LIMIT ?"}`,
     params,
   )) as Array<Record<string, unknown>> | null;
   const actions = Array.isArray(rows) ? rows.map(toAction) : [];
@@ -1134,7 +1239,7 @@ export async function listJournalActions(input: {
 export async function selectUndoJournalAction(input: {
   conversationKey: number;
 }): Promise<JournalUndoSelection> {
-  const db = getDb();
+  const db = getZoteroDb();
   if (!db) return { newerIrreversible: [] };
   const rows = (await db.queryAsync(
     `SELECT * FROM ${JOURNAL_ACTIONS_TABLE}
@@ -1175,7 +1280,7 @@ export async function selectRevertJournalActions(input: {
   conversationKey: number;
   count: number;
 }): Promise<JournalRevertSelection> {
-  const db = getDb();
+  const db = getZoteroDb();
   const count = Math.max(0, Math.floor(input.count));
   if (!db || !count) return { actions: [], skippedIrreversible: [] };
   const rows = (await db.queryAsync(
@@ -1210,7 +1315,7 @@ export async function selectRevertJournalActions(input: {
 export async function deleteConversationJournal(
   conversationKey: number,
 ): Promise<void> {
-  const db = getDb();
+  const db = getZoteroDb();
   if (!db) return;
   const actions = await listJournalActions({
     conversationKey,
@@ -1254,20 +1359,78 @@ export async function deleteConversationJournal(
   await removeRecoveryBlobPaths(blobPaths);
 }
 
-export async function clearAgentChangeJournal(): Promise<void> {
-  const db = getDb();
-  if (!db) return;
-  const blobPaths = await listRecoveryBlobPaths();
-  await inTransaction(async () => {
-    await db.queryAsync(`DELETE FROM ${JOURNAL_OBSERVATIONS_TABLE}`);
-    await db.queryAsync(`DELETE FROM ${JOURNAL_PAYLOADS_TABLE}`);
-    await db.queryAsync(`DELETE FROM ${JOURNAL_STEPS_TABLE}`);
-    await db.queryAsync(`DELETE FROM ${JOURNAL_ACTIONS_TABLE}`);
-    try {
-      await db.queryAsync(`DELETE FROM ${LEGACY_JOURNAL_TABLE}`);
-    } catch (error) {
-      if (!/no such table|no table/i.test(String(error))) throw error;
-    }
-  });
-  await removeRecoveryBlobPaths(blobPaths);
+/**
+ * Delete a conversation's change-journal rows inside the conversation's
+ * deletion transaction (the agent row purge): the observations, payloads and
+ * steps of its actions, the actions, then the legacy journal.  Each statement
+ * treats an absent table as no rows.
+ */
+/**
+ * The turn form of `deleteJournalRowsInTransaction`: deletes the change
+ * journal (the undo history) of the given runs only, so the turns that
+ * remain keep theirs. An action recorded under another run ID is kept.
+ */
+export async function deleteJournalRowsForRunsInTransaction(
+  db: AgentPurgeDb,
+  conversationKey: number,
+  runIds: readonly string[],
+): Promise<void> {
+  if (!runIds.length) return;
+  const placeholders = runIds.map(() => "?").join(", ");
+  for (const table of [
+    JOURNAL_OBSERVATIONS_TABLE,
+    JOURNAL_PAYLOADS_TABLE,
+    JOURNAL_STEPS_TABLE,
+  ]) {
+    await deleteIfPresent(
+      db,
+      `DELETE FROM ${table} WHERE action_id IN (
+         SELECT action_id FROM ${JOURNAL_ACTIONS_TABLE}
+         WHERE conversation_key = ? AND run_id IN (${placeholders})
+       )`,
+      [conversationKey, ...runIds],
+    );
+  }
+  await deleteIfPresent(
+    db,
+    `DELETE FROM ${JOURNAL_ACTIONS_TABLE}
+     WHERE conversation_key = ? AND run_id IN (${placeholders})`,
+    [conversationKey, ...runIds],
+  );
+  await deleteIfPresent(
+    db,
+    `DELETE FROM ${LEGACY_JOURNAL_TABLE}
+     WHERE conversation_key = ? AND run_id IN (${placeholders})`,
+    [conversationKey, ...runIds],
+  );
+}
+
+export async function deleteJournalRowsInTransaction(
+  db: AgentPurgeDb,
+  conversationKey: number,
+): Promise<void> {
+  for (const table of [
+    JOURNAL_OBSERVATIONS_TABLE,
+    JOURNAL_PAYLOADS_TABLE,
+    JOURNAL_STEPS_TABLE,
+  ]) {
+    await deleteIfPresent(
+      db,
+      `DELETE FROM ${table} WHERE action_id IN (
+         SELECT action_id FROM ${JOURNAL_ACTIONS_TABLE}
+         WHERE conversation_key = ?
+       )`,
+      [conversationKey],
+    );
+  }
+  await deleteIfPresent(
+    db,
+    `DELETE FROM ${JOURNAL_ACTIONS_TABLE} WHERE conversation_key = ?`,
+    [conversationKey],
+  );
+  await deleteIfPresent(
+    db,
+    `DELETE FROM ${LEGACY_JOURNAL_TABLE} WHERE conversation_key = ?`,
+    [conversationKey],
+  );
 }

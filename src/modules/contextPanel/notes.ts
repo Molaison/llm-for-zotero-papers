@@ -1,6 +1,9 @@
+import { config } from "../../../package.json";
 import { appLogger } from "../../core/logging";
+import { t } from "../../utils/i18n";
 import { renderMarkdownForNote } from "../../utils/markdown";
 import { getCurrentLocalTimestamp } from "./textUtils";
+import { projectMarkdownToPlainLines } from "./markdownPlainText";
 import { sanitizeText, escapeNoteHtml } from "../../utils/textSanitization";
 import { normalizeSelectedTextSource } from "../../services/context/normalizers";
 import { normalizeAttachmentContentHash } from "../../services/context/normalizers";
@@ -14,6 +17,7 @@ import {
   ensureAttachmentBlobFromPath,
   extractManagedBlobHash,
   isManagedBlobPath,
+  messageFileHashes,
 } from "../../services/attachmentStorage";
 import { toFileUrl } from "../../utils/pathFileUrl";
 import {
@@ -31,7 +35,6 @@ import type {
 } from "./types";
 import {
   stripNoteHtml,
-  stripNoteMarkup,
   decodeNoteHtmlEntities,
 } from "../../services/notes/noteSnapshot";
 import {
@@ -40,24 +43,9 @@ import {
   formatSourceLabelWithPage,
   formatUnverifiedCitationChipLabel,
   matchAssistantCitationCandidates,
-  lookupCachedCitationPage,
+  lookupCachedCitationPageLocation,
 } from "./assistantCitationLinks";
-import { resolveNoteParentItem } from "./portalScope";
-import {
-  isGlobalPortalItem,
-  isPaperPortalItem,
-  resolvePaperPortalBaseItem,
-} from "../../services/context/portalItems";
-import {
-  isClaudeGlobalPortalItem,
-  isClaudePaperPortalItem,
-  resolveClaudePaperPortalBaseItem,
-} from "../../claudeCode/portal";
-import {
-  isCodexGlobalPortalItem,
-  isCodexPaperPortalItem,
-  resolveCodexPaperPortalBaseItem,
-} from "../../codexAppServer/portal";
+import { citationPageDisplayLabel } from "../../services/pdf/citationNavigationCache";
 import { getMessageCitationPaperContexts } from "./citationContexts";
 import { findMatchingTrustedQuoteCitation } from "../../services/quotes/quoteCitations";
 import {
@@ -67,8 +55,19 @@ import {
 import {
   buildGeneratedImagesHtmlForNote,
   formatGeneratedImagesMarkdownForNote,
+  importLocalImagesIntoNote,
+  importNoteImageAsset,
   normalizeEmbeddableGeneratedImages,
 } from "../../services/notes/noteImages";
+import {
+  expandAnswerFigureTokens,
+  type AnswerFigureIndex,
+  type AnswerFigure,
+} from "../../agent/figures/answerFigures";
+import {
+  settleAnswerFigures,
+  settledAnswerFiguresForMessage,
+} from "../../agent/figures/answerFigureResolver";
 import {
   containsVisualFigureFences,
   replaceVisualFigureFencesWithNoteImages,
@@ -77,6 +76,7 @@ import {
 import {
   createFinalizedZoteroNote,
   persistVerifiedNoteHtml,
+  readNativeNoteHtml,
   type CreatedZoteroNoteReceipt,
   type NotePersistenceSaveOptions,
 } from "../../services/notePersistence";
@@ -93,15 +93,26 @@ async function renderRawNoteHtmlForSave(
     noteId?: number;
     figureRender?: NoteFigureRenderOptions;
     noteSaveOptions?: NotePersistenceSaveOptions;
+    /** Placed figures' crops, embedded as note images (see below). */
+    figureCropPaths?: ReadonlySet<string>;
   } = {},
 ): Promise<string> {
   const raw = normalizeNoteSourceText(contentText);
   if (!raw) return "<p></p>";
   let noteSource = raw;
+  if (options.noteId && options.figureCropPaths?.size) {
+    noteSource = await importLocalImagesIntoNote(
+      noteSource,
+      options.noteId,
+      { importNoteImage: importNoteImageAsset },
+      options.noteSaveOptions,
+      { onlyPaths: options.figureCropPaths },
+    );
+  }
   if (options.noteId && options.figureRender?.doc) {
     try {
       noteSource = await replaceVisualFigureFencesWithNoteImages(
-        raw,
+        noteSource,
         options.noteId,
         {
           ...options.figureRender,
@@ -110,7 +121,6 @@ async function renderRawNoteHtmlForSave(
       );
     } catch (err) {
       appLogger.warn("Note figure render error:", err);
-      noteSource = raw;
     }
   }
   try {
@@ -131,7 +141,7 @@ async function renderRawNoteHtmlForSave(
  */
 function buildZoteroPdfUri(
   contextItemId: number,
-  pageLabel?: string,
+  pageIndex?: number,
 ): string | null {
   try {
     const item = Zotero.Items.get(contextItemId);
@@ -149,14 +159,14 @@ function buildZoteroPdfUri(
       }
     }
     let uri = `zotero://open-pdf/${libraryPath}/items/${key}`;
-    // pageLabel is a display label (e.g. "5", "iv").  The `page` param in the
-    // zotero:// URI expects a 1-based physical page number.  If it looks like
-    // a simple integer, append it; otherwise omit to open at the start.
-    if (pageLabel) {
-      const pageNum = parseInt(pageLabel, 10);
-      if (Number.isFinite(pageNum) && pageNum > 0) {
-        uri += `?page=${pageNum}`;
-      }
+    // The `page` param in the zotero:// URI is the 1-based physical page
+    // number, not the printed label (which can be "iv" or "431" on page 4).
+    if (
+      pageIndex !== undefined &&
+      Number.isFinite(pageIndex) &&
+      pageIndex >= 0
+    ) {
+      uri += `?page=${Math.floor(pageIndex) + 1}`;
     }
     return uri;
   } catch {
@@ -204,35 +214,14 @@ function injectCitationLinksIntoNoteHtml(
       const citationEnd = citationStart + lastParagraph[0].length;
       const quoteHtml = bqContent.slice(0, citationStart);
       const quoteText = stripNoteHtml(quoteHtml);
-      const trustedQuote = findMatchingTrustedQuoteCitation({
+      const linked = buildTrustedQuoteCitationLink(
         quoteText,
-        citationLabel: extracted?.sourceLabel || plainText,
+        extracted?.sourceLabel || plainText,
+        bestCandidate.contextItemId,
         quoteCitations,
-      });
-      const lookupTexts = Array.from(
-        new Set(
-          [trustedQuote?.sourceMatchText, trustedQuote?.quoteText, quoteText]
-            .map((value) => sanitizeText(value || "").trim())
-            .filter(Boolean),
-        ),
       );
-      let cachedPage = "";
-      for (const lookupText of lookupTexts) {
-        cachedPage =
-          lookupCachedCitationPage(bestCandidate.contextItemId, lookupText) ||
-          "";
-        if (cachedPage) break;
-      }
-      const pageLabel = cachedPage || undefined;
-      const uri = buildZoteroPdfUri(bestCandidate.contextItemId, pageLabel);
-      if (!uri) return _match;
-      const visibleCitationText = pageLabel
-        ? formatSourceLabelWithPage(
-            extracted?.sourceLabel || plainText,
-            pageLabel,
-          )
-        : extracted?.sourceLabel || plainText;
-      const linkedCitation = `${lastParagraph[1]}<a href="${escapeNoteHtml(uri)}">${escapeNoteHtml(visibleCitationText)}</a>${lastParagraph[3]}`;
+      if (!linked) return _match;
+      const linkedCitation = `${lastParagraph[1]}${linked}${lastParagraph[3]}`;
       return `${bqOpen}${quoteHtml}${linkedCitation}${bqContent.slice(citationEnd)}${bqClose}`;
     },
   );
@@ -259,37 +248,50 @@ function injectCitationLinksIntoNoteHtml(
       // Check the citation page cache for a corrected page (verified by
       // FindController when the user clicked the citation in the chat panel).
       const quoteText = stripNoteHtml(bqContent);
-      const trustedQuote = findMatchingTrustedQuoteCitation({
+      const linked = buildTrustedQuoteCitationLink(
         quoteText,
-        citationLabel: extracted?.sourceLabel || plainText,
+        extracted?.sourceLabel || plainText,
+        bestCandidate.contextItemId,
         quoteCitations,
-      });
-      const lookupTexts = Array.from(
-        new Set(
-          [trustedQuote?.sourceMatchText, trustedQuote?.quoteText, quoteText]
-            .map((value) => sanitizeText(value || "").trim())
-            .filter(Boolean),
-        ),
       );
-      let cachedPage = "";
-      for (const lookupText of lookupTexts) {
-        cachedPage =
-          lookupCachedCitationPage(bestCandidate.contextItemId, lookupText) ||
-          "";
-        if (cachedPage) break;
-      }
-      const pageLabel = cachedPage || undefined;
-      const uri = buildZoteroPdfUri(bestCandidate.contextItemId, pageLabel);
-      if (!uri) return _match;
-      const visibleCitationText = pageLabel
-        ? formatSourceLabelWithPage(
-            extracted?.sourceLabel || plainText,
-            pageLabel,
-          )
-        : extracted?.sourceLabel || plainText;
-      return `${bqOpen}${bqContent}${bqCloseAndPOpen}<a href="${escapeNoteHtml(uri)}">${escapeNoteHtml(visibleCitationText)}</a>${suffix}`;
+      if (!linked) return _match;
+      return `${bqOpen}${bqContent}${bqCloseAndPOpen}${linked}${suffix}`;
     },
   );
+
+  function buildTrustedQuoteCitationLink(
+    quoteText: string,
+    citationLabel: string,
+    contextItemId: number,
+    citations: typeof quoteCitations,
+  ): string | null {
+    const trustedQuote = findMatchingTrustedQuoteCitation({
+      quoteText,
+      citationLabel,
+      quoteCitations: citations,
+    });
+    const lookupTexts = Array.from(
+      new Set(
+        [trustedQuote?.sourceMatchText, trustedQuote?.quoteText, quoteText]
+          .map((value) => sanitizeText(value || "").trim())
+          .filter(Boolean),
+      ),
+    );
+    const cachedPage = lookupTexts
+      .map((lookupText) =>
+        lookupCachedCitationPageLocation(contextItemId, lookupText),
+      )
+      .find(Boolean);
+    const pageLabel = cachedPage
+      ? citationPageDisplayLabel(cachedPage)
+      : undefined;
+    const uri = buildZoteroPdfUri(contextItemId, cachedPage?.pageIndex);
+    if (!uri) return null;
+    const visibleCitationText = pageLabel
+      ? formatSourceLabelWithPage(citationLabel, pageLabel)
+      : citationLabel;
+    return `<a href="${escapeNoteHtml(uri)}">${escapeNoteHtml(visibleCitationText)}</a>`;
+  }
 
   // --- Phase 2: inline citations ---
   result = result.replace(
@@ -416,60 +418,172 @@ function stripTrailingPluginFooter(text: string): string {
   );
 }
 
+const NOTE_QUESTION_TITLE_MAX_LENGTH = 120;
+
+/**
+ * Title text for a note: the first non-empty line of the question as plain
+ * text, whitespace collapsed, cut to 120 characters. `isWholeQuestion` is
+ * false when the question has more lines or the line was cut.
+ */
+function buildNoteQuestionTitle(questionMarkdown: string | undefined): {
+  titleHtml: string;
+  isWholeQuestion: boolean;
+} {
+  const lines = projectMarkdownToPlainLines(questionMarkdown)
+    .split(/\r?\n/)
+    .map((line) => line.replace(/\s+/g, " ").trim())
+    .filter(Boolean);
+  const first = lines[0] || "";
+  if (!first) return { titleHtml: "", isWholeQuestion: true };
+  const cut = first.length > NOTE_QUESTION_TITLE_MAX_LENGTH;
+  const title = cut
+    ? `${first.slice(0, NOTE_QUESTION_TITLE_MAX_LENGTH - 1).trimEnd()}…`
+    : first;
+  return {
+    titleHtml: escapeNoteHtml(title),
+    isWholeQuestion: lines.length === 1 && !cut,
+  };
+}
+
 function wrapAssistantNoteHtml(
   responseHtml: string,
   queryHtml: string,
   source: string,
   timestamp: string,
+  questionMarkdown?: string,
+  headingLevel: 1 | 2 = 1,
+  expandedQuestion = "",
 ): string {
+  const { titleHtml, isWholeQuestion: titleHoldsQuestion } =
+    buildNoteQuestionTitle(questionMarkdown);
+  // Quote expansion adds passages the title cannot show; keep them.
+  const isWholeQuestion =
+    titleHoldsQuestion &&
+    (questionMarkdown || "").trim() === expandedQuestion.trim();
+  // Zotero derives the native title from the first text block. When the note
+  // has a question, it leads as a heading (followed by the full question in a
+  // blockquote if the heading does not hold all of it), then the response,
+  // then the provenance lines. Without a question, the response leads and a
+  // "User query:" block follows the provenance lines.
+  const provenance = `<p><strong>Model response:</strong> ${escapeNoteHtml(source)}</p><p><strong>${escapeNoteHtml(timestamp)}</strong></p>`;
+  if (titleHtml) {
+    const quote =
+      !isWholeQuestion && queryHtml
+        ? `<blockquote>${queryHtml}</blockquote>`
+        : "";
+    return `<h${headingLevel}>${titleHtml}</h${headingLevel}>${quote}<div>${responseHtml}</div>${provenance}${NOTE_FOOTER_HTML}`;
+  }
   const queryBlock = queryHtml
     ? `<p><strong>User query:</strong></p><div>${queryHtml}</div>`
     : "";
-  // Zotero derives the native title from the first text block. Keep the
-  // authored content first and retain export provenance after the response.
-  return `<div>${responseHtml}</div><p><strong>Model response:</strong> ${escapeNoteHtml(source)}</p><p><strong>${escapeNoteHtml(timestamp)}</strong></p>${queryBlock}${NOTE_FOOTER_HTML}`;
+  return `<div>${responseHtml}</div>${provenance}${queryBlock}${NOTE_FOOTER_HTML}`;
 }
 
-function buildAssistantNoteHtml(
-  contentText: string,
-  modelName: string,
-  paperContexts?: PaperContextRef[],
-  quoteCitations?: QuoteCitation[],
-  generatedImagesHtml = "",
-  queryText = "",
-): string {
-  const query = buildQuoteExpandedMarkdown({
-    markdown: sanitizeText(queryText || "").trim(),
-    quoteCitations,
-  });
-  const response = buildQuoteExpandedMarkdown({
-    markdown: sanitizeText(stripTrailingPluginFooter(contentText || "")).trim(),
-    quoteCitations,
-  });
-  const source = modelName.trim() || "unknown";
-  const timestamp = getCurrentLocalTimestamp();
-  let queryHtml = query ? renderRawNoteHtml(query) : "";
-  let responseHtml = response ? renderRawNoteHtml(response) : "";
-  if (queryHtml) {
-    queryHtml = injectCitationLinksIntoNoteHtml(
-      queryHtml,
-      paperContexts,
-      quoteCitations,
-    );
-  }
-  if (responseHtml) {
-    responseHtml = injectCitationLinksIntoNoteHtml(
-      responseHtml,
-      paperContexts,
-      quoteCitations,
-    );
-  }
-  return wrapAssistantNoteHtml(
-    `${responseHtml}${generatedImagesHtml}`,
-    queryHtml,
-    source,
-    timestamp,
+export const NOTE_INCLUDE_USER_PROMPT_PREF = "noteIncludeUserPrompt";
+
+/**
+ * Whether a response saved as a note carries the question that asked for it
+ * (Settings › General). On by default; off saves the response alone.
+ */
+export function includeUserPromptInSavedNotes(): boolean {
+  const value = Zotero.Prefs.get(
+    `${config.prefsPrefix}.${NOTE_INCLUDE_USER_PROMPT_PREF}`,
+    true,
   );
+  return value !== false && `${value ?? ""}`.toLowerCase() !== "false";
+}
+
+/**
+ * Figures an answer places with `[[figure:ID]]` leave the chat as images of
+ * their crops: Markdown file:// images in copied text, embedded note images
+ * in a saved note. Only these crops are imported, never another local link.
+ */
+function answerFigureCropPaths(
+  figures: AnswerFigureIndex | undefined,
+): Set<string> {
+  return new Set(
+    [...(figures?.values() || [])]
+      .filter((figure) => figure.storedPath)
+      .map((figure) => figure.storedPath.replace(/\\/g, "/")),
+  );
+}
+
+/**
+ * Each answer's figures: the conversation's, under the answer's recipes,
+ * once found. A figure not looked for yet (an answer never shown on this
+ * computer) is waited for, so the text gets its image, not its caption.
+ */
+async function messagesAnswerFigures(
+  messages: readonly Message[],
+  figures: AnswerFigureIndex | undefined,
+): Promise<Map<Message, AnswerFigureIndex>> {
+  const out = new Map<Message, AnswerFigureIndex>();
+  for (const message of messages) {
+    if (message.role !== "assistant" || !message.text?.includes("[[figure:"))
+      continue;
+    out.set(
+      message,
+      await settledAnswerFiguresForMessage(message, figures || new Map()),
+    );
+  }
+  return out;
+}
+
+/** The crops the answers' figures show, for answerFigureCropPaths. */
+function messagesAnswerFigureIndex(
+  byMessage: Map<Message, AnswerFigureIndex>,
+): AnswerFigureIndex {
+  const all = new Map<string, AnswerFigure>();
+  let n = 0;
+  for (const index of byMessage.values())
+    for (const figure of index.values()) all.set(`${n++}`, figure);
+  return all;
+}
+
+export async function expandMessagesAnswerFigures(
+  messages: Message[],
+  figures: AnswerFigureIndex | undefined,
+): Promise<Message[]> {
+  return expandWithAnswerFigures(
+    messages,
+    await messagesAnswerFigures(messages, figures),
+  );
+}
+
+function expandWithAnswerFigures(
+  messages: Message[],
+  byMessage: Map<Message, AnswerFigureIndex>,
+): Message[] {
+  return messages.map((message) => {
+    const own = byMessage.get(message);
+    if (!own) return message;
+    const override = message.quoteDisplayOverride;
+    return {
+      ...message,
+      text: expandAnswerFigureTokens(message.text, own),
+      ...(override
+        ? {
+            quoteDisplayOverride: {
+              ...override,
+              markdown: expandAnswerFigureTokens(override.markdown || "", own),
+            },
+          }
+        : {}),
+    };
+  });
+}
+
+/** How many placed figures a saved note still links as files, not images. */
+function countUnembeddedFigureCrops(
+  html: string,
+  paths: ReadonlySet<string>,
+): number {
+  let count = 0;
+  for (const path of paths) {
+    const url = toFileUrl(path);
+    if (url && html.includes(url)) count += 1;
+  }
+  return count;
 }
 
 async function buildAssistantNoteHtmlForSave(
@@ -483,17 +597,28 @@ async function buildAssistantNoteHtmlForSave(
     noteId?: number;
     figureRender?: NoteFigureRenderOptions;
     noteSaveOptions?: NotePersistenceSaveOptions;
+    figureCropPaths?: ReadonlySet<string>;
     timestamp?: string;
+    headingLevel?: 1 | 2;
   } = {},
 ): Promise<string> {
-  const query = buildQuoteExpandedMarkdown({
-    markdown: sanitizeText(queryText || "").trim(),
-    quoteCitations,
-  });
-  const response = buildQuoteExpandedMarkdown({
-    markdown: sanitizeText(stripTrailingPluginFooter(contentText || "")).trim(),
-    quoteCitations,
-  });
+  const savedQueryText = includeUserPromptInSavedNotes() ? queryText : "";
+  const query = buildQuoteExpandedMarkdown(
+    {
+      markdown: sanitizeText(savedQueryText || "").trim(),
+      quoteCitations,
+    },
+    { paragraphCitations: "line-labels" },
+  );
+  const response = buildQuoteExpandedMarkdown(
+    {
+      markdown: sanitizeText(
+        stripTrailingPluginFooter(contentText || ""),
+      ).trim(),
+      quoteCitations,
+    },
+    { paragraphCitations: "line-labels" },
+  );
   const source = modelName.trim() || "unknown";
   const timestamp = options.timestamp || getCurrentLocalTimestamp();
   let queryHtml = query ? await renderRawNoteHtmlForSave(query, options) : "";
@@ -519,6 +644,9 @@ async function buildAssistantNoteHtmlForSave(
     queryHtml,
     source,
     timestamp,
+    sanitizeText(savedQueryText || "").trim(),
+    options.headingLevel,
+    query,
   );
 }
 
@@ -526,10 +654,13 @@ function renderChatMessageHtmlForNote(
   text: string,
   quoteCitations?: QuoteCitation[],
 ): string {
-  const safeText = buildQuoteExpandedMarkdown({
-    markdown: sanitizeText(text || "").trim(),
-    quoteCitations,
-  });
+  const safeText = buildQuoteExpandedMarkdown(
+    {
+      markdown: sanitizeText(text || "").trim(),
+      quoteCitations,
+    },
+    { paragraphCitations: "line-labels" },
+  );
   if (!safeText) return "";
   // Reuse the same markdown-to-note rendering path as single-response save.
   return renderRawNoteHtml(safeText);
@@ -541,16 +672,21 @@ async function renderChatMessageHtmlForNoteSave(
   figureRender: NoteFigureRenderOptions | undefined,
   noteSaveOptions: NotePersistenceSaveOptions | undefined,
   quoteCitations?: QuoteCitation[],
+  figureCropPaths?: ReadonlySet<string>,
 ): Promise<string> {
-  const safeText = buildQuoteExpandedMarkdown({
-    markdown: sanitizeText(text || "").trim(),
-    quoteCitations,
-  });
+  const safeText = buildQuoteExpandedMarkdown(
+    {
+      markdown: sanitizeText(text || "").trim(),
+      quoteCitations,
+    },
+    { paragraphCitations: "line-labels" },
+  );
   if (!safeText) return "";
   return renderRawNoteHtmlForSave(safeText, {
     noteId,
     figureRender,
     noteSaveOptions,
+    figureCropPaths,
   });
 }
 
@@ -641,6 +777,12 @@ function formatSelectedTextLabel(
   if (source === "note-edit") {
     return total === 1 ? "Editing focus" : `Editing focus (${index + 1})`;
   }
+  if (source === "sidechat") {
+    return total === 1 ? t("Side chat") : `${t("Side chat")} (${index + 1})`;
+  }
+  if (source === "inlineask") {
+    return total === 1 ? t("Inline Ask") : `${t("Inline Ask")} (${index + 1})`;
+  }
   if (total === 1) return "Selected text";
   return `Selected text (${index + 1})`;
 }
@@ -674,22 +816,6 @@ function buildFileListHtmlForNote(files: ChatAttachment[]): string {
     })
     .join("");
   return `<div><p>${escapeNoteHtml(formatFileEmbeddedLabel(files))}</p><ul>${items}</ul></div>`;
-}
-
-function collectAttachmentHashes(messages: Message[]): string[] {
-  const hashes = new Set<string>();
-  for (const msg of messages) {
-    const attachments = Array.isArray(msg.attachments) ? msg.attachments : [];
-    for (const attachment of attachments) {
-      if (!attachment || attachment.category === "image") continue;
-      const hash =
-        normalizeAttachmentContentHash(attachment.contentHash) ||
-        extractManagedBlobHash(attachment.storedPath);
-      if (!hash) continue;
-      hashes.add(hash);
-    }
-  }
-  return Array.from(hashes);
 }
 
 async function normalizeHistoryAttachmentsToSharedBlobs(
@@ -762,19 +888,181 @@ async function normalizeHistoryAttachmentsToSharedBlobs(
   return cloned;
 }
 
-export function buildChatHistoryNotePayload(messages: Message[]): {
-  noteHtml: string;
-  noteText: string;
-};
-export function buildChatHistoryNotePayload(
+function buildChatHistoryTitle(messages: Message[]): {
+  headingHtml: string;
+  titleText: string;
+} {
+  const firstUser = messages.find((msg) => msg.role === "user");
+  const { titleHtml } = buildNoteQuestionTitle(firstUser?.text);
+  if (!titleHtml) return { headingHtml: "", titleText: "" };
+  return {
+    headingHtml: `<h1>${titleHtml}</h1>`,
+    titleText: decodeNoteHtmlEntities(titleHtml),
+  };
+}
+
+function prepareChatHistoryNoteEntry(
+  msg: Message,
+  messageIndex: number,
+  generatedImageHtmlByMessageIndex?: Map<number, string>,
+) {
+  // Strip any skill-added footer from assistant messages so chat-history
+  // exports don't end up with "Written by LLM-for-Zotero." repeated for
+  // every saved-as-note assistant turn plus the UI wrapper's own footer.
+  const quoteDisplay =
+    msg.role === "assistant" ? getMessageQuoteDisplay(msg) : null;
+  const rawText = quoteDisplay?.markdown || msg.text || "";
+  const textPreStripped =
+    msg.role === "assistant" ? stripTrailingPluginFooter(rawText) : rawText;
+  const text = sanitizeText(textPreStripped).trim();
+  const selectedTextContexts = normalizeSelectedTextsForNote(
+    msg.selectedTexts,
+    msg.selectedText,
+    msg.selectedTextSources,
+  );
+  const screenshotImages = normalizeScreenshotImagesForNote(
+    msg.screenshotImages,
+  );
+  const fileAttachments = normalizeFileAttachmentsForNote(msg.attachments);
+  const generatedImages =
+    msg.role === "assistant"
+      ? normalizeEmbeddableGeneratedImages(msg.generatedImages)
+      : [];
+  const generatedImageText =
+    msg.role === "assistant"
+      ? formatGeneratedImagesMarkdownForNote(generatedImages)
+      : "";
+  const generatedImageHtml =
+    msg.role === "assistant"
+      ? generatedImageHtmlByMessageIndex?.get(messageIndex) || ""
+      : "";
+  const screenshotCount = screenshotImages.length;
+  if (
+    !text &&
+    !selectedTextContexts.length &&
+    !screenshotCount &&
+    !fileAttachments.length &&
+    !generatedImageText &&
+    !generatedImageHtml
+  ) {
+    return null;
+  }
+  let textWithContext = text;
+  let htmlTextWithContext = text;
+  if (msg.role === "user") {
+    const userBlocks: string[] = [];
+    const userHtmlBlocks: string[] = [];
+    selectedTextContexts.forEach((entry, index) => {
+      const label = formatSelectedTextLabel(
+        entry.source,
+        index,
+        selectedTextContexts.length,
+      );
+      const quoteMd = formatSelectedTextQuoteMarkdown(entry.text, label);
+      userBlocks.push(quoteMd);
+      userHtmlBlocks.push(quoteMd);
+    });
+    if (screenshotCount) {
+      userBlocks.push(formatScreenshotEmbeddedLabel(screenshotCount));
+    }
+    if (fileAttachments.length) {
+      userBlocks.push(formatFileEmbeddedLabel(fileAttachments));
+    }
+    if (text) {
+      userBlocks.push(text);
+      userHtmlBlocks.push(text);
+    }
+    textWithContext = userBlocks.join("\n\n");
+    htmlTextWithContext = userHtmlBlocks.join("\n\n");
+  } else if (generatedImageText) {
+    textWithContext = [textWithContext, generatedImageText]
+      .filter(Boolean)
+      .join("\n\n");
+  }
+  const speaker =
+    msg.role === "user"
+      ? "user"
+      : sanitizeText(msg.modelName || "").trim() || "model";
+  const screenshotHtml =
+    msg.role === "user"
+      ? buildScreenshotImagesHtmlForNote(screenshotImages)
+      : "";
+  const fileHtml =
+    msg.role === "user" ? buildFileListHtmlForNote(fileAttachments) : "";
+  const exportedText =
+    msg.role === "assistant"
+      ? buildQuoteExpandedMarkdown(
+          {
+            markdown: textWithContext,
+            quoteCitations: quoteDisplay?.quoteCitations,
+          },
+          { paragraphCitations: "line-labels" },
+        )
+      : textWithContext;
+  return {
+    quoteDisplay,
+    htmlTextWithContext,
+    speaker,
+    screenshotHtml,
+    fileHtml,
+    generatedImageHtml,
+    exportedText,
+  };
+}
+
+function finalizeChatHistoryNotePayload(
   messages: Message[],
-  options: {
-    generatedImageHtmlByMessageIndex?: Map<number, string>;
-  },
-): {
-  noteHtml: string;
-  noteText: string;
-};
+  timestamp: string,
+  textLines: string[],
+  htmlBlocks: string[],
+): { noteHtml: string; noteText: string } {
+  const chatTitle = buildChatHistoryTitle(messages);
+  const noteText = [chatTitle.titleText, textLines.join("\n\n")]
+    .filter(Boolean)
+    .join("\n\n");
+  const bodyHtml = htmlBlocks.join("<hr/>");
+  return {
+    noteText,
+    noteHtml: `${chatTitle.headingHtml}<p><strong>Chat history saved at ${escapeNoteHtml(timestamp)}</strong></p><div>${bodyHtml}</div>${NOTE_FOOTER_HTML}`,
+  };
+}
+
+function pushRenderedChatHistoryNoteEntry(
+  msg: Message,
+  entry: NonNullable<ReturnType<typeof prepareChatHistoryNoteEntry>>,
+  renderedRaw: string,
+  lastUserPaperContexts: PaperContextRef[] | undefined,
+  textLines: string[],
+  htmlBlocks: string[],
+): PaperContextRef[] | undefined {
+  let rendered = renderedRaw;
+  if (msg.role === "assistant" && rendered) {
+    rendered = injectCitationLinksIntoNoteHtml(
+      rendered,
+      lastUserPaperContexts,
+      entry.quoteDisplay?.quoteCitations,
+    );
+  }
+  const nextPaperContexts =
+    msg.role === "user"
+      ? getMessageCitationPaperContexts(msg)
+      : lastUserPaperContexts;
+  if (
+    !rendered &&
+    !entry.screenshotHtml &&
+    !entry.fileHtml &&
+    !entry.generatedImageHtml
+  ) {
+    return nextPaperContexts;
+  }
+  textLines.push(`${entry.speaker}: ${entry.exportedText}`);
+  const renderedBlock = rendered ? `<div>${rendered}</div>` : "";
+  htmlBlocks.push(
+    `<p><strong>${escapeNoteHtml(entry.speaker)}:</strong></p>${renderedBlock}${entry.screenshotHtml}${entry.fileHtml}${entry.generatedImageHtml}`,
+  );
+  return nextPaperContexts;
+}
+
 export function buildChatHistoryNotePayload(
   messages: Message[],
   options: {
@@ -788,143 +1076,33 @@ export function buildChatHistoryNotePayload(
   const textLines: string[] = [];
   const htmlBlocks: string[] = [];
   let lastUserPaperContexts: PaperContextRef[] | undefined;
-  for (
-    let messageIndex = 0;
-    messageIndex < messages.length;
-    messageIndex += 1
-  ) {
-    const msg = messages[messageIndex]!;
-    // Strip any skill-added footer from assistant messages so chat-history
-    // exports don't end up with "Written by LLM-for-Zotero." repeated for
-    // every saved-as-note assistant turn plus the UI wrapper's own footer.
-    const quoteDisplay =
-      msg.role === "assistant" ? getMessageQuoteDisplay(msg) : null;
-    const rawText = quoteDisplay?.markdown || msg.text || "";
-    const textPreStripped =
-      msg.role === "assistant" ? stripTrailingPluginFooter(rawText) : rawText;
-    const text = sanitizeText(textPreStripped).trim();
-    const selectedTextContexts = normalizeSelectedTextsForNote(
-      msg.selectedTexts,
-      msg.selectedText,
-      msg.selectedTextSources,
+  for (let i = 0; i < messages.length; i += 1) {
+    const msg = messages[i]!;
+    const entry = prepareChatHistoryNoteEntry(
+      msg,
+      i,
+      options.generatedImageHtmlByMessageIndex,
     );
-    const screenshotImages = normalizeScreenshotImagesForNote(
-      msg.screenshotImages,
+    if (!entry) continue;
+    const rendered = renderChatMessageHtmlForNote(
+      entry.htmlTextWithContext,
+      entry.quoteDisplay?.quoteCitations || undefined,
     );
-    const fileAttachments = normalizeFileAttachmentsForNote(msg.attachments);
-    const generatedImages =
-      msg.role === "assistant"
-        ? normalizeEmbeddableGeneratedImages(msg.generatedImages)
-        : [];
-    const generatedImageText =
-      msg.role === "assistant"
-        ? formatGeneratedImagesMarkdownForNote(generatedImages)
-        : "";
-    const generatedImageHtml =
-      msg.role === "assistant"
-        ? options.generatedImageHtmlByMessageIndex?.get(messageIndex) || ""
-        : "";
-    const screenshotCount = screenshotImages.length;
-    if (
-      !text &&
-      !selectedTextContexts.length &&
-      !screenshotCount &&
-      !fileAttachments.length &&
-      !generatedImageText &&
-      !generatedImageHtml
-    )
-      continue;
-    let textWithContext = text;
-    let htmlTextWithContext = text;
-    if (msg.role === "user") {
-      const userBlocks: string[] = [];
-      const userHtmlBlocks: string[] = [];
-      if (selectedTextContexts.length === 1) {
-        const entry = selectedTextContexts[0];
-        const label = formatSelectedTextLabel(
-          entry.source,
-          0,
-          selectedTextContexts.length,
-        );
-        userBlocks.push(formatSelectedTextQuoteMarkdown(entry.text, label));
-        userHtmlBlocks.push(formatSelectedTextQuoteMarkdown(entry.text, label));
-      } else if (selectedTextContexts.length > 1) {
-        selectedTextContexts.forEach((entry, index) => {
-          const label = formatSelectedTextLabel(
-            entry.source,
-            index,
-            selectedTextContexts.length,
-          );
-          userBlocks.push(formatSelectedTextQuoteMarkdown(entry.text, label));
-          userHtmlBlocks.push(
-            formatSelectedTextQuoteMarkdown(entry.text, label),
-          );
-        });
-      }
-      if (screenshotCount) {
-        userBlocks.push(formatScreenshotEmbeddedLabel(screenshotCount));
-      }
-      if (fileAttachments.length) {
-        userBlocks.push(formatFileEmbeddedLabel(fileAttachments));
-      }
-      if (text) {
-        userBlocks.push(text);
-        userHtmlBlocks.push(text);
-      }
-      textWithContext = userBlocks.join("\n\n");
-      htmlTextWithContext = userHtmlBlocks.join("\n\n");
-    } else if (generatedImageText) {
-      textWithContext = [textWithContext, generatedImageText]
-        .filter(Boolean)
-        .join("\n\n");
-    }
-    const speaker =
-      msg.role === "user"
-        ? "user"
-        : sanitizeText(msg.modelName || "").trim() || "model";
-    const screenshotHtml =
-      msg.role === "user"
-        ? buildScreenshotImagesHtmlForNote(screenshotImages)
-        : "";
-    const fileHtml =
-      msg.role === "user" ? buildFileListHtmlForNote(fileAttachments) : "";
-    let rendered = renderChatMessageHtmlForNote(
-      htmlTextWithContext,
-      quoteDisplay?.quoteCitations || undefined,
-    );
-    // For assistant messages, inject citation links using the preceding
-    // user message's paper contexts so citations become clickable in the note.
-    if (msg.role === "assistant" && rendered) {
-      rendered = injectCitationLinksIntoNoteHtml(
-        rendered,
-        lastUserPaperContexts,
-        quoteDisplay?.quoteCitations,
-      );
-    }
-    const exportedText =
-      msg.role === "assistant"
-        ? buildQuoteExpandedMarkdown({
-            markdown: textWithContext,
-            quoteCitations: quoteDisplay?.quoteCitations,
-          })
-        : textWithContext;
-    if (msg.role === "user") {
-      lastUserPaperContexts = getMessageCitationPaperContexts(msg);
-    }
-    if (!rendered && !screenshotHtml && !fileHtml && !generatedImageHtml)
-      continue;
-    textLines.push(`${speaker}: ${exportedText}`);
-    const renderedBlock = rendered ? `<div>${rendered}</div>` : "";
-    htmlBlocks.push(
-      `<p><strong>${escapeNoteHtml(speaker)}:</strong></p>${renderedBlock}${screenshotHtml}${fileHtml}${generatedImageHtml}`,
+    lastUserPaperContexts = pushRenderedChatHistoryNoteEntry(
+      msg,
+      entry,
+      rendered,
+      lastUserPaperContexts,
+      textLines,
+      htmlBlocks,
     );
   }
-  const noteText = textLines.join("\n\n");
-  const bodyHtml = htmlBlocks.join("<hr/>");
-  return {
-    noteText,
-    noteHtml: `<p><strong>Chat history saved at ${escapeNoteHtml(timestamp)}</strong></p><div>${bodyHtml}</div>${NOTE_FOOTER_HTML}`,
-  };
+  return finalizeChatHistoryNotePayload(
+    messages,
+    timestamp,
+    textLines,
+    htmlBlocks,
+  );
 }
 
 async function buildChatHistoryNotePayloadForSave(
@@ -933,6 +1111,7 @@ async function buildChatHistoryNotePayloadForSave(
     noteId: number;
     generatedImageHtmlByMessageIndex?: Map<number, string>;
     figureRender?: NoteFigureRenderOptions;
+    figureCropPaths?: ReadonlySet<string>;
     noteSaveOptions?: NotePersistenceSaveOptions;
     timestamp?: string;
   },
@@ -944,141 +1123,37 @@ async function buildChatHistoryNotePayloadForSave(
   const textLines: string[] = [];
   const htmlBlocks: string[] = [];
   let lastUserPaperContexts: PaperContextRef[] | undefined;
-  for (
-    let messageIndex = 0;
-    messageIndex < messages.length;
-    messageIndex += 1
-  ) {
-    const msg = messages[messageIndex]!;
-    const quoteDisplay =
-      msg.role === "assistant" ? getMessageQuoteDisplay(msg) : null;
-    const rawText = quoteDisplay?.markdown || msg.text || "";
-    const textPreStripped =
-      msg.role === "assistant" ? stripTrailingPluginFooter(rawText) : rawText;
-    const text = sanitizeText(textPreStripped).trim();
-    const selectedTextContexts = normalizeSelectedTextsForNote(
-      msg.selectedTexts,
-      msg.selectedText,
-      msg.selectedTextSources,
+  for (let i = 0; i < messages.length; i += 1) {
+    const msg = messages[i]!;
+    const entry = prepareChatHistoryNoteEntry(
+      msg,
+      i,
+      options.generatedImageHtmlByMessageIndex,
     );
-    const screenshotImages = normalizeScreenshotImagesForNote(
-      msg.screenshotImages,
-    );
-    const fileAttachments = normalizeFileAttachmentsForNote(msg.attachments);
-    const generatedImages =
-      msg.role === "assistant"
-        ? normalizeEmbeddableGeneratedImages(msg.generatedImages)
-        : [];
-    const generatedImageText =
-      msg.role === "assistant"
-        ? formatGeneratedImagesMarkdownForNote(generatedImages)
-        : "";
-    const generatedImageHtml =
-      msg.role === "assistant"
-        ? options.generatedImageHtmlByMessageIndex?.get(messageIndex) || ""
-        : "";
-    const screenshotCount = screenshotImages.length;
-    if (
-      !text &&
-      !selectedTextContexts.length &&
-      !screenshotCount &&
-      !fileAttachments.length &&
-      !generatedImageText &&
-      !generatedImageHtml
-    )
-      continue;
-    let textWithContext = text;
-    let htmlTextWithContext = text;
-    if (msg.role === "user") {
-      const userBlocks: string[] = [];
-      const userHtmlBlocks: string[] = [];
-      if (selectedTextContexts.length === 1) {
-        const entry = selectedTextContexts[0];
-        const label = formatSelectedTextLabel(
-          entry.source,
-          0,
-          selectedTextContexts.length,
-        );
-        userBlocks.push(formatSelectedTextQuoteMarkdown(entry.text, label));
-        userHtmlBlocks.push(formatSelectedTextQuoteMarkdown(entry.text, label));
-      } else if (selectedTextContexts.length > 1) {
-        selectedTextContexts.forEach((entry, index) => {
-          const label = formatSelectedTextLabel(
-            entry.source,
-            index,
-            selectedTextContexts.length,
-          );
-          userBlocks.push(formatSelectedTextQuoteMarkdown(entry.text, label));
-          userHtmlBlocks.push(
-            formatSelectedTextQuoteMarkdown(entry.text, label),
-          );
-        });
-      }
-      if (screenshotCount) {
-        userBlocks.push(formatScreenshotEmbeddedLabel(screenshotCount));
-      }
-      if (fileAttachments.length) {
-        userBlocks.push(formatFileEmbeddedLabel(fileAttachments));
-      }
-      if (text) {
-        userBlocks.push(text);
-        userHtmlBlocks.push(text);
-      }
-      textWithContext = userBlocks.join("\n\n");
-      htmlTextWithContext = userHtmlBlocks.join("\n\n");
-    } else if (generatedImageText) {
-      textWithContext = [textWithContext, generatedImageText]
-        .filter(Boolean)
-        .join("\n\n");
-    }
-    const speaker =
-      msg.role === "user"
-        ? "user"
-        : sanitizeText(msg.modelName || "").trim() || "model";
-    const screenshotHtml =
-      msg.role === "user"
-        ? buildScreenshotImagesHtmlForNote(screenshotImages)
-        : "";
-    const fileHtml =
-      msg.role === "user" ? buildFileListHtmlForNote(fileAttachments) : "";
-    let rendered = await renderChatMessageHtmlForNoteSave(
-      htmlTextWithContext,
+    if (!entry) continue;
+    const rendered = await renderChatMessageHtmlForNoteSave(
+      entry.htmlTextWithContext,
       options.noteId,
       options.figureRender,
       options.noteSaveOptions,
-      quoteDisplay?.quoteCitations || undefined,
+      entry.quoteDisplay?.quoteCitations || undefined,
+      options.figureCropPaths,
     );
-    if (msg.role === "assistant" && rendered) {
-      rendered = injectCitationLinksIntoNoteHtml(
-        rendered,
-        lastUserPaperContexts,
-        quoteDisplay?.quoteCitations,
-      );
-    }
-    const exportedText =
-      msg.role === "assistant"
-        ? buildQuoteExpandedMarkdown({
-            markdown: textWithContext,
-            quoteCitations: quoteDisplay?.quoteCitations,
-          })
-        : textWithContext;
-    if (msg.role === "user") {
-      lastUserPaperContexts = getMessageCitationPaperContexts(msg);
-    }
-    if (!rendered && !screenshotHtml && !fileHtml && !generatedImageHtml)
-      continue;
-    textLines.push(`${speaker}: ${exportedText}`);
-    const renderedBlock = rendered ? `<div>${rendered}</div>` : "";
-    htmlBlocks.push(
-      `<p><strong>${escapeNoteHtml(speaker)}:</strong></p>${renderedBlock}${screenshotHtml}${fileHtml}${generatedImageHtml}`,
+    lastUserPaperContexts = pushRenderedChatHistoryNoteEntry(
+      msg,
+      entry,
+      rendered,
+      lastUserPaperContexts,
+      textLines,
+      htmlBlocks,
     );
   }
-  const noteText = textLines.join("\n\n");
-  const bodyHtml = htmlBlocks.join("<hr/>");
-  return {
-    noteText,
-    noteHtml: `<p><strong>Chat history saved at ${escapeNoteHtml(timestamp)}</strong></p><div>${bodyHtml}</div>${NOTE_FOOTER_HTML}`,
-  };
+  return finalizeChatHistoryNotePayload(
+    messages,
+    timestamp,
+    textLines,
+    htmlBlocks,
+  );
 }
 
 export type AssistantResponseNoteDestination =
@@ -1110,6 +1185,8 @@ export async function createAssistantResponseNote(params: {
   quoteCitations?: QuoteCitation[];
   generatedImages?: GeneratedChatImage[];
   figureRender?: NoteFigureRenderOptions;
+  /** The figures the answer's `[[figure:ID]]` tokens place. */
+  answerFigures?: AnswerFigureIndex;
 }): Promise<AssistantResponseNoteResult> {
   let libraryID = 0;
   let parentId: number | undefined;
@@ -1132,6 +1209,15 @@ export async function createAssistantResponseNote(params: {
   const generatedImages = normalizeEmbeddableGeneratedImages(
     params.generatedImages,
   );
+  // Figures still being found are waited for: a note cannot redraw.
+  const answerFigures = await settleAnswerFigures(
+    params.answerFigures || new Map(),
+  );
+  const contentText = expandAnswerFigureTokens(
+    params.contentText,
+    answerFigures,
+  );
+  const figureCropPaths = answerFigureCropPaths(answerFigures);
   const buildHtml = async (
     noteId?: number,
     noteSaveOptions?: NotePersistenceSaveOptions,
@@ -1157,7 +1243,7 @@ export async function createAssistantResponseNote(params: {
       }
     }
     const html = await buildAssistantNoteHtmlForSave(
-      params.contentText,
+      contentText,
       params.modelName,
       params.paperContexts,
       params.quoteCitations,
@@ -1167,9 +1253,16 @@ export async function createAssistantResponseNote(params: {
         noteId,
         figureRender: params.figureRender,
         noteSaveOptions,
+        figureCropPaths,
         timestamp,
       },
     );
+    const unembeddedFigures = noteId
+      ? countUnembeddedFigureCrops(html, figureCropPaths)
+      : 0;
+    if (unembeddedFigures) {
+      warnings?.push(`${unembeddedFigures} figure(s) could not be embedded`);
+    }
     if (
       noteId &&
       containsVisualFigures &&
@@ -1204,7 +1297,7 @@ export async function createAssistantResponseNote(params: {
   }
   const containsVisualFigures =
     containsVisualFigureFences(params.queryText || "") ||
-    containsVisualFigureFences(params.contentText || "");
+    containsVisualFigureFences(contentText || "");
   const initialHtml = await buildHtml();
   const persisted = await createFinalizedZoteroNote({
     note,
@@ -1284,7 +1377,10 @@ export async function createNoteFromAssistantText(
   const generatedImages = normalizeEmbeddableGeneratedImages(
     options.generatedImages,
   );
-  const buildHtml = async (noteId?: number): Promise<string> => {
+  const buildHtml = async (
+    noteId?: number,
+    headingLevel?: 1 | 2,
+  ): Promise<string> => {
     const generatedImagesHtml =
       noteId && generatedImages.length
         ? await buildGeneratedImagesHtmlForNote(generatedImages, noteId)
@@ -1299,6 +1395,7 @@ export async function createNoteFromAssistantText(
       {
         noteId,
         figureRender: options.figureRender,
+        headingLevel,
       },
     );
   };
@@ -1309,8 +1406,11 @@ export async function createNoteFromAssistantText(
     const existingNote = getTrackedAssistantNoteForParent(parentId);
     if (existingNote) {
       try {
-        const html = await buildHtml(existingNote.id);
-        const appendedHtml = appendNoteHtml(existingNote.getNote() || "", html);
+        const html = await buildHtml(existingNote.id, 2);
+        const appendedHtml = appendNoteHtml(
+          await readNativeNoteHtml(existingNote),
+          html,
+        );
         // Verified write: a silently lost saveTx (the #327 failure class)
         // throws here, falling through to create a new note instead of
         // reporting a success that never reached the database.
@@ -1446,34 +1546,49 @@ export type ChatHistoryNoteResult = {
   createdNoteReceipt?: CreatedZoteroNoteReceipt;
 };
 
-export async function createNoteFromChatHistory(
-  item: Zotero.Item,
-  history: Message[],
-  options: {
-    figureRender?: NoteFigureRenderOptions;
-  } = {},
-): Promise<ChatHistoryNoteResult> {
-  const parentItem = resolveParentItemForNoteTarget(item);
-  const parentId = parentItem?.id;
-  if (!parentItem || !parentId) {
-    throw new Error("No parent item available for note creation");
-  }
-  const normalizedHistory =
-    await normalizeHistoryAttachmentsToSharedBlobs(history);
+type ChatHistoryNoteLogMessages = {
+  savedWithWarnings: (noteId: number) => string;
+  attachmentRefsFailed: string;
+  attachmentGcFailed: string;
+  created: (noteId: number) => string;
+};
+
+/**
+ * Creates one brand-new note from a chat history. The caller validates its
+ * target before this runs, so a rejected target never normalizes attachments.
+ */
+async function createChatHistoryNote(params: {
+  history: Message[];
+  figureRender?: NoteFigureRenderOptions;
+  answerFigures?: AnswerFigureIndex;
+  assignTarget: (note: Zotero.Item) => void;
+  logMessages: ChatHistoryNoteLogMessages;
+}): Promise<ChatHistoryNoteResult> {
+  const { figureRender, logMessages } = params;
+  const history = await normalizeHistoryAttachmentsToSharedBlobs(
+    params.history,
+  );
+  const figuresByMessage = await messagesAnswerFigures(
+    history,
+    params.answerFigures,
+  );
+  const normalizedHistory = expandWithAnswerFigures(history, figuresByMessage);
+  const figureCropPaths = answerFigureCropPaths(
+    messagesAnswerFigureIndex(figuresByMessage),
+  );
   const containsVisualFigures =
-    Boolean(options.figureRender?.doc) &&
+    Boolean(figureRender?.doc) &&
     chatHistoryContainsVisualFigures(normalizedHistory);
   const expectedGeneratedImageCount =
     countChatHistoryGeneratedImages(normalizedHistory);
   const initialPayload = buildChatHistoryNotePayload(normalizedHistory);
 
-  // Chat history export always creates a brand-new, standalone note.
+  // Chat history export always creates a brand-new note.
   // It does NOT append to the tracked assistant note and does NOT
   // update the tracked note ID, so single-response "Save as note"
   // keeps its own append chain undisturbed.
   const note = new Zotero.Item("note");
-  note.libraryID = parentItem.libraryID;
-  note.parentID = parentId;
+  params.assignTarget(note);
   const persisted = await createFinalizedZoteroNote({
     note,
     initialHtml: initialPayload.noteHtml,
@@ -1489,7 +1604,8 @@ export async function createNoteFromChatHistory(
         {
           noteId,
           generatedImageHtmlByMessageIndex,
-          figureRender: options.figureRender,
+          figureRender,
+          figureCropPaths,
           noteSaveOptions: saveOptions,
           timestamp: formatZoteroDateAddedForNote(
             createdNoteMetadata?.system?.dateAdded,
@@ -1517,31 +1633,33 @@ export async function createNoteFromChatHistory(
       ) {
         warnings.push("One or more visual figures could not be embedded");
       }
+      const unembeddedFigures = countUnembeddedFigureCrops(
+        payload.noteHtml,
+        figureCropPaths,
+      );
+      if (unembeddedFigures) {
+        warnings.push(`${unembeddedFigures} figure(s) could not be embedded`);
+      }
       return { html: payload.noteHtml, warnings };
     },
     log: (message, error) => appLogger.warn(message, error),
   });
   const noteId = persisted.noteId;
   if (persisted.warnings.length) {
-    appLogger.warn(
-      `LLM: Chat history note ${noteId} saved with warnings:`,
-      persisted.warnings,
-    );
+    appLogger.warn(logMessages.savedWithWarnings(noteId), persisted.warnings);
   }
-  const attachmentHashes = collectAttachmentHashes(normalizedHistory);
+  const attachmentHashes = messageFileHashes(normalizedHistory);
   try {
     await replaceOwnerAttachmentRefs("note", noteId, attachmentHashes);
   } catch (err) {
-    appLogger.warn("LLM: Failed to persist note attachment refs", err);
+    appLogger.warn(logMessages.attachmentRefsFailed, err);
   }
   void collectAndDeleteUnreferencedBlobs(ATTACHMENT_GC_MIN_AGE_MS).catch(
     (err) => {
-      appLogger.warn("LLM: Attachment GC after note export failed", err);
+      appLogger.warn(logMessages.attachmentGcFailed, err);
     },
   );
-  appLogger.info(
-    `LLM: Created chat history note ${noteId} for parent ${parentId}`,
-  );
+  appLogger.info(logMessages.created(noteId));
   return {
     noteId,
     warnings: persisted.warnings.length ? persisted.warnings : undefined,
@@ -1551,11 +1669,44 @@ export async function createNoteFromChatHistory(
   };
 }
 
+export async function createNoteFromChatHistory(
+  item: Zotero.Item,
+  history: Message[],
+  options: {
+    figureRender?: NoteFigureRenderOptions;
+    answerFigures?: AnswerFigureIndex;
+  } = {},
+): Promise<ChatHistoryNoteResult> {
+  const parentItem = resolveParentItemForNoteTarget(item);
+  const parentId = parentItem?.id;
+  if (!parentItem || !parentId) {
+    throw new Error("No parent item available for note creation");
+  }
+  return createChatHistoryNote({
+    history,
+    figureRender: options.figureRender,
+    answerFigures: options.answerFigures,
+    assignTarget: (note) => {
+      note.libraryID = parentItem.libraryID;
+      note.parentID = parentId;
+    },
+    logMessages: {
+      savedWithWarnings: (noteId) =>
+        `LLM: Chat history note ${noteId} saved with warnings:`,
+      attachmentRefsFailed: "LLM: Failed to persist note attachment refs",
+      attachmentGcFailed: "LLM: Attachment GC after note export failed",
+      created: (noteId) =>
+        `LLM: Created chat history note ${noteId} for parent ${parentId}`,
+    },
+  });
+}
+
 export async function createStandaloneNoteFromChatHistory(
   libraryID: number,
   history: Message[],
   options: {
     figureRender?: NoteFigureRenderOptions;
+    answerFigures?: AnswerFigureIndex;
   } = {},
 ): Promise<ChatHistoryNoteResult> {
   const normalizedLibraryID = Number.isFinite(libraryID)
@@ -1564,95 +1715,22 @@ export async function createStandaloneNoteFromChatHistory(
   if (normalizedLibraryID <= 0) {
     throw new Error("Invalid library ID for standalone note export");
   }
-  const normalizedHistory =
-    await normalizeHistoryAttachmentsToSharedBlobs(history);
-  const containsVisualFigures =
-    Boolean(options.figureRender?.doc) &&
-    chatHistoryContainsVisualFigures(normalizedHistory);
-  const expectedGeneratedImageCount =
-    countChatHistoryGeneratedImages(normalizedHistory);
-  const initialPayload = buildChatHistoryNotePayload(normalizedHistory);
-  const note = new Zotero.Item("note");
-  note.libraryID = normalizedLibraryID;
-  const persisted = await createFinalizedZoteroNote({
-    note,
-    initialHtml: initialPayload.noteHtml,
-    finalize: async ({ noteId, saveOptions, createdNoteMetadata }) => {
-      const generatedImageHtmlByMessageIndex =
-        await buildGeneratedImageHtmlByMessageIndex(
-          normalizedHistory,
-          noteId,
-          saveOptions,
-        );
-      const payload = await buildChatHistoryNotePayloadForSave(
-        normalizedHistory,
-        {
-          noteId,
-          generatedImageHtmlByMessageIndex,
-          figureRender: options.figureRender,
-          noteSaveOptions: saveOptions,
-          timestamp: formatZoteroDateAddedForNote(
-            createdNoteMetadata?.system?.dateAdded,
-          ),
-        },
-      );
-      const embeddedGeneratedImageCount = Array.from(
-        generatedImageHtmlByMessageIndex.values(),
-      ).reduce(
-        (count, html) =>
-          count + (html.match(/data-attachment-key=/g)?.length || 0),
-        0,
-      );
-      const warnings: string[] = [];
-      if (embeddedGeneratedImageCount < expectedGeneratedImageCount) {
-        warnings.push(
-          `${expectedGeneratedImageCount - embeddedGeneratedImageCount} generated image(s) could not be embedded`,
-        );
-      }
-      if (
-        containsVisualFigures &&
-        /(?:Mermaid diagram|SVG figure) could not be saved as an image/i.test(
-          payload.noteHtml,
-        )
-      ) {
-        warnings.push("One or more visual figures could not be embedded");
-      }
-      return { html: payload.noteHtml, warnings };
+  return createChatHistoryNote({
+    history,
+    figureRender: options.figureRender,
+    answerFigures: options.answerFigures,
+    assignTarget: (note) => {
+      note.libraryID = normalizedLibraryID;
     },
-    log: (message, error) => appLogger.warn(message, error),
-  });
-  const noteId = persisted.noteId;
-  if (persisted.warnings.length) {
-    appLogger.warn(
-      `LLM: Standalone chat history note ${noteId} saved with warnings:`,
-      persisted.warnings,
-    );
-  }
-  const attachmentHashes = collectAttachmentHashes(normalizedHistory);
-  try {
-    await replaceOwnerAttachmentRefs("note", noteId, attachmentHashes);
-  } catch (err) {
-    appLogger.warn(
-      "LLM: Failed to persist standalone note attachment refs",
-      err,
-    );
-  }
-  void collectAndDeleteUnreferencedBlobs(ATTACHMENT_GC_MIN_AGE_MS).catch(
-    (err) => {
-      appLogger.warn(
+    logMessages: {
+      savedWithWarnings: (noteId) =>
+        `LLM: Standalone chat history note ${noteId} saved with warnings:`,
+      attachmentRefsFailed:
+        "LLM: Failed to persist standalone note attachment refs",
+      attachmentGcFailed:
         "LLM: Attachment GC after standalone note export failed",
-        err,
-      );
+      created: (noteId) =>
+        `LLM: Created standalone chat history note ${noteId} in library ${normalizedLibraryID}`,
     },
-  );
-  appLogger.info(
-    `LLM: Created standalone chat history note ${noteId} in library ${normalizedLibraryID}`,
-  );
-  return {
-    noteId,
-    warnings: persisted.warnings.length ? persisted.warnings : undefined,
-    ...(persisted.createdNoteReceipt
-      ? { createdNoteReceipt: persisted.createdNoteReceipt }
-      : {}),
-  };
+  });
 }

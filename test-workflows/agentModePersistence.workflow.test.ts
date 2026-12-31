@@ -43,7 +43,7 @@ function getWorkflowTestApi(): WorkflowTestApi {
   return api as WorkflowTestApi;
 }
 
-describe("workflow: agent mode persistence", function () {
+describe("workflow: Agent default and saved Papers mode", function () {
   this.timeout(30000);
 
   let api: WorkflowTestApi;
@@ -72,188 +72,119 @@ describe("workflow: agent mode persistence", function () {
     return fixture;
   }
 
-  it("keeps the composer and hollow context gauge visible while the status strip wraps", async function () {
+  it("keeps the footer visible and the context gauge hollow before the first message", async function () {
     await withPrefs(AGENT_MODE_PREFS, async () => {
       const paper = await createPaper("Agent Blank Footer Paper");
       const panel = await api.renderPanelForItem(paper.parentItemId);
-      const win = Zotero.getMainWindow();
-      const body = win.document.querySelector<HTMLElement>(
-        `[data-workflow-panel-id="${panel.panelId}"]`,
-      )!;
-      const tools = body.querySelector<HTMLDetailsElement>(
-        "#llm-conversation-tools",
-      )!;
-      const summary = tools.querySelector<HTMLElement>("summary")!;
-      const status = body.querySelector<HTMLElement>(".llm-run-status-strip")!;
-      const gauge = body.querySelector<HTMLElement>(
-        "#llm-model-controls #llm-context-gauge",
-      )!;
-      const send = body.querySelector<HTMLElement>(".llm-actions #llm-send")!;
-      const permission = tools.querySelector<HTMLElement>(
-        "#llm-permission-toggle",
-      )!;
 
-      // The fork puts the gauge next to Send, permissions in More, and the
-      // live status in a separate row that takes no space when idle.
-      const assertToolbar = (
-        state: Awaited<ReturnType<typeof api.getDiagnostics>>,
-      ) => {
-        const circle = gauge.getBoundingClientRect();
-        const button = send.getBoundingClientRect();
-        assert.isAbove(button.width, 0);
-        assert.isAbove(circle.width, 0);
-        assert.equal(circle.height, circle.width);
-        assert.closeTo(
-          circle.width,
-          Number.parseFloat(state.statusFontSize!),
-          0.01,
-        );
-        assert.isAtMost(circle.right, button.left);
-        assert.closeTo(
-          circle.top + circle.height / 2,
-          button.top + button.height / 2,
-          0.5,
-        );
-        assert.isAbove(state.contextGaugeInnerWidth!, 0);
-        assert.isBelow(state.contextGaugeInnerWidth!, circle.width);
-        // Resolve the theme token through Gecko so both color schemes work.
-        const reference = body.ownerDocument.createElement("span");
-        reference.style.backgroundColor = "var(--llm-slate3)";
-        gauge.append(reference);
-        try {
-          assert.equal(
-            state.contextGaugeInnerBackground,
-            win.getComputedStyle(reference)!.backgroundColor,
-          );
-          assert.notEqual(
-            state.contextGaugeInnerBackground,
-            win.getComputedStyle(gauge)!.backgroundColor,
-          );
-        } finally {
-          reference.remove();
-        }
-      };
-
-      const blankChat = await api.getDiagnostics(panel.panelId);
-      assert.equal(blankChat.runtimeMode, "chat");
-      assert.isTrue(blankChat.startPageActive);
-      assert.isFalse(blankChat.statusBarVisible);
-      assert.equal(status.getAttribute("aria-hidden"), "true");
-      assert.equal(status.getBoundingClientRect().height, 0);
-      assert.isFalse(blankChat.permissionControlVisible);
-      assertToolbar(blankChat);
-
-      const blankAgent = await api.clickPanelRuntimeModeToggle(panel.panelId);
+      // The built-in runtime opens in Agent mode with no toggle press.
+      const blankAgent = await api.getDiagnostics(panel.panelId);
       assert.equal(blankAgent.runtimeMode, "agent");
       assert.isTrue(blankAgent.startPageActive);
       assert.isTrue(blankAgent.statusBarVisible);
-      assert.isAbove(status.getBoundingClientRect().height, 0);
-      assert.isFalse(status.hasAttribute("aria-hidden"));
       assert.isTrue(blankAgent.permissionControlVisible);
       assert.equal(blankAgent.permissionModeText, "auto");
-      assertToolbar(blankAgent);
-
-      summary.click();
-      assert.isTrue(tools.open);
-      assert.isAbove(permission.getBoundingClientRect().width, 0);
       assert.equal(
         blankAgent.permissionModeFontSize,
-        win.getComputedStyle(tools)!.fontSize,
+        blankAgent.statusFontSize,
       );
-
-      const width = 220;
-      const single = await api.measurePanelFooterLayout(panel.panelId, {
-        width,
-        statusText: "Ready",
-      });
-      const wrapped = await api.measurePanelFooterLayout(panel.panelId, {
-        width,
+      assert.closeTo(
+        blankAgent.contextGaugeWidth || 0,
+        Number.parseFloat(blankAgent.permissionModeFontSize || "0"),
+        0.01,
+      );
+      assert.isBelow(
+        blankAgent.contextGaugeInnerWidth || 0,
+        blankAgent.contextGaugeWidth || 0,
+      );
+      assert.equal(
+        blankAgent.contextGaugeInnerBackground,
+        blankAgent.panelBackground,
+      );
+      const wrappedFooter = await api.measurePanelFooterLayout(panel.panelId, {
+        width: 220,
         statusText:
           "This intentionally long status message must wrap onto additional lines without moving the permission and context controls.",
       });
-      assert.isFalse(single.statusWrapped);
-      assert.isTrue(wrapped.statusWrapped);
-      assert.isAbove(wrapped.statusHeight, single.statusHeight);
+      assert.isTrue(wrappedFooter.statusWrapped);
+      assert.isTrue(wrappedFooter.controlsPinnedToFirstLine);
+      assert.isTrue(wrappedFooter.textGlyphsAligned);
       assert.closeTo(
-        wrapped.statusTop + wrapped.statusHeight,
-        single.statusTop + single.statusHeight,
+        wrappedFooter.permissionTextTop,
+        wrappedFooter.statusTextTop,
         0.5,
       );
-      assert.closeTo(wrapped.permissionTextTop, single.permissionTextTop, 0.5);
       assert.closeTo(
-        wrapped.permissionTextBottom,
-        single.permissionTextBottom,
+        wrappedFooter.permissionTextBottom,
+        wrappedFooter.statusTextBottom,
         0.5,
       );
     });
   });
 
-  it("carries an enabled agent mode to another paper and across a restart", async function () {
+  it("keeps the footer row one text line tall with 6px above the text", async function () {
     await withPrefs(AGENT_MODE_PREFS, async () => {
-      const firstPaper = await createPaper("Agent Persistence Paper One");
-      const secondPaper = await createPaper("Agent Persistence Paper Two");
+      const paper = await createPaper("Agent Footer Spacing Paper");
+      const panel = await api.renderPanelForItem(paper.parentItemId);
+
+      const footer = await api.measurePanelFooterLayout(panel.panelId, {
+        width: 360,
+        statusText: "Ready",
+      });
+      assert.isFalse(footer.statusWrapped);
+      assert.closeTo(footer.statusBarHeight, footer.statusLineHeight, 0.5);
+      assert.closeTo(footer.spaceAboveStatus, 6, 0.5);
+      assert.isTrue(footer.textGlyphsAligned);
+    });
+  });
+
+  it("preserves an explicit Chat choice across papers and restarts", async function () {
+    await withPrefs(AGENT_MODE_PREFS, async () => {
+      Zotero.Prefs.set(`${PREF_PREFIX}.lastUsedRuntimeMode`, "chat", true);
+      const firstPaper = await createPaper("Agent Default Paper One");
+      const secondPaper = await createPaper("Agent Default Paper Two");
 
       const firstPanel = await api.renderPanelForItem(firstPaper.parentItemId);
-      const initial = await api.getDiagnostics(firstPanel.panelId);
-      assert.equal(
-        initial.runtimeMode,
-        "chat",
-        "paper conversations still open in chat before any toggle",
-      );
-
-      const afterToggle = await api.clickPanelRuntimeModeToggle(
-        firstPanel.panelId,
-      );
-      assert.equal(afterToggle.runtimeMode, "agent");
+      const first = await api.getDiagnostics(firstPanel.panelId);
+      assert.equal(first.runtimeMode, "chat");
 
       const secondPanel = await api.renderPanelForItem(
         secondPaper.parentItemId,
       );
-      const onSecondPaper = await api.getDiagnostics(secondPanel.panelId);
-      assert.equal(
-        onSecondPaper.runtimeMode,
-        "agent",
-        "switching papers keeps the agent mode the user turned on",
-      );
+      const second = await api.getDiagnostics(secondPanel.panelId);
+      assert.equal(second.runtimeMode, "chat");
 
       // reset() drops every in-memory per-conversation choice, which is what a
       // Zotero restart does to the panel state.
       await api.reset();
-
       const afterRestart = await api.renderPanelForItem(
         firstPaper.parentItemId,
       );
-      const restarted = await api.getDiagnostics(afterRestart.panelId);
       assert.equal(
-        restarted.runtimeMode,
-        "agent",
-        "agent mode survives a restart",
+        (await api.getDiagnostics(afterRestart.panelId)).runtimeMode,
+        "chat",
+      );
+      assert.equal(
+        Zotero.Prefs.get(`${PREF_PREFIX}.lastUsedRuntimeMode`, true),
+        "chat",
+        "saved preference stays intact",
       );
     });
   });
 
-  it("carries a disabled agent mode across a restart without touching library chat", async function () {
-    await withPrefs(AGENT_MODE_PREFS, async () => {
-      const paper = await createPaper("Agent Persistence Paper Three");
-
-      const panel = await api.renderPanelForItem(paper.parentItemId);
-      assert.equal(
-        (await api.clickPanelRuntimeModeToggle(panel.panelId)).runtimeMode,
-        "agent",
-      );
-      assert.equal(
-        (await api.clickPanelRuntimeModeToggle(panel.panelId)).runtimeMode,
-        "chat",
-      );
-
-      await api.reset();
-
-      const afterRestart = await api.renderPanelForItem(paper.parentItemId);
-      assert.equal(
-        (await api.getDiagnostics(afterRestart.panelId)).runtimeMode,
-        "chat",
-        "turning agent mode off also sticks",
-      );
-    });
+  it("stays in chat and hides the badge when Agent, Codex and Claude are all off", async function () {
+    await withPrefs(
+      { ...AGENT_MODE_PREFS, enableAgentMode: false },
+      async () => {
+        const paper = await createPaper("Agent Off Paper");
+        const panel = await api.renderPanelForItem(paper.parentItemId);
+        const diagnostics = await api.getDiagnostics(panel.panelId);
+        assert.equal(diagnostics.runtimeMode, "chat");
+        assert.isFalse(
+          diagnostics.runtimeBadge?.visible,
+          "with Agent, Codex and Claude all off the badge is hidden",
+        );
+      },
+    );
   });
 });

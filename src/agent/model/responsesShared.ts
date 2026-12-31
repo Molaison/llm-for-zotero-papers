@@ -1,13 +1,9 @@
 import {
-  ResponsesText,
-  type ResponsesTextPosition,
-} from "../../utils/responsesText";
-import { groupToolContinuationMessages, stringifyUnknown } from "./shared";
-import type { AgentStepParams } from "./adapter";
-import {
-  buildAgentRecoveryInstruction,
-  resolveAgentRecoverableCompletion,
-} from "./completion";
+  createFallbackToolCallId,
+  groupToolContinuationMessages,
+  parseToolCallArguments,
+  stringifyUnknown,
+} from "./shared";
 import { stringifyMessageContent } from "./messageBuilder";
 import {
   normalizeProviderCompletion,
@@ -15,19 +11,19 @@ import {
   type UsageStats,
 } from "../../utils/llmClient";
 import type { ModelTurnCompletion } from "../../shared/llm";
+import { ModelStreamInterruptedError } from "./completion";
 import { extractContextCacheUsage } from "../../contextCache/manager";
 import type {
   AgentModelContentPart,
   AgentModelMessage,
-  AgentModelStep,
   AgentToolCall,
 } from "../types";
 
 export type ResponsesInputContentPart =
   | { type: "input_text"; text: string }
   | { type: "input_image"; image_url: string; detail?: "low" | "high" | "auto" }
-  | { type: "input_file"; file_id: string }
-  | { type: "input_file"; filename: string; file_data: string };
+  | { type: "input_file"; filename: string; file_data: string }
+  | { type: "input_file"; file_id: string };
 
 export type ResponsesInputItem =
   | {
@@ -49,7 +45,6 @@ type ResponsesOutputContent = {
 type ResponsesOutputItem = {
   id?: unknown;
   type?: unknown;
-  status?: unknown;
   call_id?: unknown;
   name?: unknown;
   arguments?: unknown;
@@ -60,14 +55,6 @@ type ResponsesOutputItem = {
 export type ResponsesPayload = {
   id?: unknown;
   status?: unknown;
-  error?: unknown;
-  usage?: {
-    input_tokens?: unknown;
-    output_tokens?: unknown;
-    total_tokens?: unknown;
-    input_tokens_details?: unknown;
-    prompt_tokens_details?: unknown;
-  };
   incomplete_details?: { reason?: unknown } | null;
   output_text?: unknown;
   output?: unknown;
@@ -248,8 +235,9 @@ export async function buildResponsesInitialInput(
     if (message.role === "system") {
       const text = stringifyMessageContent(message.content);
       if (!text) continue;
-      // Keep paper text out of the single 1,048,576-character instructions
-      // field. The host still supplies the citation and tool-use rules there.
+      // `instructions` is one string capped at 1,048,576 characters, so
+      // source material (many papers' text can pass that) goes in as input,
+      // ahead of the turn, the way plain chat sends its document context.
       if (message.sourceData) {
         input.push({ type: "message", role: "user", content: text });
       } else {
@@ -321,37 +309,6 @@ export async function buildResponsesContinuationInput(
   return outputs;
 }
 
-export async function buildResponsesStepInput(
-  params: AgentStepParams,
-  previous: unknown[] | null,
-  resolveFilePart: ResponsesFilePartResolver,
-) {
-  const options = { resolveFilePart, signal: params.signal };
-  // The previous input already contains the uploaded files and paper text.
-  // Rebuild the instructions, but only resolve attachments in the new delta.
-  const initial = await buildResponsesInitialInput(
-    previous
-      ? params.messages.filter((m) => m.role === "system" && !m.sourceData)
-      : params.messages,
-    options,
-  );
-  const inputItems = previous
-    ? [
-        ...previous,
-        ...(await buildResponsesContinuationInput(
-          params.continuationMessages || [],
-          options,
-        )),
-      ]
-    : initial.input;
-  return {
-    instructions:
-      initial.instructions?.trim() ||
-      "You are the agent runtime inside a Zotero plugin.",
-    inputItems,
-  };
-}
-
 function extractOutputTextFromContent(content: unknown): string {
   if (!content) return "";
   if (typeof content === "string") return content;
@@ -385,10 +342,9 @@ function extractOutputTextFromContent(content: unknown): string {
   return "";
 }
 
-function normalizeToolCallsInPlace(outputs: unknown[]): AgentToolCall[] {
+function extractToolCallsFromOutputs(outputs: unknown): AgentToolCall[] {
+  if (!Array.isArray(outputs)) return [];
   const calls: AgentToolCall[] = [];
-  const callIds = new Set<string>();
-  const itemIds = new Set<string>();
   for (let index = 0; index < outputs.length; index += 1) {
     const output = outputs[index];
     if (!output || typeof output !== "object") continue;
@@ -398,54 +354,18 @@ function normalizeToolCallsInPlace(outputs: unknown[]): AgentToolCall[] {
     if (typeValue !== "function_call") continue;
     const name =
       typeof row.name === "string" && row.name.trim() ? row.name.trim() : "";
-    const itemId = typeof row.id === "string" ? row.id.trim() : "";
+    if (!name) continue;
     const callId =
       typeof row.call_id === "string" && row.call_id.trim()
         ? row.call_id.trim()
-        : itemId;
-    if (
-      !name ||
-      !callId ||
-      (row.status != null && row.status !== "completed")
-    ) {
-      throw new Error(
-        "The provider returned an incomplete tool call; no tool was executed.",
-      );
-    }
-    if (callIds.has(callId) || (itemId && itemIds.has(itemId))) {
-      throw new Error(
-        "The provider returned a duplicate or conflicting tool call identifier; no tool was executed.",
-      );
-    }
-    callIds.add(callId);
-    if (itemId) itemIds.add(itemId);
-    let args: unknown = row.arguments;
-    if (typeof args === "string") {
-      try {
-        args = JSON.parse(args);
-      } catch {
-        throw new Error(
-          "The provider returned malformed tool arguments; the tool was not executed.",
-        );
-      }
-    }
-    if (!args || typeof args !== "object" || Array.isArray(args)) {
-      throw new Error(
-        "The provider returned non-object tool arguments; the tool was not executed.",
-      );
-    }
-    // Some relays supply only the item id or already-decoded arguments.
-    // Replay the same call_id as its function_call_output on the next step.
-    outputs[index] = {
-      ...row,
+        : typeof row.id === "string" && row.id.trim()
+          ? row.id.trim()
+          : createFallbackToolCallId("tool", index);
+    calls.push({
+      id: callId,
       name,
-      call_id: callId,
-      arguments:
-        typeof row.arguments === "string"
-          ? row.arguments
-          : JSON.stringify(args),
-    };
-    calls.push({ id: callId, name, arguments: args });
+      arguments: parseToolCallArguments(row.arguments),
+    });
   }
   return calls;
 }
@@ -458,12 +378,7 @@ function extractOutputText(outputs: unknown): string {
       const row = output as ResponsesOutputItem;
       const typeValue =
         typeof row.type === "string" ? row.type.toLowerCase() : "";
-      if (
-        typeValue === "function_call" ||
-        typeValue === "reasoning" ||
-        typeValue === "reasoning_summary"
-      )
-        return "";
+      if (typeValue === "function_call") return "";
       return (
         extractOutputTextFromContent(row.content) ||
         normalizeResponsesText(row.text)
@@ -473,58 +388,43 @@ function extractOutputText(outputs: unknown): string {
     .join("");
 }
 
-function getResponseOutputItemKeys(item: unknown): string[] {
-  if (!item || typeof item !== "object") return [];
+function getResponseOutputItemKey(item: unknown): string | null {
+  if (!item || typeof item !== "object") return null;
   const row = item as ResponsesOutputItem;
-  const keys: string[] = [];
   if (typeof row.id === "string" && row.id.trim()) {
-    keys.push(`id:${row.id.trim()}`);
+    return `id:${row.id.trim()}`;
   }
   if (typeof row.call_id === "string" && row.call_id.trim()) {
-    keys.push(`call:${row.call_id.trim()}`);
+    return `call:${row.call_id.trim()}`;
   }
-  return keys;
-}
-
-function getResponseOutputItemKey(item: unknown): string | null {
-  return getResponseOutputItemKeys(item)[0] ?? null;
+  return null;
 }
 
 function mergeResponseOutputItems(
   payloadItems: unknown[],
   streamedItems: ResponsesOutputItem[],
-  finalOutputProvided: boolean,
 ): unknown[] {
   if (!streamedItems.length) return payloadItems;
   const merged = [...payloadItems];
   const indexByKey = new Map<string, number>();
   for (let index = 0; index < merged.length; index += 1) {
-    for (const key of getResponseOutputItemKeys(merged[index])) {
+    const key = getResponseOutputItemKey(merged[index]);
+    if (key) {
       indexByKey.set(key, index);
     }
   }
   for (const item of streamedItems) {
-    const keys = getResponseOutputItemKeys(item);
-    const matches = new Set(
-      keys
-        .map((key) => indexByKey.get(key))
-        .filter((index) => index !== undefined),
-    );
-    if (matches.size > 1) {
-      throw new Error(
-        "Responses output item identifiers refer to conflicting final items.",
-      );
-    }
-    const existingIndex = matches.values().next().value;
-    if (typeof existingIndex === "number") {
-      merged[existingIndex] = {
-        ...item,
-        ...(merged[existingIndex] as ResponsesOutputItem),
-      };
+    const key = getResponseOutputItemKey(item);
+    if (!key) {
+      merged.push(item);
       continue;
     }
-    if (finalOutputProvided) continue;
-    for (const key of keys) indexByKey.set(key, merged.length);
+    const existingIndex = indexByKey.get(key);
+    if (typeof existingIndex === "number") {
+      merged[existingIndex] = item;
+      continue;
+    }
+    indexByKey.set(key, merged.length);
     merged.push(item);
   }
   return merged;
@@ -533,32 +433,10 @@ function mergeResponseOutputItems(
 export function normalizeResponsesStepFromPayload(
   data: ResponsesPayload,
 ): NormalizedResponsesStep {
-  const outputs = Array.isArray(data.output) ? [...data.output] : [];
+  const outputs = Array.isArray(data.output) ? data.output : [];
   const responseId =
     typeof data.id === "string" && data.id.trim() ? data.id.trim() : undefined;
-  const status =
-    data.error != null
-      ? "failed"
-      : typeof data.status === "string"
-        ? data.status.trim().toLowerCase()
-        : "";
-  let completion = normalizeProviderCompletion(
-    !status || status === "incomplete"
-      ? data.incomplete_details?.reason
-      : undefined,
-    {
-      responseStatus: status,
-    },
-  );
-  if (status === "incomplete" && completion.status === "complete") {
-    completion = {
-      status: "blocked",
-      reason: "other",
-      providerReason: "incomplete",
-    };
-  }
-  const toolCalls =
-    completion.status === "complete" ? normalizeToolCallsInPlace(outputs) : [];
+  const toolCalls = extractToolCallsFromOutputs(outputs);
   const text =
     stringifyUnknown(data.output_text).trim() ||
     extractOutputText(outputs).trim();
@@ -567,130 +445,105 @@ export function normalizeResponsesStepFromPayload(
     text,
     toolCalls,
     outputItems: outputs,
-    completion,
+    completion: normalizeProviderCompletion(data.incomplete_details?.reason, {
+      responseStatus: data.status,
+    }),
   };
 }
 
-async function reportResponsesUsage(
-  usage: ResponsesPayload["usage"],
-  onUsage: AgentStepParams["onUsage"],
-) {
-  if (!onUsage || !usage) return;
-  const promptTokens =
-    typeof usage.input_tokens === "number" ? usage.input_tokens : 0;
-  const completionTokens =
-    typeof usage.output_tokens === "number" ? usage.output_tokens : 0;
-  const totalTokens =
-    typeof usage.total_tokens === "number"
-      ? usage.total_tokens
-      : promptTokens + completionTokens;
-  if (totalTokens > 0) {
-    await onUsage({
-      promptTokens,
-      completionTokens,
-      totalTokens,
-      ...extractContextCacheUsage(usage),
-      ...(typeof usage.input_tokens === "number"
-        ? { contextTokens: promptTokens, contextWindowIsAuthoritative: true }
-        : {}),
-    });
-  }
+/** Error codes after which the same request may succeed when sent again. */
+const RETRYABLE_STREAM_ERROR_CODES: ReadonlySet<string> = new Set([
+  "server_error",
+  "api_error",
+  "internal_error",
+  "rate_limit_exceeded",
+  "rate_limit_error",
+  "slow_down",
+  "unknown_error",
+  "overloaded",
+  "overloaded_error",
+  "service_unavailable",
+  "server_overloaded",
+]);
+
+/** The HTTP-equivalent status of a retryable stream error code. */
+function streamErrorStatus(code: string): number | undefined {
+  if (!code) return undefined;
+  if (code.startsWith("rate_limit") || code === "slow_down") return 429;
+  if (code.includes("overload")) return 529;
+  if (/^5\d\d$/.test(code)) return Number(code);
+  return code.includes("unavailable") ? 503 : 500;
 }
 
-/** A relay can return a single JSON response even when streaming was requested. */
-async function readResponsesStep(
-  response: Response,
-  params: AgentStepParams,
-): Promise<NormalizedResponsesStep> {
-  const contentType = response.headers?.get?.("content-type") || "";
-  if (response.body && !/[/+]json(?:\s*;|$)/i.test(contentType)) {
-    return parseResponsesStepStream(
-      response.body,
-      params.onTextDelta,
-      params.onReasoning,
-      params.onUsage,
+/**
+ * The error a `response.failed` or `error` event ends the step with. A
+ * server error, rate limit or an error without a code is a broken stream the
+ * runtime may retry (`turnBoundary.ts`, Rule 4); any other code is reported
+ * as `${code}: ${message}`, so a context-length code still reads as a prompt
+ * that is too long.
+ */
+function responsesStreamError(error: unknown): Error {
+  const row =
+    error && typeof error === "object"
+      ? (error as { code?: unknown; message?: unknown; type?: unknown })
+      : {};
+  // Without a code, the error's type names the kind (for example
+  // `invalid_request_error`). The event's own type, "error", names nothing.
+  const kind =
+    typeof row.type === "string" &&
+    row.type.trim() &&
+    row.type.trim().toLowerCase() !== "error"
+      ? row.type.trim()
+      : "";
+  const code =
+    typeof row.code === "string" && row.code.trim() ? row.code.trim() : kind;
+  const message =
+    typeof row.message === "string" && row.message.trim()
+      ? row.message.trim()
+      : "";
+  const lowerCode = code.toLowerCase();
+  if (
+    !code ||
+    RETRYABLE_STREAM_ERROR_CODES.has(lowerCode) ||
+    /overload|unavailable|^5\d\d$/.test(lowerCode)
+  ) {
+    const detail = [code, message].filter(Boolean).join(": ");
+    return new ModelStreamInterruptedError(
+      `The model stream ended with an error${detail ? ` (${detail})` : ""}.`,
+      streamErrorStatus(lowerCode),
     );
   }
-  const data = (await response.json()) as ResponsesPayload;
-  await reportResponsesUsage(data.usage, params.onUsage);
-  return normalizeResponsesStepFromPayload(data);
+  return new Error(message ? `${code}: ${message}` : code);
 }
 
-function replayableOutputItems(step: NormalizedResponsesStep): unknown[] {
-  const items =
-    step.completion.status === "complete"
-      ? [...step.outputItems]
-      : step.outputItems.filter((item) => {
-          const type = String(
-            (item as ResponsesOutputItem | null)?.type || "",
-          ).toLowerCase();
-          return type !== "function_call" && type !== "tool_call";
-        });
-  // Responses rejects an orphan reasoning item immediately before a user
-  // message. A truncated tool call must never be replayed during recovery.
-  while (
-    (items.at(-1) as ResponsesOutputItem | undefined)?.type === "reasoning"
-  ) {
-    items.pop();
+/** The step's output items without the reasoning items at their end. */
+export function withoutTrailingReasoningItems(
+  items: readonly unknown[],
+): unknown[] {
+  let end = items.length;
+  while (end > 0) {
+    const item = items[end - 1];
+    const type =
+      item && typeof item === "object"
+        ? String((item as { type?: unknown }).type ?? "").toLowerCase()
+        : "";
+    if (type !== "reasoning") break;
+    end -= 1;
   }
-  if (step.text && !step.toolCalls.length && !extractOutputText(items)) {
-    items.push({ type: "message", role: "assistant", content: step.text });
-  }
-  return items;
+  return items.slice(0, end);
 }
 
-export async function finishResponsesStep(
-  response: Response,
-  params: AgentStepParams,
-  inputItems: unknown[],
-): Promise<{ step: AgentModelStep; conversationItems: unknown[] }> {
-  const normalized = await readResponsesStep(response, params);
-  params.signal?.throwIfAborted();
-  const { text, toolCalls, completion } = normalized;
-  const reason = resolveAgentRecoverableCompletion(completion);
-  const conversationItems = [
-    ...inputItems,
-    ...replayableOutputItems(normalized),
-  ];
-  const assistantMessage = { role: "assistant" as const, content: text };
-  if (reason) {
-    return {
-      conversationItems,
-      step: {
-        kind: "incomplete",
-        reason,
-        providerReason: completion.providerReason,
-        text,
-        recoveryInstruction: buildAgentRecoveryInstruction(reason, "tool call"),
-        assistantMessage,
-      },
-    };
-  }
-  if (toolCalls.length) {
-    const ids = new Set(toolCalls.map((call) => call.id));
-    for (const item of inputItems) {
-      const previous = item as ResponsesOutputItem | null;
-      if (
-        previous?.type === "function_call_output" &&
-        ids.has(String(previous.call_id))
-      ) {
-        throw new Error(
-          "The provider repeated a completed tool call identifier; no tool was executed.",
-        );
-      }
-    }
-    return {
-      conversationItems,
-      step: {
-        kind: "tool_calls",
-        calls: toolCalls,
-        assistantMessage: { ...assistantMessage, tool_calls: toolCalls },
-      },
-    };
-  }
-  if (!text)
-    throw new Error("The Responses API returned no answer or tool calls.");
-  return { conversationItems, step: { kind: "final", text, assistantMessage } };
+/**
+ * The output items the next request replays after this step. A step with
+ * no text and no tool call keeps no trailing reasoning item: a reasoning
+ * item sent without the item that followed it is a request error.
+ */
+export function replayableResponsesOutputItems(
+  step: Pick<NormalizedResponsesStep, "text" | "toolCalls" | "outputItems">,
+): unknown[] {
+  return step.text || step.toolCalls.length
+    ? step.outputItems
+    : withoutTrailingReasoningItems(step.outputItems);
 }
 
 export async function parseResponsesStepStream(
@@ -704,15 +557,18 @@ export async function parseResponsesStepStream(
   let buffer = "";
   let responseId: string | undefined;
   let latestPayload: ResponsesPayload | null = null;
-  const answer = new ResponsesText();
+  let streamedText = "";
   const streamedOutputs: ResponsesOutputItem[] = [];
-  const completedOutputKeys = new Set<string>();
   const eventTypesSeen = new Set<string>();
-
+  let sawAnswerDelta = false;
+  let sawAnswerFinal = false;
   let sawSummaryDelta = false;
   let sawSummaryFinal = false;
   let sawDetailsDelta = false;
   let sawDetailsFinal = false;
+  // Set by a `response.failed` or `error` event; thrown after the read
+  // loop, outside the per-event parse guard that skips malformed lines.
+  let streamError: Error | null = null;
 
   const mergeOutputItem = (item: unknown) => {
     if (!item || typeof item !== "object") return;
@@ -726,18 +582,7 @@ export async function parseResponsesStepStream(
       (entry) => getResponseOutputItemKey(entry) === key,
     );
     if (existingIndex >= 0) {
-      if (
-        completedOutputKeys.has(key) &&
-        streamedOutputs[existingIndex].type === "function_call"
-      ) {
-        throw new Error(
-          "The provider changed a completed tool call; no tool was executed.",
-        );
-      }
-      streamedOutputs[existingIndex] = {
-        ...streamedOutputs[existingIndex],
-        ...normalizedItem,
-      };
+      streamedOutputs[existingIndex] = normalizedItem;
       return;
     }
     streamedOutputs.push(normalizedItem);
@@ -759,39 +604,21 @@ export async function parseResponsesStepStream(
 
   const emitAnswer = async (
     value: unknown,
-    mode: "delta" | "snapshot" | "final",
-    position: ResponsesTextPosition = {},
+    mode: "delta" | "final",
   ): Promise<void> => {
-    if (value === undefined || value === null) return;
     const text =
       extractOutputTextFromContent(value) || normalizeResponsesText(value);
-    const delta = answer.update(text, mode, position);
-    if (delta && onTextDelta) await onTextDelta(delta);
-  };
-
-  const emitOutputItem = async (
-    value: unknown,
-    position: ResponsesTextPosition = {},
-    mode: "delta" | "snapshot" | "final" = "final",
-  ) => {
-    if (!value || typeof value !== "object") return;
-    const item = value as ResponsesOutputItem;
-    if (
-      item.type !== "message" &&
-      item.type !== "output_text" &&
-      item.type !== "text"
-    )
-      return;
-    const base = { ...position, item_id: item.id ?? position.item_id };
-    if (Array.isArray(item.content)) {
-      for (const [content_index, part] of item.content.entries()) {
-        await emitAnswer(extractOutputTextFromContent(part), mode, {
-          ...base,
-          content_index,
-        });
-      }
+    if (!text) return;
+    if (mode === "delta" && sawAnswerFinal) return;
+    if (mode === "final" && (sawAnswerDelta || sawAnswerFinal)) return;
+    if (mode === "delta") {
+      sawAnswerDelta = true;
     } else {
-      await emitAnswer(item.content ?? item.text, mode, base);
+      sawAnswerFinal = true;
+    }
+    streamedText += text;
+    if (onTextDelta) {
+      await onTextDelta(text);
     }
   };
 
@@ -821,305 +648,325 @@ export async function parseResponsesStepStream(
   };
 
   try {
-    readStream: while (true) {
+    while (true) {
       const { value, done } = await reader.read();
-      buffer += decoder.decode(value, { stream: !done });
-      const lines = buffer.split("\n");
-      // Some relays close immediately after the terminal JSON, without LF.
-      buffer = done ? "" : lines.pop() || "";
+      // At the end of the stream the unfinished line is the last line: a
+      // final event without a trailing newline is still an event.
+      let lines: string[];
+      if (done) {
+        lines = [buffer + decoder.decode()];
+        buffer = "";
+      } else {
+        buffer += decoder.decode(value, { stream: true });
+        lines = buffer.split("\n");
+        buffer = lines.pop() || "";
+      }
 
       for (const line of lines) {
         const trimmed = line.trim();
         if (!trimmed.startsWith("data:")) continue;
         const data = trimmed.slice(5).trim();
-        if (!data) continue;
-        if (data === "[DONE]") break readStream;
-        const parsed = JSON.parse(data) as {
-          type?: unknown;
-          item_id?: unknown;
-          arguments?: unknown;
-          output_index?: unknown;
-          content_index?: unknown;
-          delta?: unknown;
-          text?: unknown;
-          summary?: unknown;
-          reasoning?: unknown;
-          item?: unknown;
-          message?: { content?: unknown };
-          part?: {
+        if (!data || data === "[DONE]") continue;
+        try {
+          const parsed = JSON.parse(data) as {
             type?: unknown;
-            summary?: unknown;
-            content?: unknown;
+            delta?: unknown;
             text?: unknown;
+            summary?: unknown;
+            reasoning?: unknown;
+            item?: unknown;
+            message?: { content?: unknown };
+            part?: {
+              type?: unknown;
+              summary?: unknown;
+              content?: unknown;
+              text?: unknown;
+            };
+            response?: ResponsesPayload;
           };
-          response?: ResponsesPayload;
-        };
-        const eventType =
-          typeof parsed.type === "string" ? parsed.type.toLowerCase() : "";
-        if (eventType) eventTypesSeen.add(eventType);
-        if (eventType === "response.output_text.delta") {
-          await emitAnswer(parsed.delta, "delta", parsed);
-          continue;
-        }
-        if (eventType === "response.output_text.done") {
-          await emitAnswer(parsed.text ?? parsed.delta, "final", parsed);
-          continue;
-        }
-        if (
-          eventType === "response.content_part.added" ||
-          eventType === "response.content_part.delta"
-        ) {
-          const partType =
-            typeof parsed.part?.type === "string"
-              ? parsed.part.type.toLowerCase()
-              : "";
-          if (!partType || partType === "output_text" || partType === "text") {
-            await emitAnswer(
-              parsed.delta ??
-                parsed.text ??
-                parsed.part?.text ??
-                parsed.part?.content,
-              eventType === "response.content_part.added"
-                ? "snapshot"
-                : "delta",
-              parsed,
+          const eventType =
+            typeof parsed.type === "string" ? parsed.type.toLowerCase() : "";
+          if (eventType) eventTypesSeen.add(eventType);
+          if (eventType === "response.failed") {
+            streamError = responsesStreamError(
+              (parsed.response as { error?: unknown } | undefined)?.error,
             );
+            break;
           }
-          continue;
-        }
-        if (eventType === "response.content_part.done") {
-          const partType =
-            typeof parsed.part?.type === "string"
-              ? parsed.part.type.toLowerCase()
-              : "";
-          if (!partType || partType === "output_text" || partType === "text") {
-            await emitAnswer(
-              parsed.text ??
-                parsed.delta ??
-                parsed.part?.text ??
-                parsed.part?.content,
-              "final",
-              parsed,
+          if (eventType === "error") {
+            const row = parsed as { code?: unknown; error?: unknown };
+            streamError = responsesStreamError(
+              row.code == null && row.error && typeof row.error === "object"
+                ? row.error
+                : parsed,
             );
+            break;
           }
-          continue;
-        }
-        if (
-          eventType === "response.message.delta" ||
-          eventType === "response.message.added"
-        ) {
-          await emitOutputItem(
-            { type: "message", ...parsed.message },
-            parsed,
-            eventType === "response.message.added" ? "snapshot" : "delta",
-          );
-          continue;
-        }
-        if (eventType === "response.message.done") {
-          await emitOutputItem({ type: "message", ...parsed.message }, parsed);
-          continue;
-        }
-        if (
-          (eventType === "response.reasoning_summary.delta" ||
-            eventType === "response.reasoning_summary_text.delta") &&
-          parsed.delta
-        ) {
-          sawSummaryDelta = true;
-          await emitReasoning({
-            summary: normalizeResponsesText(parsed.delta),
-          });
-          continue;
-        }
-        if (
-          (eventType === "response.reasoning_summary.done" ||
-            eventType === "response.reasoning_summary_text.done") &&
-          (parsed.text || parsed.delta)
-        ) {
-          sawSummaryFinal = true;
-          if (!sawSummaryDelta) {
-            await emitReasoning({
-              summary: normalizeResponsesText(parsed.text ?? parsed.delta),
-            });
+          if (eventType === "response.output_text.delta") {
+            await emitAnswer(parsed.delta, "delta");
+            continue;
           }
-          continue;
-        }
-        if (
-          (eventType === "response.reasoning_summary_part.added" ||
-            eventType === "response.reasoning_summary_part.done") &&
-          parsed.part
-        ) {
-          const partType =
-            typeof parsed.part.type === "string"
-              ? parsed.part.type.toLowerCase()
-              : "";
+          if (eventType === "response.output_text.done") {
+            await emitAnswer(parsed.text ?? parsed.delta, "final");
+            continue;
+          }
           if (
-            !partType ||
-            partType === "summary_text" ||
-            partType === "reasoning_summary"
+            eventType === "response.content_part.added" ||
+            eventType === "response.content_part.delta"
           ) {
-            // Skip if we already streamed this content via delta events
-            if (!sawSummaryDelta) {
-              const partSummary = normalizeResponsesText(
-                parsed.part.text ?? parsed.part.content ?? parsed.part.summary,
+            const partType =
+              typeof parsed.part?.type === "string"
+                ? parsed.part.type.toLowerCase()
+                : "";
+            if (
+              !partType ||
+              partType === "output_text" ||
+              partType === "text"
+            ) {
+              await emitAnswer(
+                parsed.delta ??
+                  parsed.text ??
+                  parsed.part?.text ??
+                  parsed.part?.content,
+                "delta",
               );
-              if (partSummary) {
-                sawSummaryFinal = true;
-                await emitReasoning({ summary: partSummary });
+            }
+            continue;
+          }
+          if (eventType === "response.content_part.done") {
+            const partType =
+              typeof parsed.part?.type === "string"
+                ? parsed.part.type.toLowerCase()
+                : "";
+            if (
+              !partType ||
+              partType === "output_text" ||
+              partType === "text"
+            ) {
+              await emitAnswer(
+                parsed.text ??
+                  parsed.delta ??
+                  parsed.part?.text ??
+                  parsed.part?.content,
+                "final",
+              );
+            }
+            continue;
+          }
+          if (
+            eventType === "response.message.delta" ||
+            eventType === "response.message.added"
+          ) {
+            await emitAnswer(parsed.message?.content, "delta");
+            continue;
+          }
+          if (eventType === "response.message.done") {
+            await emitAnswer(parsed.message?.content, "final");
+            continue;
+          }
+          if (
+            (eventType === "response.reasoning_summary.delta" ||
+              eventType === "response.reasoning_summary_text.delta") &&
+            parsed.delta
+          ) {
+            sawSummaryDelta = true;
+            await emitReasoning({
+              summary: normalizeResponsesText(parsed.delta),
+            });
+            continue;
+          }
+          if (
+            (eventType === "response.reasoning_summary.done" ||
+              eventType === "response.reasoning_summary_text.done") &&
+            (parsed.text || parsed.delta)
+          ) {
+            sawSummaryFinal = true;
+            if (!sawSummaryDelta) {
+              await emitReasoning({
+                summary: normalizeResponsesText(parsed.text ?? parsed.delta),
+              });
+            }
+            continue;
+          }
+          if (
+            (eventType === "response.reasoning_summary_part.added" ||
+              eventType === "response.reasoning_summary_part.done") &&
+            parsed.part
+          ) {
+            const partType =
+              typeof parsed.part.type === "string"
+                ? parsed.part.type.toLowerCase()
+                : "";
+            if (
+              !partType ||
+              partType === "summary_text" ||
+              partType === "reasoning_summary"
+            ) {
+              // Skip if we already streamed this content via delta events
+              if (!sawSummaryDelta) {
+                const partSummary = normalizeResponsesText(
+                  parsed.part.text ??
+                    parsed.part.content ??
+                    parsed.part.summary,
+                );
+                if (partSummary) {
+                  sawSummaryFinal = true;
+                  await emitReasoning({ summary: partSummary });
+                }
               }
             }
+            continue;
           }
-          continue;
-        }
-        if (
-          (eventType === "response.reasoning.delta" ||
-            eventType === "response.reasoning_text.delta") &&
-          parsed.delta
-        ) {
-          sawDetailsDelta = true;
-          await emitReasoning({
-            details: normalizeResponsesText(parsed.delta),
-          });
-          continue;
-        }
-        if (
-          (eventType === "response.reasoning.done" ||
-            eventType === "response.reasoning_text.done") &&
-          (parsed.text || parsed.delta)
-        ) {
-          sawDetailsFinal = true;
-          if (!sawDetailsDelta) {
-            await emitReasoning({
-              details: normalizeResponsesText(parsed.text ?? parsed.delta),
-            });
-          }
-          continue;
-        }
-        if (eventType === "response.reasoning" && parsed.reasoning) {
-          sawDetailsFinal = true;
-          if (!sawDetailsDelta) {
-            await emitReasoning({
-              details: normalizeReasoningText(parsed.reasoning),
-            });
-          }
-          continue;
-        }
-        if (eventType === "response.function_call_arguments.done") {
-          // A relay may keep arguments only on this event. It is never
-          // sufficient to authorize a call without a completed output item.
-          const item = streamedOutputs.find(
-            (entry) =>
-              entry.type === "function_call" &&
-              typeof parsed.item_id === "string" &&
-              entry.id === parsed.item_id,
-          );
           if (
-            item &&
-            typeof parsed.arguments === "string" &&
-            !completedOutputKeys.has(getResponseOutputItemKey(item) ?? "")
+            (eventType === "response.reasoning.delta" ||
+              eventType === "response.reasoning_text.delta") &&
+            parsed.delta
           ) {
-            item.arguments = parsed.arguments;
+            sawDetailsDelta = true;
+            await emitReasoning({
+              details: normalizeResponsesText(parsed.delta),
+            });
+            continue;
           }
-          continue;
-        }
-        if (
-          eventType === "response.output_item.added" ||
-          eventType === "response.output_item.delta" ||
-          eventType === "response.output_item.done"
-        ) {
-          const item = parsed.item as ResponsesOutputItem | undefined;
-          mergeOutputItem(
-            eventType === "response.output_item.done" &&
-              item?.type === "function_call" &&
-              item.status == null
-              ? { ...item, status: "completed" }
-              : item,
-          );
-          await emitReasoningFromOutputItem(parsed.item);
-          const itemKey = getResponseOutputItemKey(parsed.item);
-          if (eventType === "response.output_item.done" && itemKey)
-            completedOutputKeys.add(itemKey);
-          await emitOutputItem(
-            parsed.item,
-            parsed,
-            eventType === "response.output_item.done" ? "final" : "snapshot",
-          );
-          continue;
-        }
-        if (
-          eventType === "response.completed" ||
-          eventType === "response.incomplete" ||
-          eventType === "response.failed" ||
-          eventType === "error"
-        ) {
-          const status =
-            eventType === "response.completed"
-              ? "completed"
-              : eventType === "response.incomplete"
-                ? "incomplete"
-                : "failed";
           if (
-            status !== "failed" &&
-            (!parsed.response ||
-              (parsed.response.status && parsed.response.status !== status))
+            (eventType === "response.reasoning.done" ||
+              eventType === "response.reasoning_text.done") &&
+            (parsed.text || parsed.delta)
           ) {
-            throw new Error(
-              "Responses terminal event has an invalid response status.",
+            sawDetailsFinal = true;
+            if (!sawDetailsDelta) {
+              await emitReasoning({
+                details: normalizeResponsesText(parsed.text ?? parsed.delta),
+              });
+            }
+            continue;
+          }
+          if (eventType === "response.reasoning" && parsed.reasoning) {
+            sawDetailsFinal = true;
+            if (!sawDetailsDelta) {
+              await emitReasoning({
+                details: normalizeReasoningText(parsed.reasoning),
+              });
+            }
+            continue;
+          }
+          if (
+            eventType === "response.output_item.added" ||
+            eventType === "response.output_item.delta" ||
+            eventType === "response.output_item.done"
+          ) {
+            mergeOutputItem(parsed.item);
+            await emitReasoningFromOutputItem(parsed.item);
+            // Skip emitAnswer for reasoning items — their summary text would be
+            // incorrectly treated as an answer, setting sawAnswerFinal and
+            // blocking the real answer from being captured.
+            const itemType =
+              parsed.item && typeof parsed.item === "object"
+                ? String(
+                    (parsed.item as { type?: unknown }).type ?? "",
+                  ).toLowerCase()
+                : "";
+            if (itemType !== "reasoning" && itemType !== "reasoning_summary") {
+              if (eventType === "response.output_item.done") {
+                await emitAnswer(parsed.item, "final");
+              } else {
+                await emitAnswer(parsed.item, "delta");
+              }
+            }
+            continue;
+          }
+          if (
+            (eventType === "response.completed" ||
+              eventType === "response.incomplete") &&
+            parsed.response
+          ) {
+            latestPayload = parsed.response;
+            if (
+              typeof parsed.response.id === "string" &&
+              parsed.response.id.trim()
+            ) {
+              responseId = parsed.response.id.trim();
+            }
+            const outputs = Array.isArray(parsed.response.output)
+              ? parsed.response.output
+              : [];
+            for (const output of outputs) {
+              await emitReasoningFromOutputItem(output);
+            }
+            await emitAnswer(
+              parsed.response.output_text || extractOutputText(outputs),
+              "final",
             );
+            const usage =
+              parsed.response &&
+              typeof parsed.response === "object" &&
+              "usage" in parsed.response
+                ? (
+                    parsed.response as {
+                      usage?: {
+                        input_tokens?: unknown;
+                        output_tokens?: unknown;
+                        total_tokens?: unknown;
+                        input_tokens_details?: unknown;
+                        prompt_tokens_details?: unknown;
+                      };
+                    }
+                  ).usage
+                : undefined;
+            const totalTokens =
+              typeof usage?.total_tokens === "number"
+                ? usage.total_tokens
+                : (typeof usage?.input_tokens === "number"
+                    ? usage.input_tokens
+                    : 0) +
+                  (typeof usage?.output_tokens === "number"
+                    ? usage.output_tokens
+                    : 0);
+            if (onUsage && totalTokens > 0) {
+              const cacheUsage = extractContextCacheUsage(usage);
+              await onUsage({
+                promptTokens:
+                  typeof usage?.input_tokens === "number"
+                    ? usage.input_tokens
+                    : 0,
+                completionTokens:
+                  typeof usage?.output_tokens === "number"
+                    ? usage.output_tokens
+                    : 0,
+                totalTokens,
+                ...cacheUsage,
+                ...(typeof usage?.input_tokens === "number"
+                  ? {
+                      contextTokens: usage.input_tokens,
+                      contextWindowIsAuthoritative: true,
+                    }
+                  : {}),
+              });
+            }
           }
-          latestPayload = { ...parsed.response, status };
-          if (
-            typeof parsed.response?.id === "string" &&
-            parsed.response.id.trim()
-          ) {
-            responseId = parsed.response.id.trim();
-          }
-          const outputs = Array.isArray(parsed.response?.output)
-            ? parsed.response.output
-            : [];
-          for (const output of outputs) {
-            await emitReasoningFromOutputItem(output);
-          }
-          const finalText =
-            normalizeResponsesText(parsed.response?.output_text) ||
-            extractOutputText(outputs);
-          if (
-            parsed.response?.output_text !== undefined ||
-            Array.isArray(parsed.response?.output)
-          ) {
-            const delta = answer.finish(finalText);
-            if (delta && onTextDelta) await onTextDelta(delta);
-          }
-          await reportResponsesUsage(parsed.response?.usage, onUsage);
-          break readStream;
+        } catch (_error) {
+          continue;
         }
       }
-      if (done) break;
+      if (streamError || done) break;
     }
   } finally {
-    void reader.cancel().catch(() => {});
+    if (streamError) void reader.cancel().catch(() => undefined);
     reader.releaseLock();
   }
+  if (streamError) throw streamError;
 
   if (latestPayload) {
+    const normalized = normalizeResponsesStepFromPayload(latestPayload);
     const outputItems = mergeResponseOutputItems(
-      Array.isArray(latestPayload.output) ? latestPayload.output : [],
-      streamedOutputs.filter(
-        (item) =>
-          item.type !== "function_call" ||
-          completedOutputKeys.has(getResponseOutputItemKey(item) ?? ""),
-      ),
-      Array.isArray(latestPayload.output),
+      normalized.outputItems,
+      streamedOutputs,
     );
-    const normalized = normalizeResponsesStepFromPayload({
-      ...latestPayload,
-      output: outputItems,
-    });
-    const finalText = answer.text.trim();
-    if (
-      !finalText &&
-      !normalized.toolCalls.length &&
-      (outputItems.length || eventTypesSeen.size > 0)
-    ) {
+    const finalText =
+      normalized.text ||
+      streamedText.trim() ||
+      extractOutputText(outputItems).trim();
+    if (!finalText && (outputItems.length || eventTypesSeen.size > 0)) {
       logEmptyResponse(
         "LLM Agent: Empty responses step after completed payload",
         {
@@ -1143,18 +990,21 @@ export async function parseResponsesStepStream(
     return {
       responseId: normalized.responseId || responseId,
       text: finalText,
-      toolCalls: normalized.toolCalls,
-      outputItems: normalized.outputItems,
+      toolCalls: extractToolCallsFromOutputs(outputItems),
+      outputItems,
       completion: normalized.completion,
     };
   }
 
-  const toolCalls: AgentToolCall[] = [];
+  const toolCalls = extractToolCallsFromOutputs(streamedOutputs);
   const finalText =
-    answer.text.trim() || extractOutputText(streamedOutputs).trim();
-  if (!finalText && (streamedOutputs.length || eventTypesSeen.size > 0)) {
+    streamedText.trim() || extractOutputText(streamedOutputs).trim();
+  if (!finalText && !toolCalls.length) {
+    // No completed response and nothing to use (reasoning at most): the
+    // stream broke before the step finished. Some relays never send
+    // `response.completed`, so a stream with text or a tool call is kept.
     logEmptyResponse(
-      "LLM Agent: Empty responses step without completed payload",
+      "LLM Agent: Responses stream ended before the response finished",
       {
         responseId,
         eventTypes: Array.from(eventTypesSeen),
@@ -1163,16 +1013,15 @@ export async function parseResponsesStepStream(
           .filter(Boolean),
       },
     );
+    throw new ModelStreamInterruptedError(
+      "The model stream ended before the response finished.",
+    );
   }
   return {
     responseId,
     text: finalText,
     toolCalls,
     outputItems: streamedOutputs,
-    completion: {
-      status: "blocked",
-      reason: "other",
-      providerReason: "stream_interrupted",
-    },
+    completion: { status: "complete" },
   };
 }

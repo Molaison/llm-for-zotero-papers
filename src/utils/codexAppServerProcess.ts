@@ -8,11 +8,40 @@ import type {
   CodexAppServerHistoryItem,
   CodexAppServerUserInput,
 } from "./codexAppServerInput";
-import { getRuntimePlatformInfo } from "./runtimePlatform";
+import { getIOUtils, pathExists, resolveRealPath } from "./geckoFs";
+import { getCodexHomePref } from "./codexHomePref";
+import { getRuntimeCpuArch, getRuntimePlatformInfo } from "./runtimePlatform";
 import { getReasoningDefaultLevelForModel } from "./reasoningProfiles";
 import { extractContextCacheUsage } from "../contextCache/manager";
 import { appLogger } from "../core/logging";
-import { registerAppQuitBlocker } from "./appQuitBlocker";
+import { positiveIntOrZero, trimmedString } from "../core/values";
+import { KeyedProcessPool } from "./keyedProcessPool";
+import {
+  hasLaunchFingerprintChanged,
+  readLaunchFingerprint,
+  type LaunchFingerprint,
+} from "./launchFingerprint";
+import {
+  buildLoopbackNoProxyEnvironment,
+  readRuntimeEnvValue,
+} from "./childProcessEnvironment";
+import {
+  loadGeckoSubprocess,
+  runGeckoSubprocessForOutput,
+} from "./geckoSubprocess";
+import {
+  buildWindowsStoreCodexLookupScript,
+  joinWindowsStoreCodexExecutable,
+  parseWindowsStoreCodexInstallLocations,
+  parseWindowsStoreCodexPath,
+  WINDOWS_STORE_CODEX_PACKAGE_NAME,
+  WINDOWS_STORE_CODEX_RELATIVE_PATH,
+} from "./codexWindowsStore";
+import {
+  StdioJsonRpcConnection,
+  type StdioJsonRpcChild,
+  type StdioJsonRpcIncoming,
+} from "./stdioJsonRpcConnection";
 import {
   LocalDocumentPathStreamRedactor,
   redactAllRememberedLocalDocumentPathsFromTerminalText,
@@ -20,11 +49,17 @@ import {
 } from "../agent/privacy/localDocumentPathRedaction";
 
 const DEFAULT_CODEX_APP_SERVER_TURN_TIMEOUT_MS = 300_000;
+/**
+ * How long a finished turn waits for its sub-agents' running turns, so their
+ * last tool calls still find the turn's MCP scope.
+ */
+export const CODEX_APP_SERVER_CHILD_TURN_GRACE_MS = 15_000;
+// Threads whose turn started before a spawn named them as this turn's child.
+const CODEX_APP_SERVER_UNTRACKED_STARTED_THREADS_MAX = 32;
 const DEFAULT_CODEX_APP_SERVER_REQUEST_TIMEOUT_MS = 60_000;
-const CODEX_APP_SERVER_STDERR_TAIL_WAIT_MS = 100;
-const CODEX_APP_SERVER_DIAGNOSTIC_BUFFER_MAX = 4000;
-const CODEX_APP_SERVER_DIAGNOSTIC_BUFFER_TRIM_THRESHOLD = 8000;
-const CODEX_APP_SERVER_CLOSE_REASON_MAX = 400;
+// `Get-AppxPackage` usually answers in well under a second; a stuck
+// PowerShell must not hold up resolving a stale Store path forever.
+const WINDOWS_STORE_CODEX_LOOKUP_TIMEOUT_MS = 10_000;
 const CODEX_ENV_KEYS = [
   "CODEX_PATH",
   "HOME",
@@ -42,28 +77,37 @@ const CODEX_ENV_KEYS = [
   "NO_PROXY",
   "no_proxy",
 ];
-const CODEX_LOOPBACK_NO_PROXY_ENTRIES = ["localhost", "127.0.0.1", "::1"];
 
-type PendingRequest = {
-  resolve: (value: unknown) => void;
-  reject: (reason: unknown) => void;
-};
-
-type SendRequestOptions = {
-  /** Optional side reads must not terminate the shared turn process. */
-  failProcessOnTimeout?: boolean;
-};
-
-type ActivityHandler = () => void;
+type ActivityHandler = (message: Record<string, unknown>) => void;
 type NotificationHandler = (params: unknown) => void;
 type RequestHandler = (
   params: unknown,
   id: string | number,
   signal: AbortSignal,
 ) => unknown | Promise<unknown>;
+/**
+ * Says whether a request handler owns a server request. Two conversations can
+ * have turns on one process at once, each registering handlers for the same
+ * methods; the request's thread decides which of them answers it.
+ */
+type RequestAcceptor = (params: unknown) => boolean;
+
+type RequestRegistration = {
+  handler: RequestHandler;
+  accepts?: RequestAcceptor;
+};
+
+type SendRequestOptions = {
+  /**
+   * A request that times out marks the whole process unusable by default.
+   * Turn interrupts opt out: the turn's own failure handling decides whether
+   * the process can go, because another conversation may still be using it.
+   */
+  failProcessOnTimeout?: boolean;
+};
 
 type ServerRequest = {
-  handler: RequestHandler;
+  registration: RequestRegistration;
   controller: AbortController;
   method: string;
   threadId?: string;
@@ -116,7 +160,7 @@ export type CodexAppServerProcessOptions = {
   codexPath?: string;
 };
 
-type CodexLaunchInvocation = {
+export type CodexLaunchInvocation = {
   command: string;
   args: string[];
   environment?: Record<string, string>;
@@ -126,6 +170,54 @@ function createAbortError(): Error {
   const err = new Error("Aborted");
   (err as { name?: string }).name = "AbortError";
   return err;
+}
+
+/**
+ * The first Codex release whose app-server is known to tag every turn event
+ * and every server request with the thread (and turn) it belongs to. Older or
+ * unidentified servers get one process-wide turn queue, as before.
+ */
+const CODEX_APP_SERVER_CONCURRENT_TURNS_MIN_VERSION: readonly [
+  number,
+  number,
+  number,
+] = [0, 156, 1];
+const CODEX_APP_SERVER_SETUP_LOCK_KEY = "\u0000setup";
+
+/** Reads the Codex version from the initialize response's `userAgent`. */
+export function parseCodexAppServerUserAgentVersion(
+  userAgent: unknown,
+): [number, number, number] | null {
+  if (typeof userAgent !== "string") return null;
+  const match = userAgent.trim().match(/^[^\s/]+\/(\d+)\.(\d+)\.(\d+)/);
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+function isVersionAtLeast(
+  version: readonly [number, number, number],
+  minimum: readonly [number, number, number],
+): boolean {
+  for (let index = 0; index < 3; index++) {
+    if (version[index] !== minimum[index]) {
+      return version[index] > minimum[index];
+    }
+  }
+  return true;
+}
+
+function extractCodexAppServerRequestThreadId(params: unknown): string {
+  if (!params || typeof params !== "object") return "";
+  const record = params as { threadId?: unknown; conversationId?: unknown };
+  if (typeof record.threadId === "string" && record.threadId) {
+    return record.threadId;
+  }
+  // Legacy v1 approvals (applyPatchApproval, execCommandApproval) name the
+  // thread as the conversation.
+  if (typeof record.conversationId === "string" && record.conversationId) {
+    return record.conversationId;
+  }
+  return "";
 }
 
 function extractCodexAppServerNotificationThreadId(rawParams: unknown): string {
@@ -143,13 +235,33 @@ function extractCodexAppServerNotificationThreadId(rawParams: unknown): string {
   return "";
 }
 
+/**
+ * Thrown before a turn starts on a process that a failure already retired.
+ * The turn has not run; it can be started again on a fresh process.
+ */
+export class CodexAppServerProcessRetiredError extends Error {
+  constructor() {
+    // Same message as before, for callers and logs that match on it.
+    super("CodexAppServerProcess destroyed");
+    this.name = "CodexAppServerProcessRetiredError";
+  }
+}
+
+let launchChildForTests: (() => unknown) | undefined;
+
+/**
+ * Workflow-test seam: while set, every app-server spawn talks to the child
+ * this returns (a scripted app server) instead of launching codex. The
+ * protocol handshake and everything after it run as they do for codex.
+ */
+export function setCodexAppServerChildForTests(launch?: () => unknown): void {
+  launchChildForTests = launch;
+}
+
 export class CodexAppServerProcess {
-  private proc: unknown;
-  private nextId = 1;
-  private pendingRequests = new Map<number, PendingRequest>();
-  private activityHandlers = new Set<ActivityHandler>();
+  private readonly connection: StdioJsonRpcConnection;
+  private requestHandlers = new Map<string, Set<RequestRegistration>>();
   private notificationHandlers = new Map<string, Set<NotificationHandler>>();
-  private requestHandlers = new Map<string, Set<RequestHandler>>();
   private serverRequests = new Map<string | number, ServerRequest>();
 
   hasPendingUserInput(threadId?: string, turnId?: string): boolean {
@@ -164,24 +276,41 @@ export class CodexAppServerProcess {
           request.method === "mcpServer/elicitation/request"),
     );
   }
-  private closeHandlers = new Set<(reason?: string) => void>();
-  private closeReason: string | undefined;
-  private readLoopPromise: Promise<void> | null = null;
-  private stderrLoopPromise: Promise<void> | null = null;
-  private turnQueue = Promise.resolve();
-  private lineBuffer = "";
-  private diagnosticBuffer = "";
-  private readonly diagnosticStreamRedactor =
-    new LocalDocumentPathStreamRedactor(0, { allConversations: true });
-  private launchDescription = "";
-  private destroyed = false;
-  private didNotifyClose = false;
+  private turnQueues = new Map<string, Promise<void>>();
+  private activeTurnCount = 0;
+  /**
+   * Turns Codex is running now, from their turn/started to turn/completed.
+   * Each is watched by its own inactivity timeout, which retires a process
+   * that stays silent.
+   */
+  private readonly startedTurns = new Set<string>();
+  private destroyWhenIdleRequested = false;
+  private serverVersion: [number, number, number] | null = null;
+  private launchFingerprint: LaunchFingerprint | null = null;
   private injectItemsSupport: CodexAppServerInjectItemsSupport = "unknown";
   private protocolInitialized = false;
 
   private constructor(proc: unknown, launchDescription = "") {
-    this.proc = proc;
-    this.launchDescription = launchDescription;
+    this.connection = new StdioJsonRpcConnection(proc as StdioJsonRpcChild, {
+      label: "codex app-server",
+      launchDescription,
+      destroyedMessage: "CodexAppServerProcess destroyed",
+      redactText: redactAllRememberedLocalDocumentPathsFromTerminalText,
+      diagnosticRedactor: new LocalDocumentPathStreamRedactor(0, {
+        allConversations: true,
+      }),
+      onIncoming: (message) => this.handleIncoming(message),
+      // Codex answers nothing and writes nothing while it works through one
+      // slow request. A request that times out in such a freeze must not end
+      // the replies that resume when it is over.
+      hasWorkWithOwnDeadline: () => this.startedTurns.size > 0,
+      onClosing: () => {
+        this.startedTurns.clear();
+        for (const request of this.serverRequests.values())
+          request.controller.abort();
+        this.serverRequests.clear();
+      },
+    });
   }
 
   static forTest(proc: unknown, launchDescription = ""): CodexAppServerProcess {
@@ -189,56 +318,30 @@ export class CodexAppServerProcess {
   }
 
   static async loadSubprocessModule(): Promise<any> {
-    const CU = (globalThis as any).ChromeUtils;
-    let Subprocess: any;
-    if (CU?.importESModule) {
-      try {
-        const mod = CU.importESModule(
-          "resource://gre/modules/Subprocess.sys.mjs",
-        );
-        Subprocess = mod.Subprocess || mod.default || mod;
-      } catch {
-        /* fallback */
-      }
-    }
-    if (!Subprocess?.call && CU?.import) {
-      try {
-        const mod = CU.import("resource://gre/modules/Subprocess.jsm");
-        Subprocess = mod.Subprocess || mod;
-      } catch {
-        /* fallback */
-      }
-    }
-    if (!Subprocess?.call) {
-      throw new Error(
-        "Subprocess module not available in this Zotero environment",
-      );
-    }
-    return Subprocess;
+    return loadGeckoSubprocess();
   }
 
   static async spawn(
     options: CodexAppServerProcessOptions = {},
   ): Promise<CodexAppServerProcess> {
+    if (launchChildForTests) {
+      return CodexAppServerProcess.startAndInitialize(
+        launchChildForTests(),
+        "codex app-server (workflow test)",
+      );
+    }
     const Subprocess = await CodexAppServerProcess.loadSubprocessModule();
     const info = getRuntimePlatformInfo();
     const binary = await resolveCodexBinary(options.codexPath);
-
-    let command: string;
-    let args: string[];
-    let environment: Record<string, string> | undefined;
-    if (info.platform === "windows") {
-      const invocation = await buildWindowsCodexInvocation(binary, info);
-      command = invocation.command;
-      args = invocation.args;
-      environment = invocation.environment;
-    } else {
-      const invocation = await buildPosixCodexInvocation(binary, info);
-      command = invocation.command;
-      args = invocation.args;
-      environment = invocation.environment;
-    }
-    environment = buildCodexLaunchEnvironment(environment);
+    const invocation = await buildCodexLaunchInvocation(binary, info);
+    const { command, args } = invocation;
+    // Read before the launch, so an upgrade that lands during startup still
+    // counts as a change on the next use.
+    const launchFingerprint = await readLaunchFingerprint([binary, command]);
+    let environment = invocation.environment;
+    const codexHome = getCodexHomePref();
+    if (codexHome) await assertCodexHomeFolder(codexHome);
+    environment = buildCodexLaunchEnvironment(environment, codexHome);
     let proc: any;
     try {
       proc = await Subprocess.call({
@@ -249,16 +352,25 @@ export class CodexAppServerProcess {
       });
     } catch (err) {
       throw new Error(
-        `Failed to spawn codex app-server (command: ${command} ${args.join(" ")}): ${err instanceof Error ? err.message : JSON.stringify(err)}`,
+        `Failed to spawn codex app-server (command: ${command} ${args.join(" ")}): ${formatCodexSpawnError(err)}`,
       );
     }
 
-    const instance = new CodexAppServerProcess(
+    return CodexAppServerProcess.startAndInitialize(
       proc,
       formatLaunchDescription(command, args),
+      launchFingerprint,
     );
-    instance.startReadLoop();
-    instance.startStderrReadLoop();
+  }
+
+  private static async startAndInitialize(
+    proc: unknown,
+    launchDescription: string,
+    launchFingerprint: LaunchFingerprint | null = null,
+  ): Promise<CodexAppServerProcess> {
+    const instance = new CodexAppServerProcess(proc, launchDescription);
+    instance.launchFingerprint = launchFingerprint;
+    instance.connection.start();
     try {
       await instance.initialize();
       return instance;
@@ -269,308 +381,273 @@ export class CodexAppServerProcess {
     }
   }
 
-  private startReadLoop(): void {
-    const proc = this.proc as any;
-    this.readLoopPromise = (async () => {
-      while (!this.destroyed) {
-        let chunk: string;
-        try {
-          chunk = await proc.stdout.readString();
-        } catch {
-          break;
-        }
-        if (!chunk) break;
-        this.lineBuffer += chunk;
-        const lines = this.lineBuffer.split("\n");
-        this.lineBuffer = lines.pop() ?? "";
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed) continue;
-          try {
-            this.handleMessage(JSON.parse(trimmed));
-          } catch {
-            const redactedLine =
-              redactAllRememberedLocalDocumentPathsFromTerminalText(trimmed);
-            this.appendDiagnostic(`${redactedLine}\n`, "stdout");
-            appLogger.debug(
-              `[llm-for-zotero] codex app-server: failed to parse line: ${redactedLine}`,
-            );
-          }
-        }
-      }
-      if (!this.destroyed) {
-        await this.waitForStderrTail();
-        const diagnostics = this.getDiagnosticTail();
-        this.fail(
-          new Error(
-            `codex app-server process closed unexpectedly${diagnostics ? `: ${diagnostics}` : " with no stderr/stdout diagnostics"}${this.launchDescription ? ` (launched: ${this.launchDescription})` : ""}`,
-          ),
-          false,
-        );
-      }
-    })();
+  /** Starts reading the child's output; `spawn()` does this itself. */
+  startForTest(): void {
+    this.connection.start();
   }
 
-  private startStderrReadLoop(): void {
-    const proc = this.proc as any;
-    if (!proc.stderr?.readString) return;
-    this.stderrLoopPromise = (async () => {
-      while (!this.destroyed) {
-        let chunk: string;
-        try {
-          chunk = await proc.stderr.readString();
-        } catch {
-          break;
-        }
-        if (!chunk) break;
-        this.appendDiagnostic(chunk, "stderr");
-      }
-    })();
-  }
-
-  private appendDiagnostic(chunk: string, channel: string): void {
-    this.diagnosticBuffer += this.diagnosticStreamRedactor.push(channel, chunk);
-    if (
-      this.diagnosticBuffer.length >
-      CODEX_APP_SERVER_DIAGNOSTIC_BUFFER_TRIM_THRESHOLD
-    ) {
-      this.diagnosticBuffer = this.diagnosticBuffer.slice(
-        -CODEX_APP_SERVER_DIAGNOSTIC_BUFFER_MAX,
-      );
+  private handleIncoming(message: StdioJsonRpcIncoming): void {
+    if (message.kind === "request") {
+      this.handleServerRequest(message.id, message.method, message.params);
+      return;
     }
-  }
-
-  private getDiagnosticTail(): string {
-    for (const entry of this.diagnosticStreamRedactor.flushAll()) {
-      this.diagnosticBuffer += entry.text;
+    const { method, params } = message;
+    if (method === "serverRequest/resolved") {
+      const event = params as {
+        requestId: string | number;
+        threadId?: string;
+      };
+      const request = this.serverRequests.get(event.requestId);
+      if (request && event.threadId === request.threadId)
+        request.controller.abort();
     }
-    const pendingStdout = redactAllRememberedLocalDocumentPathsFromTerminalText(
-      this.lineBuffer.trim(),
-    );
-    const combined = `${this.diagnosticBuffer}${pendingStdout ? `\n${pendingStdout}` : ""}`;
-    return redactAllRememberedLocalDocumentPathsFromTerminalText(combined)
-      .replace(/\s+/g, " ")
-      .trim();
-  }
-
-  private async waitForStderrTail(): Promise<void> {
-    if (!this.stderrLoopPromise) return;
-    await Promise.race([
-      this.stderrLoopPromise.catch(() => undefined),
-      new Promise<void>((resolve) =>
-        setTimeout(resolve, CODEX_APP_SERVER_STDERR_TAIL_WAIT_MS),
-      ),
-    ]);
-  }
-
-  private handleMessage(msg: Record<string, unknown>): void {
-    for (const handler of this.activityHandlers) {
+    if (method === "turn/started" || method === "turn/completed") {
+      const event = params as {
+        threadId?: string;
+        turnId?: string;
+        turn?: { id?: string };
+      };
+      const startedKey = `${event.threadId || ""}:${event.turn?.id || event.turnId || ""}`;
+      if (method === "turn/started") this.startedTurns.add(startedKey);
+      else this.startedTurns.delete(startedKey);
+    }
+    if (method === "turn/completed") {
+      const event = params as {
+        threadId?: string;
+        turnId?: string;
+        turn?: { id?: string };
+      };
+      const turnId = event.turn?.id || event.turnId;
+      for (const request of this.serverRequests.values()) {
+        if (
+          request.turnId === turnId &&
+          (!event.threadId || request.threadId === event.threadId)
+        )
+          request.controller.abort();
+      }
+    }
+    const handlers = this.notificationHandlers.get(method);
+    if (!handlers) return;
+    for (const handler of handlers) {
       try {
-        handler();
+        handler(params);
       } catch {
         /* ignore */
       }
     }
-
-    if ("id" in msg && msg.id !== null && msg.id !== undefined) {
-      const id = msg.id as string | number;
-      const pending =
-        typeof msg.method === "string"
-          ? undefined
-          : this.pendingRequests.get(id as number);
-      if (pending) {
-        this.pendingRequests.delete(id as number);
-        if ("error" in msg) {
-          pending.reject(
-            new Error(
-              redactAllRememberedLocalDocumentPathsFromTerminalText(
-                String((msg.error as any)?.message ?? msg.error),
-              ),
-            ),
-          );
-        } else {
-          pending.resolve(msg.result);
-        }
-        return;
-      }
-
-      if (typeof msg.method === "string") {
-        const handlers = this.requestHandlers.get(msg.method);
-        if (!handlers?.size) {
-          try {
-            appLogger.warn("Codex app-server: unhandled server request", {
-              method: msg.method,
-              params: redactAllRememberedLocalDocumentPathsFromTerminalValue(
-                msg.params,
-              ),
-            });
-          } catch {
-            /* diagnostics must not affect protocol responses */
-          }
-          this.writeRawMessage({
-            id,
-            error: {
-              code: -32601,
-              message: `No handler registered for ${msg.method}`,
-            },
-          });
-          return;
-        }
-        const handler = handlers.values().next().value as
-          | RequestHandler
-          | undefined;
-        if (!handler) return;
-        if (this.serverRequests.has(id)) return;
-        const identity = msg.params as
-          | { threadId?: string; turnId?: string }
-          | undefined;
-        const request: ServerRequest = {
-          handler,
-          controller: createAbortController(),
-          method: msg.method,
-          threadId: identity?.threadId,
-          turnId: identity?.turnId,
-          pending: true,
-        };
-        this.serverRequests.set(id, request);
-        Promise.resolve()
-          .then(() => handler(msg.params, id, request.controller.signal))
-          .then((result) => {
-            if (request.controller.signal.aborted) return;
-            this.writeRawMessage({ id, result });
-          })
-          .catch((error) => {
-            if (request.controller.signal.aborted) return;
-            this.writeRawMessage({
-              id,
-              error: {
-                code: -32000,
-                message: error instanceof Error ? error.message : String(error),
-              },
-            });
-          })
-          .finally(() => {
-            request.pending = false;
-          });
-        return;
-      }
-    } else if (typeof msg.method === "string") {
-      if (msg.method === "serverRequest/resolved") {
-        const event = msg.params as {
-          requestId: string | number;
-          threadId?: string;
-        };
-        const request = this.serverRequests.get(event.requestId);
-        if (request && event.threadId === request.threadId)
-          request.controller.abort();
-      }
-      if (msg.method === "turn/completed") {
-        const event = msg.params as {
-          threadId?: string;
-          turnId?: string;
-          turn?: { id?: string };
-        };
-        const turnId = event.turn?.id || event.turnId;
-        for (const request of this.serverRequests.values()) {
-          if (
-            request.turnId === turnId &&
-            (!event.threadId || request.threadId === event.threadId)
-          )
-            request.controller.abort();
-        }
-      }
-      const handlers = this.notificationHandlers.get(msg.method);
-      if (handlers) {
-        for (const handler of handlers) {
-          try {
-            handler(msg.params);
-          } catch {
-            /* ignore */
-          }
-        }
-      }
-    }
   }
 
-  sendRequest(
+  private handleServerRequest(
+    id: string | number,
+    method: string,
+    params: unknown,
+  ): void {
+    const handlers = this.requestHandlers.get(method);
+    if (this.serverRequests.has(id)) return;
+    const registration = handlers?.size
+      ? selectRequestRegistration(handlers, params)
+      : undefined;
+    if (!registration) {
+      try {
+        appLogger.warn("Codex app-server: unhandled server request", {
+          method,
+          params:
+            redactAllRememberedLocalDocumentPathsFromTerminalValue(params),
+        });
+      } catch {
+        /* diagnostics must not affect protocol responses */
+      }
+      this.connection.respondError(id, {
+        code: -32601,
+        message: handlers?.size
+          ? `No handler accepted ${method} for its thread`
+          : `No handler registered for ${method}`,
+      });
+      return;
+    }
+    const handler = registration.handler;
+    const identity = params as { turnId?: unknown } | undefined;
+    const request: ServerRequest = {
+      registration,
+      controller: createAbortController(),
+      method,
+      threadId: extractCodexAppServerRequestThreadId(params) || undefined,
+      turnId:
+        typeof identity?.turnId === "string" ? identity.turnId : undefined,
+      pending: true,
+    };
+    this.serverRequests.set(id, request);
+    Promise.resolve()
+      .then(() => handler(params, id, request.controller.signal))
+      .then((result) => {
+        if (request.controller.signal.aborted) return;
+        this.connection.respond(id, result);
+      })
+      .catch((error) => {
+        if (request.controller.signal.aborted) return;
+        this.connection.respondError(id, {
+          code: -32000,
+          message: error instanceof Error ? error.message : String(error),
+        });
+      })
+      .finally(() => {
+        request.pending = false;
+      });
+  }
+
+  async sendRequest(
     method: string,
     params?: unknown,
     timeoutMs = DEFAULT_CODEX_APP_SERVER_REQUEST_TIMEOUT_MS,
     options: SendRequestOptions = {},
   ): Promise<unknown> {
-    if (this.destroyed) {
-      return Promise.reject(new Error("CodexAppServerProcess destroyed"));
-    }
-    return new Promise((resolve, reject) => {
-      const id = this.nextId++;
-      const pending: PendingRequest = {
-        resolve: (value) => {
-          if (timeoutId !== null) clearTimeout(timeoutId);
-          resolve(value);
-        },
-        reject: (reason) => {
-          if (timeoutId !== null) clearTimeout(timeoutId);
-          reject(reason);
-        },
-      };
-      this.pendingRequests.set(id, pending);
-      const timeoutId =
-        timeoutMs > 0
-          ? setTimeout(() => {
-              const activePending = this.pendingRequests.get(id);
-              if (!activePending) return;
-              this.pendingRequests.delete(id);
-              const error = new Error(
-                `Timed out waiting for codex app-server response to ${method} after ${timeoutMs}ms`,
-              );
-              activePending.reject(error);
-              if (options.failProcessOnTimeout !== false) {
-                this.fail(error, true);
-              }
-            }, timeoutMs)
-          : null;
-      try {
-        this.writeRawMessage({
-          method,
-          id,
-          params,
-        });
-      } catch (err) {
-        if (timeoutId !== null) clearTimeout(timeoutId);
-        this.pendingRequests.delete(id);
-        reject(err);
-      }
+    const result = await this.connection.sendRequest(method, params, {
+      timeoutMs,
+      failOnTimeout: options.failProcessOnTimeout !== false,
     });
+    this.noteThreadOwnership(method, params, result);
+    return result;
+  }
+
+  /**
+   * The threads this process holds: codex lets only the process that opened
+   * a thread archive it ("already has an active writer" from another one).
+   */
+  private readonly heldThreads = new Set<string>();
+
+  private noteThreadOwnership(
+    method: string,
+    params: unknown,
+    result: unknown,
+  ): void {
+    if (
+      method === "thread/start" ||
+      method === "thread/resume" ||
+      method === "thread/fork"
+    ) {
+      const threadId = extractCodexAppServerThreadId(result);
+      if (threadId) this.heldThreads.add(threadId);
+    } else if (method === "thread/archive") {
+      const threadId = (params as { threadId?: unknown } | undefined)?.threadId;
+      if (typeof threadId === "string") this.heldThreads.delete(threadId);
+    }
+  }
+
+  /** Whether this process opened the thread and has not archived it. */
+  holdsThread(threadId: string): boolean {
+    return this.heldThreads.has(threadId);
   }
 
   sendNotification(method: string, params?: unknown): void {
-    if (this.destroyed) return;
-    try {
-      this.writeRawMessage({
-        method,
-        params,
-      });
-    } catch {
-      /* ignore if process is gone */
-    }
+    this.connection.sendNotification(method, params);
   }
 
-  async runTurnExclusive<T>(callback: () => Promise<T>): Promise<T> {
-    const previous = this.turnQueue;
+  /**
+   * Runs one turn. Turns with the same key (one conversation) run one after
+   * another; turns with different keys share the process and run at once.
+   * A server that is not known to tag every turn event and request with its
+   * thread puts all turns on one queue instead.
+   *
+   * A turn that reaches the front after a failure retired this process (it
+   * is destroyed, or waits to be destroyed once a sibling turn ends) does not
+   * start here: it throws CodexAppServerProcessRetiredError, so the caller
+   * can start it on a fresh process.
+   */
+  async runTurnExclusive<T>(callback: () => Promise<T>, key = ""): Promise<T> {
+    const queueKey = this.supportsConcurrentTurns() ? `turn:${key}` : "turn:";
+    return this.runQueued(queueKey, async () => {
+      if (this.connection.isClosed() || this.destroyWhenIdleRequested) {
+        throw new CodexAppServerProcessRetiredError();
+      }
+      const release = this.holdActiveTurn();
+      try {
+        return await callback();
+      } finally {
+        release();
+      }
+    });
+  }
+
+  /**
+   * Serializes the short, process-wide thread setup of a turn (MCP config
+   * reload, thread resume or start) across all conversations.
+   */
+  async runThreadSetupExclusive<T>(callback: () => Promise<T>): Promise<T> {
+    return this.runQueued(CODEX_APP_SERVER_SETUP_LOCK_KEY, callback);
+  }
+
+  private async runQueued<T>(
+    key: string,
+    callback: () => Promise<T>,
+  ): Promise<T> {
+    const previous = this.turnQueues.get(key) || Promise.resolve();
     let release!: () => void;
-    this.turnQueue = new Promise<void>((resolve) => {
+    const current = new Promise<void>((resolve) => {
       release = resolve;
     });
-
+    this.turnQueues.set(key, current);
     await previous;
     try {
-      if (this.destroyed) {
-        throw new Error("CodexAppServerProcess destroyed");
-      }
       return await callback();
     } finally {
       release();
+      if (this.turnQueues.get(key) === current) this.turnQueues.delete(key);
     }
+  }
+
+  setServerUserAgent(userAgent: unknown): void {
+    this.serverVersion = parseCodexAppServerUserAgentVersion(userAgent);
+  }
+
+  supportsConcurrentTurns(): boolean {
+    return Boolean(
+      this.serverVersion &&
+      isVersionAtLeast(
+        this.serverVersion,
+        CODEX_APP_SERVER_CONCURRENT_TURNS_MIN_VERSION,
+      ),
+    );
+  }
+
+  /**
+   * Marks a turn as live on this process until the returned release is
+   * called. A process that was retired while turns were live is destroyed
+   * when the last of them releases.
+   */
+  holdActiveTurn(): () => void {
+    this.activeTurnCount++;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.activeTurnCount--;
+      if (this.activeTurnCount <= 0 && this.destroyWhenIdleRequested) {
+        this.destroy();
+      }
+    };
+  }
+
+  getActiveTurnCount(): number {
+    return this.activeTurnCount;
+  }
+
+  /**
+   * True when the Codex install this process was started from has changed
+   * on disk since, as an upgrade does. The running process then starts the
+   * new install's helper programs (`codex-code-mode-host`) from beside its
+   * original path, and their protocol no longer matches its own.
+   */
+  hasLaunchBinaryChanged(): Promise<boolean> {
+    return hasLaunchFingerprintChanged(this.launchFingerprint);
+  }
+
+  /** Destroys the process now, or as soon as its last live turn ends. */
+  destroyWhenIdle(): void {
+    if (this.activeTurnCount <= 0) {
+      this.destroy();
+      return;
+    }
+    this.destroyWhenIdleRequested = true;
   }
 
   onNotification(method: string, handler: NotificationHandler): () => void {
@@ -586,34 +663,53 @@ export class CodexAppServerProcess {
   }
 
   onActivity(handler: ActivityHandler): () => void {
-    this.activityHandlers.add(handler);
-    return () => {
-      this.activityHandlers.delete(handler);
-    };
+    return this.connection.onActivity(handler);
+  }
+
+  /** Whether the app-server connection has closed. */
+  isClosed(): boolean {
+    return this.connection.isClosed();
   }
 
   onClose(handler: (reason?: string) => void): () => void {
-    if (this.didNotifyClose || this.destroyed) {
-      handler(this.closeReason);
-      return () => {};
-    }
-    this.closeHandlers.add(handler);
-    return () => {
-      this.closeHandlers.delete(handler);
-    };
+    return this.connection.onClose(handler);
   }
 
-  onRequest(method: string, handler: RequestHandler): () => void {
+  /**
+   * Codex reports a failed tool call that never reached its tool (its
+   * code-mode host would not start, for example) only as an ERROR log line
+   * from its tool router, with no item for the turn. The message, for each
+   * such line.
+   */
+  onToolRunnerError(handler: (message: string) => void): () => void {
+    return this.connection.onStderrLine((line) => {
+      const message = parseCodexToolRouterError(line);
+      if (message) handler(message);
+    });
+  }
+
+  /**
+   * Registers a server-request handler. With `accepts`, the handler answers
+   * only the requests it accepts; handlers without it answer whatever no
+   * accepting handler claimed. Disposing a handler cancels only the requests
+   * it took.
+   */
+  onRequest(
+    method: string,
+    handler: RequestHandler,
+    accepts?: RequestAcceptor,
+  ): () => void {
     let handlers = this.requestHandlers.get(method);
     if (!handlers) {
       handlers = new Set();
       this.requestHandlers.set(method, handlers);
     }
-    handlers.add(handler);
+    const registration: RequestRegistration = { handler, accepts };
+    handlers.add(registration);
     return () => {
-      this.requestHandlers.get(method)?.delete(handler);
+      this.requestHandlers.get(method)?.delete(registration);
       for (const [id, request] of this.serverRequests) {
-        if (request.handler !== handler) continue;
+        if (request.registration !== registration) continue;
         request.controller.abort();
         this.serverRequests.delete(id);
       }
@@ -633,7 +729,7 @@ export class CodexAppServerProcess {
   }
 
   private async initialize(): Promise<void> {
-    await this.sendRequest("initialize", {
+    const result = await this.sendRequest("initialize", {
       clientInfo: {
         name: "llm-for-zotero",
         title: "LLM for Zotero",
@@ -641,102 +737,42 @@ export class CodexAppServerProcess {
       },
       capabilities: { experimentalApi: true },
     });
+    this.setServerUserAgent(
+      result && typeof result === "object"
+        ? (result as { userAgent?: unknown }).userAgent
+        : undefined,
+    );
     this.sendNotification("initialized");
     this.protocolInitialized = true;
   }
 
-  private writeRawMessage(message: Record<string, unknown>): void {
-    const msg = JSON.stringify(message) + "\n";
-    (this.proc as any).stdin.write(msg);
-  }
-
   destroy(): void {
-    this.fail(new Error("CodexAppServerProcess destroyed"), true);
+    this.connection.destroy();
   }
 
   async destroyAndWait(timeoutMs = 2_000): Promise<boolean> {
-    const rawProcess = this.proc as any;
-    this.destroy();
-    const waitBounded = async (task: Promise<unknown>): Promise<boolean> => {
-      let timeoutId: ReturnType<typeof setTimeout> | undefined;
-      try {
-        return await Promise.race([
-          task.then(
-            () => true,
-            () => true,
-          ),
-          new Promise<boolean>((resolve) => {
-            timeoutId = setTimeout(
-              () => resolve(false),
-              Math.max(0, timeoutMs),
-            );
-          }),
-        ]);
-      } finally {
-        if (timeoutId !== undefined) clearTimeout(timeoutId);
-      }
-    };
-    const processExited =
-      typeof rawProcess?.wait === "function"
-        ? await waitBounded(Promise.resolve(rawProcess.wait()))
-        : true;
-    const readLoops = [this.readLoopPromise, this.stderrLoopPromise].filter(
-      (task): task is Promise<void> => Boolean(task),
-    );
-    if (readLoops.length) {
-      const loopsDrained = await waitBounded(Promise.allSettled(readLoops));
-      return processExited && loopsDrained;
-    }
-    return processExited;
+    return this.connection.destroyAndWait(timeoutMs);
   }
+}
 
-  private fail(error: Error, killProcess: boolean): void {
-    if (this.closeReason === undefined) {
-      const reason = redactAllRememberedLocalDocumentPathsFromTerminalText(
-        error.message || "",
-      )
-        .replace(/\s+/g, " ")
-        .trim();
-      if (reason) {
-        this.closeReason =
-          reason.length > CODEX_APP_SERVER_CLOSE_REASON_MAX
-            ? `${reason.slice(0, CODEX_APP_SERVER_CLOSE_REASON_MAX)}...`
-            : reason;
-      }
+function selectRequestRegistration(
+  handlers: Set<RequestRegistration>,
+  params: unknown,
+): RequestRegistration | undefined {
+  for (const registration of handlers) {
+    if (!registration.accepts) continue;
+    let accepted = false;
+    try {
+      accepted = registration.accepts(params);
+    } catch {
+      accepted = false;
     }
-    if (!this.destroyed) {
-      this.destroyed = true;
-      for (const [, pending] of this.pendingRequests) {
-        pending.reject(error);
-      }
-      this.pendingRequests.clear();
-      for (const request of this.serverRequests.values())
-        request.controller.abort();
-      this.serverRequests.clear();
-    }
-    if (killProcess) {
-      try {
-        (this.proc as any).kill();
-      } catch {
-        /* ignore */
-      }
-    }
-    if (this.didNotifyClose) return;
-    this.didNotifyClose = true;
-    if (this.closeReason) {
-      appLogger.warn(
-        `[llm-for-zotero] codex app-server closed: ${this.closeReason}`,
-      );
-    }
-    for (const handler of this.closeHandlers) {
-      try {
-        handler(this.closeReason);
-      } catch {
-        /* ignore */
-      }
-    }
-    this.closeHandlers.clear();
+    if (accepted) return registration;
   }
+  for (const registration of handlers) {
+    if (!registration.accepts) return registration;
+  }
+  return undefined;
 }
 
 export function isCodexAppServerInjectItemsUnsupportedError(
@@ -1204,12 +1240,110 @@ export type CodexNativePlanProposal = {
   text: string;
 };
 
+/**
+ * The error of a Codex tool-router ERROR log line, as Codex writes it:
+ * `<time> ERROR codex_core::tools::router: error=<message>` (colored when
+ * Codex thinks it writes to a terminal). Empty for any other line.
+ */
+export function parseCodexToolRouterError(line: string): string {
+  const plain = line.replace(/\u001b\[[0-9;]*m/g, "");
+  const match = plain.match(
+    /\bERROR\s+codex_core::tools::router\s*:\s*(?:error=)?(.+)$/,
+  );
+  return match ? match[1].trim() : "";
+}
+
+type CodexTokenUsageBreakdown = {
+  totalTokens?: unknown;
+  inputTokens?: unknown;
+  outputTokens?: unknown;
+  cachedInputTokens?: unknown;
+  cacheWriteInputTokens?: unknown;
+  cachedTokens?: unknown;
+  cacheReadTokens?: unknown;
+  cacheMissTokens?: unknown;
+};
+
+function parseCodexTokenUsage(usage: CodexTokenUsageBreakdown): UsageStats {
+  const promptTokens = positiveIntOrZero(usage.inputTokens);
+  const cached = usage.cachedInputTokens ?? usage.cachedTokens;
+  const cacheWrite = positiveIntOrZero(usage.cacheWriteInputTokens);
+  return {
+    promptTokens,
+    completionTokens: positiveIntOrZero(usage.outputTokens),
+    totalTokens: positiveIntOrZero(usage.totalTokens),
+    ...extractContextCacheUsage({
+      inputTokens: promptTokens,
+      prompt_tokens_details:
+        typeof cached === "number" ? { cached_tokens: cached } : undefined,
+      cacheReadTokens:
+        typeof usage.cacheReadTokens === "number"
+          ? usage.cacheReadTokens
+          : undefined,
+      cacheWriteTokens:
+        typeof usage.cacheWriteInputTokens === "number"
+          ? usage.cacheWriteInputTokens
+          : undefined,
+      cacheMissTokens:
+        typeof usage.cacheMissTokens === "number"
+          ? usage.cacheMissTokens
+          : undefined,
+    }),
+    ...(cacheWrite > 0 ? { cacheWriteTokens: cacheWrite } : {}),
+    ...(typeof cached === "number" && cached === 0
+      ? {
+          cacheReadTokens: 0,
+          cacheMissTokens: promptTokens,
+          cacheProvider: "openai",
+        }
+      : {}),
+  };
+}
+
+function subtractCodexTokenUsage(
+  usage: UsageStats,
+  previous: UsageStats,
+): UsageStats {
+  const promptTokens = Math.max(0, usage.promptTokens - previous.promptTokens);
+  const cacheReadTokens = Math.max(
+    0,
+    (usage.cacheReadTokens ?? 0) - (previous.cacheReadTokens ?? 0),
+  );
+  return {
+    promptTokens,
+    completionTokens: Math.max(
+      0,
+      usage.completionTokens - previous.completionTokens,
+    ),
+    totalTokens: Math.max(0, usage.totalTokens - previous.totalTokens),
+    cacheReadTokens,
+    cacheWriteTokens: Math.max(
+      0,
+      (usage.cacheWriteTokens ?? 0) - (previous.cacheWriteTokens ?? 0),
+    ),
+    cacheMissTokens: Math.max(
+      0,
+      (usage.cacheMissTokens ?? 0) - (previous.cacheMissTokens ?? 0),
+    ),
+    ...(usage.cacheProvider
+      ? {
+          cacheProvider: usage.cacheProvider,
+          ...(promptTokens > 0
+            ? { cacheHitRatio: cacheReadTokens / promptTokens }
+            : {}),
+        }
+      : {}),
+  };
+}
+
 export function waitForCodexAppServerTurnCompletion(params: {
   proc: CodexAppServerProcess;
   turnId?: string;
   /** Starts generation only after event listeners are installed. */
   startTurn?: () => Promise<string>;
   threadId?: string;
+  /** Shares the children tracked for this turn with its request handlers. */
+  childThreadIds?: Set<string>;
   onTextDelta?: (delta: string) => void | Promise<void>;
   onReasoning?: (event: ReasoningEvent) => void | Promise<void>;
   onUsage?: (usage: UsageStats) => void | Promise<void>;
@@ -1230,9 +1364,17 @@ export function waitForCodexAppServerTurnCompletion(params: {
   }) => void | Promise<void>;
   signal?: AbortSignal;
   interruptOnAbort?: boolean;
+  /**
+   * Called when a stop sends `turn/interrupt`; the result is called once the
+   * interrupt settled. The caller keeps the conversation's turn in flight
+   * that long: codex runs on the thread until then.
+   */
+  holdWhileInterrupting?: () => () => void;
   cacheKey?: string;
   processOptions?: CodexAppServerProcessOptions;
   timeoutMs?: number;
+  /** Upper bound on the wait for running child turns; tests shorten it. */
+  childTurnGraceMs?: number;
 }): Promise<string> {
   const {
     proc,
@@ -1249,11 +1391,22 @@ export function waitForCodexAppServerTurnCompletion(params: {
   } = params;
   const timeoutMs =
     params.timeoutMs ?? DEFAULT_CODEX_APP_SERVER_TURN_TIMEOUT_MS;
+  const childTurnGraceMs =
+    params.childTurnGraceMs ?? CODEX_APP_SERVER_CHILD_TURN_GRACE_MS;
   if (signal?.aborted) {
     return Promise.reject(createAbortError());
   }
   return new Promise((resolve, reject) => {
     let turnId = params.turnId || "";
+    const childThreadIds = params.childThreadIds ?? new Set<string>();
+    // Running turns per tracked child thread, from their turn/started and
+    // turn/completed notifications.
+    const runningChildTurns = new Map<string, Set<string>>();
+    // A child's turn can start before the spawn item names its thread.
+    const startedUntrackedTurns = new Map<string, Set<string>>();
+    // Set while the finished turn waits for its running child turns.
+    let childGrace: { finish: () => void } | null = null;
+    let childGraceTimer: ReturnType<typeof setTimeout> | null = null;
     let proposalText: string | undefined;
     let callbacks = Promise.resolve();
     let callbackError: unknown;
@@ -1264,9 +1417,18 @@ export function waitForCodexAppServerTurnCompletion(params: {
         callbackError ||= error;
       });
     };
+    let interruptAfterStart: ((id: string) => void) | undefined;
+    const completed = new Set<string>();
+    const noteCompletion = (value: unknown) => {
+      const thread = extractCodexAppServerNotificationThreadId(value);
+      if (thread && params.threadId && thread !== params.threadId) return;
+      const id = extractCodexAppServerNotificationTurnId(value);
+      if (id && (!turnId || turnId === id)) completed.add(id);
+    };
     const buffered: Array<() => void> = [];
     const subscribe = (method: string, callback: (value: unknown) => void) =>
       proc.onNotification(method, (value) => {
+        if (method === "turn/completed") noteCompletion(value);
         const deliver = () => {
           if (settled || !value || typeof value !== "object") return;
           const record = value as Record<string, any>;
@@ -1283,7 +1445,9 @@ export function waitForCodexAppServerTurnCompletion(params: {
     let accumulated = "";
     let settled = false;
     let timeoutId: ReturnType<typeof setTimeout> | null = null;
-    let lastEmittedUsageTotals: UsageStats | null = null;
+    let startingUsageTotal: UsageStats | undefined;
+    let latestUsageTotal: UsageStats | undefined;
+    let lastEmittedTurnUsage: UsageStats | undefined;
     let lastMessageItemId = "";
     const messageTextByItemId = new Map<string, string>();
     const getResolvedMessageText = () => {
@@ -1336,95 +1500,62 @@ export function waitForCodexAppServerTurnCompletion(params: {
       });
     };
     const emitUsage = (usage: UsageStats) => {
-      const nextUsage: UsageStats = {
-        promptTokens: Math.max(0, usage.promptTokens || 0),
-        completionTokens: Math.max(0, usage.completionTokens || 0),
-        totalTokens: Math.max(0, usage.totalTokens || 0),
-        ...(usage.cacheReadTokens
-          ? { cacheReadTokens: usage.cacheReadTokens }
-          : {}),
-        ...(usage.cacheWriteTokens
-          ? { cacheWriteTokens: usage.cacheWriteTokens }
-          : {}),
-        ...(usage.cacheMissTokens
-          ? { cacheMissTokens: usage.cacheMissTokens }
-          : {}),
-        ...(usage.cacheHitRatio ? { cacheHitRatio: usage.cacheHitRatio } : {}),
-        ...(usage.cacheProvider ? { cacheProvider: usage.cacheProvider } : {}),
-      };
-      if (lastEmittedUsageTotals) {
-        const deltaPrompt = Math.max(
-          0,
-          nextUsage.promptTokens - lastEmittedUsageTotals.promptTokens,
-        );
-        const deltaCompletion = Math.max(
-          0,
-          nextUsage.completionTokens - lastEmittedUsageTotals.completionTokens,
-        );
-        const deltaTotal = Math.max(
-          0,
-          nextUsage.totalTokens - lastEmittedUsageTotals.totalTokens,
-        );
-        const deltaCacheRead = Math.max(
-          0,
-          (nextUsage.cacheReadTokens || 0) -
-            (lastEmittedUsageTotals.cacheReadTokens || 0),
-        );
-        const deltaCacheWrite = Math.max(
-          0,
-          (nextUsage.cacheWriteTokens || 0) -
-            (lastEmittedUsageTotals.cacheWriteTokens || 0),
-        );
-        const deltaCacheMiss = Math.max(
-          0,
-          (nextUsage.cacheMissTokens || 0) -
-            (lastEmittedUsageTotals.cacheMissTokens || 0),
-        );
-        lastEmittedUsageTotals = nextUsage;
-        if (deltaTotal <= 0) return;
-        Promise.resolve(
-          onUsage?.({
-            promptTokens: deltaPrompt,
-            completionTokens: deltaCompletion,
-            totalTokens: deltaTotal,
-            ...(deltaCacheRead ? { cacheReadTokens: deltaCacheRead } : {}),
-            ...(deltaCacheWrite ? { cacheWriteTokens: deltaCacheWrite } : {}),
-            ...(deltaCacheMiss ? { cacheMissTokens: deltaCacheMiss } : {}),
-            ...(nextUsage.cacheHitRatio
-              ? { cacheHitRatio: nextUsage.cacheHitRatio }
-              : {}),
-            ...(nextUsage.cacheProvider
-              ? { cacheProvider: nextUsage.cacheProvider }
-              : {}),
-          }),
-        ).catch(() => {
-          // Ignore downstream consumer errors so the transport can finish cleanly.
-        });
+      const contextChanged =
+        usage.contextWindowIsAuthoritative === true &&
+        (usage.contextTokens !== lastEmittedTurnUsage?.contextTokens ||
+          usage.contextWindow !== lastEmittedTurnUsage?.contextWindow);
+      if (
+        !contextChanged &&
+        (usage.totalTokens <= 0 ||
+          usage.totalTokens === lastEmittedTurnUsage?.totalTokens)
+      ) {
         return;
       }
-      lastEmittedUsageTotals = nextUsage;
-      if (nextUsage.totalTokens <= 0) return;
-      Promise.resolve(onUsage?.(nextUsage)).catch(() => {
+      lastEmittedTurnUsage = usage;
+      Promise.resolve(onUsage?.(usage)).catch(() => {
         // Ignore downstream consumer errors so the transport can finish cleanly.
       });
     };
+    // This turn is normally counted as live by the runTurnExclusive call
+    // around it; every other live turn belongs to another conversation.
+    const otherLiveTurns = () => Math.max(0, proc.getActiveTurnCount() - 1);
+    const retireProcess = () => {
+      if (!cacheKey) return;
+      retireCodexAppServerProcessAfterTurnFailure({
+        cacheKey,
+        proc,
+        processOptions: params.processOptions,
+        otherLiveTurns: otherLiveTurns(),
+      });
+    };
     const scheduleTimeout = () => {
-      if (timeoutMs <= 0 || settled) return;
+      // The finished turn's wait for its children has its own bound.
+      if (timeoutMs <= 0 || settled || childGrace) return;
       if (timeoutId !== null) {
         clearTimeout(timeoutId);
       }
       timeoutId = setTimeout(() => {
-        if (proc.hasPendingUserInput(params.threadId, turnId)) {
+        if (
+          proc.hasPendingUserInput(params.threadId, turnId) ||
+          Array.from(childThreadIds).some((threadId) =>
+            proc.hasPendingUserInput(threadId),
+          )
+        ) {
           scheduleTimeout();
           return;
         }
-        if (cacheKey) {
-          destroyCachedCodexAppServerProcess(
-            cacheKey,
-            proc,
-            params.processOptions,
-          );
+        if (otherLiveTurns() > 0 && params.threadId && turnId) {
+          // Stop only this turn; the process stays up for the others.
+          void proc
+            .sendRequest(
+              "turn/interrupt",
+              { threadId: params.threadId, turnId },
+              5000,
+              { failProcessOnTimeout: false },
+            )
+            .catch(() => undefined);
         }
+        retireProcess();
         settle(() =>
           reject(
             new Error(
@@ -1434,37 +1565,164 @@ export function waitForCodexAppServerTurnCompletion(params: {
         );
       }, timeoutMs);
     };
-    const abortHandler = () => {
-      if (params.interruptOnAbort && params.threadId) {
-        void proc
-          .sendRequest(
-            "turn/interrupt",
-            { threadId: params.threadId, turnId },
-            5000,
-          )
-          .catch((error) => {
-            appLogger.warn(
-              "Codex app-server: turn/interrupt failed; destroying process",
-              new Error(
-                redactAllRememberedLocalDocumentPathsFromTerminalText(
-                  error instanceof Error ? error.message : String(error),
+    const noteTurnBoundary = (
+      turns: Map<string, Set<string>>,
+      method: unknown,
+      threadId: string,
+      boundaryTurnId: string,
+    ) => {
+      if (!boundaryTurnId) return;
+      if (method === "turn/started") {
+        let running = turns.get(threadId);
+        if (!running) {
+          if (
+            turns === startedUntrackedTurns &&
+            turns.size >= CODEX_APP_SERVER_UNTRACKED_STARTED_THREADS_MAX
+          ) {
+            const oldest = turns.keys().next().value;
+            if (oldest !== undefined) turns.delete(oldest);
+          }
+          running = new Set();
+          turns.set(threadId, running);
+        }
+        running.add(boundaryTurnId);
+      } else if (method === "turn/completed") {
+        const running = turns.get(threadId);
+        running?.delete(boundaryTurnId);
+        if (running && !running.size) turns.delete(threadId);
+        if (turns === runningChildTurns && !turns.size) childGrace?.finish();
+      }
+    };
+    const trackChildThread = (threadId: string) => {
+      childThreadIds.add(threadId);
+      const started = startedUntrackedTurns.get(threadId);
+      if (!started) return;
+      startedUntrackedTurns.delete(threadId);
+      runningChildTurns.set(
+        threadId,
+        new Set([...(runningChildTurns.get(threadId) ?? []), ...started]),
+      );
+    };
+    const interruptRunningChildTurns = () => {
+      for (const [childThreadId, turnIds] of runningChildTurns) {
+        for (const childTurnId of turnIds) {
+          void proc
+            .sendRequest(
+              "turn/interrupt",
+              { threadId: childThreadId, turnId: childTurnId },
+              5000,
+              { failProcessOnTimeout: false },
+            )
+            .catch((error) => {
+              appLogger.warn(
+                "Codex app-server: sub-agent turn/interrupt failed",
+                new Error(
+                  redactAllRememberedLocalDocumentPathsFromTerminalText(
+                    error instanceof Error ? error.message : String(error),
+                  ),
                 ),
-              ),
-            );
-            if (cacheKey) {
-              destroyCachedCodexAppServerProcess(
-                cacheKey,
-                proc,
-                params.processOptions,
               );
-            }
-          });
-      } else if (cacheKey) {
-        destroyCachedCodexAppServerProcess(
-          cacheKey,
-          proc,
-          params.processOptions,
-        );
+            });
+        }
+      }
+    };
+    // The turn itself finished; wait a bounded time for running child turns
+    // before releasing what the turn holds open (the caller's MCP scope).
+    const finishAfterChildTurns = (finish: () => void) => {
+      if (!runningChildTurns.size) {
+        finish();
+        return;
+      }
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+        timeoutId = null;
+      }
+      childGrace = {
+        finish: () => {
+          childGrace = null;
+          finish();
+        },
+      };
+      childGraceTimer = setTimeout(() => {
+        // A straggler's later MCP call would land in the next turn's run.
+        interruptRunningChildTurns();
+        childGrace?.finish();
+      }, childTurnGraceMs);
+    };
+    const abortHandler = () => {
+      if (childGrace) {
+        // The turn already finished: stop its children and keep its answer.
+        interruptRunningChildTurns();
+        childGrace.finish();
+        return;
+      }
+      if (params.interruptOnAbort && params.threadId) {
+        interruptRunningChildTurns();
+        // The interrupted turn stays live on the server until the interrupt
+        // answers, so it keeps its own hold for the decision below.
+        const releaseHold = proc.holdActiveTurn();
+        const releaseCaller = params.holdWhileInterrupting?.();
+        // Observe completion before sending. Codex can finish while the
+        // interrupt is still pending, including before an error response.
+        let released = false;
+        let interruptFailed = false;
+        const release = () => {
+          if (released) return;
+          released = true;
+          offCompleted();
+          offClose();
+          releaseCaller?.();
+        };
+        const offCompleted = proc.onNotification("turn/completed", (value) => {
+          noteCompletion(value);
+          if (interruptFailed && completed.has(turnId)) release();
+        });
+        const offClose = proc.onClose(() => {
+          releaseHold();
+          release();
+        });
+        const interrupt = (id: string) => {
+          // A failed start has no turn to interrupt. A completed turn cannot
+          // be interrupted either, and won't send another completion.
+          if (!id || completed.has(id) || proc.isClosed()) {
+            releaseHold();
+            release();
+            return;
+          }
+          turnId = id;
+          void proc
+            .sendRequest(
+              "turn/interrupt",
+              { threadId: params.threadId, turnId },
+              5000,
+              { failProcessOnTimeout: false },
+            )
+            .catch((error) => {
+              appLogger.warn(
+                "Codex app-server: turn/interrupt failed; retiring process",
+                new Error(
+                  redactAllRememberedLocalDocumentPathsFromTerminalText(
+                    error instanceof Error ? error.message : String(error),
+                  ),
+                ),
+              );
+              retireProcess();
+              interruptFailed = true;
+            })
+            .finally(() => {
+              releaseHold();
+              // A retired process can still serve another chat. On failure
+              // keep this caller's hold until its own turn ends or it closes.
+              if (!interruptFailed || completed.has(id) || proc.isClosed())
+                release();
+            });
+        };
+        // Stop the UI immediately. If turn/start is still pending, keep the
+        // holds and interrupt the exact turn once its response arrives.
+        if (!turnId && params.startTurn) interruptAfterStart = interrupt;
+        else interrupt(turnId);
+      } else {
+        retireProcess();
       }
       settle(() => reject(createAbortError()));
     };
@@ -1473,12 +1731,14 @@ export function waitForCodexAppServerTurnCompletion(params: {
       if (settled) return;
       settled = true;
       unsubActivity();
+      childThreadIds.clear();
       unsubDelta();
       unsubReasoningSummary();
       unsubReasoningDetails();
       unsubUsage();
       unsubItemStarted();
       unsubItemCompleted();
+      unsubToolRunnerError();
       unsubPlanUpdated();
       unsubPlanDelta();
       unsubCompleted();
@@ -1486,11 +1746,58 @@ export function waitForCodexAppServerTurnCompletion(params: {
       if (timeoutId !== null) {
         clearTimeout(timeoutId);
       }
+      if (childGraceTimer !== null) {
+        clearTimeout(childGraceTimer);
+      }
+      runningChildTurns.clear();
+      startedUntrackedTurns.clear();
       signal?.removeEventListener("abort", abortHandler);
       fn();
     }
 
-    const unsubActivity = proc.onActivity(() => {
+    // Threads a sub-agent of this turn runs on; their traffic keeps this turn
+    // alive, other conversations' traffic on the shared process does not.
+    const unsubActivity = proc.onActivity((message) => {
+      const messageParams = message.params;
+      const messageThreadId =
+        extractCodexAppServerNotificationThreadId(messageParams) ||
+        extractCodexAppServerRequestThreadId(messageParams);
+      const messageTurnId =
+        extractCodexAppServerNotificationTurnId(messageParams);
+      if (params.threadId && messageThreadId) {
+        if (messageThreadId === params.threadId) {
+          if (messageTurnId && turnId && messageTurnId !== turnId) return;
+          const item = (messageParams as { item?: Record<string, unknown> })
+            ?.item;
+          const receivers =
+            item?.type === "subAgentActivity"
+              ? [item.agentThreadId]
+              : (item?.receiverThreadIds ?? item?.receiver_thread_ids);
+          if (Array.isArray(receivers)) {
+            for (const receiver of receivers) {
+              if (typeof receiver === "string" && receiver) {
+                trackChildThread(receiver);
+              }
+            }
+          }
+        } else if (!childThreadIds.has(messageThreadId)) {
+          // Another conversation's message, or a child not yet named.
+          noteTurnBoundary(
+            startedUntrackedTurns,
+            message.method,
+            messageThreadId,
+            messageTurnId,
+          );
+          return;
+        } else {
+          noteTurnBoundary(
+            runningChildTurns,
+            message.method,
+            messageThreadId,
+            messageTurnId,
+          );
+        }
+      }
       scheduleTimeout();
     });
     scheduleTimeout();
@@ -1648,61 +1955,59 @@ export function waitForCodexAppServerTurnCompletion(params: {
         const eventTurnId = extractCodexAppServerNotificationTurnId(rawParams);
         if (eventTurnId && eventTurnId !== turnId) return;
         const notification = rawParams as {
-          turnId?: unknown;
           tokenUsage?: {
-            last?: {
-              totalTokens?: unknown;
-              inputTokens?: unknown;
-              outputTokens?: unknown;
-              cachedTokens?: unknown;
-              cacheReadTokens?: unknown;
-              cacheWriteTokens?: unknown;
-              cacheMissTokens?: unknown;
-            };
-            total?: {
-              totalTokens?: unknown;
-              inputTokens?: unknown;
-              outputTokens?: unknown;
-              cachedTokens?: unknown;
-              cacheReadTokens?: unknown;
-              cacheWriteTokens?: unknown;
-              cacheMissTokens?: unknown;
-            };
+            modelContextWindow?: unknown;
+            last?: CodexTokenUsageBreakdown;
+            total?: CodexTokenUsageBreakdown;
           };
         };
-        const usage =
-          notification.tokenUsage?.total || notification.tokenUsage?.last;
-        if (!usage) return;
-        const totalTokens =
-          typeof usage.totalTokens === "number" ? usage.totalTokens : 0;
-        const promptTokens =
-          typeof usage.inputTokens === "number" ? usage.inputTokens : 0;
-        const completionTokens =
-          typeof usage.outputTokens === "number" ? usage.outputTokens : 0;
-        if (totalTokens <= 0) return;
+        const wire = notification.tokenUsage;
+        if (!wire) return;
+        const last = wire.last ? parseCodexTokenUsage(wire.last) : undefined;
+        const total = wire.total ? parseCodexTokenUsage(wire.total) : undefined;
+        if (!total && !last) return;
+        if (
+          total &&
+          latestUsageTotal &&
+          total.totalTokens < latestUsageTotal.totalTokens
+        ) {
+          return; // A delayed snapshot must not become the next baseline.
+        }
+        let counts = last;
+        if (total) {
+          // Codex sends both total and last; the first snapshot's total - last
+          // is the thread history before this turn. A total-only update starts
+          // at zero turn usage.
+          startingUsageTotal ??= last
+            ? subtractCodexTokenUsage(total, last)
+            : total;
+          counts = subtractCodexTokenUsage(total, startingUsageTotal);
+          latestUsageTotal = total;
+        } else if (
+          lastEmittedTurnUsage &&
+          counts &&
+          counts.totalTokens < lastEmittedTurnUsage.totalTokens
+        ) {
+          counts = lastEmittedTurnUsage;
+        }
+        if (!counts) return;
+        const contextWindow = wire.modelContextWindow;
+        const contextTokens = last?.promptTokens;
+        const hasRuntimeContext =
+          typeof contextWindow === "number" &&
+          Number.isFinite(contextWindow) &&
+          contextWindow > 0 &&
+          typeof contextTokens === "number" &&
+          contextTokens > 0;
         emitUsage({
-          promptTokens,
-          completionTokens,
-          totalTokens,
-          ...extractContextCacheUsage({
-            inputTokens: promptTokens,
-            prompt_tokens_details:
-              typeof usage.cachedTokens === "number"
-                ? { cached_tokens: usage.cachedTokens }
-                : undefined,
-            cacheReadTokens:
-              typeof usage.cacheReadTokens === "number"
-                ? usage.cacheReadTokens
-                : undefined,
-            cacheWriteTokens:
-              typeof usage.cacheWriteTokens === "number"
-                ? usage.cacheWriteTokens
-                : undefined,
-            cacheMissTokens:
-              typeof usage.cacheMissTokens === "number"
-                ? usage.cacheMissTokens
-                : undefined,
-          }),
+          ...counts,
+          ...(hasRuntimeContext
+            ? {
+                contextTokens,
+                contextWindow,
+                contextWindowIsAuthoritative: true,
+              }
+            : {}),
         });
       },
     );
@@ -1764,9 +2069,30 @@ export function waitForCodexAppServerTurnCompletion(params: {
       },
     );
 
+    // The process is shared, but a tool runner that fails, fails for every
+    // turn on it, so each live turn shows the failure as a failed tool call.
+    let toolRunnerErrorCount = 0;
+    const unsubToolRunnerError = proc.onToolRunnerError((message) => {
+      if (settled) return;
+      toolRunnerErrorCount += 1;
+      const item: CodexAppServerItemEvent = {
+        id: `codex-tool-runner-error-${toolRunnerErrorCount}`,
+        type: "toolCall",
+        toolName: "exec",
+        title: "Codex tool runner",
+        status: "failed",
+        error: `Codex could not run this tool: ${message}`,
+      };
+      enqueue(() => onItemCompleted?.(item));
+    });
+
     const unsubCompleted = subscribe("turn/completed", (rawParams: unknown) => {
       const notification = rawParams as {
-        turn?: { id?: string; status?: string };
+        turn?: {
+          id?: string;
+          status?: string;
+          error?: { message?: unknown; additionalDetails?: unknown } | null;
+        };
         turnId?: string;
         status?: string;
       };
@@ -1785,23 +2111,53 @@ export function waitForCodexAppServerTurnCompletion(params: {
             : undefined;
       enqueue(() => onTurnCompleted?.({ turnId: completedTurnId, status }));
       void callbacks.then(() => {
-        if (callbackError) {
-          settle(() => reject(callbackError));
-        } else if (status === "completed") {
-          settle(() => resolve(getResolvedMessageText()));
-        } else if (status === "interrupted") {
-          settle(() => reject(createAbortError()));
+        // A second turn/completed during the grace must not start another.
+        if (settled || childGrace) return;
+        // Fixed now, so a wait for child turns cannot change the answer.
+        const text = getResolvedMessageText();
+        const settleNow = () => {
+          if (callbackError) {
+            settle(() => reject(callbackError));
+          } else if (status === "completed") {
+            settle(() => resolve(text));
+          } else if (status === "interrupted") {
+            settle(() => reject(createAbortError()));
+          } else {
+            // Codex's own reason (turn.error) tells the user what to change;
+            // the status alone does not.
+            const reason = [
+              trimmedString(notification.turn?.error?.message),
+              trimmedString(notification.turn?.error?.additionalDetails),
+            ]
+              .filter(Boolean)
+              .join(" — ");
+            settle(() =>
+              reject(
+                new Error(
+                  reason || `Turn ended with status: ${status ?? "unknown"}`,
+                ),
+              ),
+            );
+          }
+        };
+        if (status === "completed" && !callbackError) {
+          finishAfterChildTurns(settleNow);
         } else {
-          settle(() =>
-            reject(new Error(`Turn ended with status: ${status ?? "unknown"}`)),
-          );
+          // Failed, interrupted or errored: stop the children, do not wait.
+          interruptRunningChildTurns();
+          settleNow();
         }
       });
     });
 
     signal?.addEventListener("abort", abortHandler, { once: true });
     unsubscribeClose = proc.onClose((reason) => {
-      void callbacks.then(() =>
+      void callbacks.then(() => {
+        // The turn itself finished before the connection closed.
+        if (childGrace) {
+          childGrace.finish();
+          return;
+        }
         settle(() =>
           reject(
             new Error(
@@ -1810,19 +2166,23 @@ export function waitForCodexAppServerTurnCompletion(params: {
                 : "Codex app-server connection closed",
             ),
           ),
-        ),
-      );
+        );
+      });
     });
     if (!settled && params.startTurn) {
       void params
         .startTurn()
         .then((id) => {
+          if (interruptAfterStart) return interruptAfterStart(id);
           if (settled) return;
           if (!id) throw new Error("Codex app-server did not return a turn ID");
           turnId = id;
           for (const deliver of buffered.splice(0)) deliver();
         })
-        .catch((error) => settle(() => reject(error)));
+        .catch((error) => {
+          if (interruptAfterStart) return interruptAfterStart("");
+          settle(() => reject(error));
+        });
     }
   });
 }
@@ -1893,61 +2253,41 @@ function getNonEmptyEnvValue(
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
 
-function getRuntimeEnvValue(key: string): string | undefined {
-  const processValue = (globalThis as any).process?.env?.[key];
-  if (typeof processValue === "string" && processValue.trim()) {
-    return processValue.trim();
-  }
-  try {
-    const servicesValue = (globalThis as any).Services?.env?.get?.(key);
-    if (typeof servicesValue === "string" && servicesValue.trim()) {
-      return servicesValue.trim();
-    }
-  } catch {
-    /* ignore */
-  }
-  return undefined;
-}
-
 function getCodexRuntimeEnv(): Record<string, string | undefined> {
   const processEnv = (globalThis as any).process?.env ?? {};
   const env: Record<string, string | undefined> = { ...processEnv };
   for (const key of CODEX_ENV_KEYS) {
-    env[key] = getRuntimeEnvValue(key);
+    env[key] = readRuntimeEnvValue(key);
   }
   return env;
 }
 
-export function mergeCodexNoProxyValues(
-  ...values: Array<string | undefined>
-): string {
-  const entries: string[] = [];
-  const seen = new Set<string>();
-  for (const value of [...values, CODEX_LOOPBACK_NO_PROXY_ENTRIES.join(",")]) {
-    for (const rawEntry of String(value || "").split(",")) {
-      const entry = rawEntry.trim();
-      if (!entry) continue;
-      const key = entry.toLowerCase();
-      if (seen.has(key)) continue;
-      seen.add(key);
-      entries.push(entry);
+async function assertCodexHomeFolder(path: string): Promise<void> {
+  let isFolder = await pathExists(path);
+  if (isFolder) {
+    try {
+      const type = (await getIOUtils()?.stat?.(path))?.type;
+      if (type) isFolder = type === "directory";
+    } catch {
+      /* exists() already passed; let Codex report anything else */
     }
   }
-  return entries.join(",");
+  if (!isFolder) {
+    throw new Error(
+      `The Codex home folder set in Settings > Agent > Codex > Advanced does not exist or is not a folder: ${path}`,
+    );
+  }
 }
 
 function buildCodexLaunchEnvironment(
   invocationEnvironment?: Record<string, string>,
+  codexHome?: string,
 ): Record<string, string> {
-  const runtimeEnv = getCodexRuntimeEnv();
-  const noProxy = mergeCodexNoProxyValues(
-    runtimeEnv.NO_PROXY,
-    runtimeEnv.no_proxy,
-  );
   return {
     ...invocationEnvironment,
-    NO_PROXY: noProxy,
-    no_proxy: noProxy,
+    ...buildLoopbackNoProxyEnvironment(getCodexRuntimeEnv()),
+    // Only the child gets it; an empty setting keeps any inherited CODEX_HOME.
+    ...(codexHome ? { CODEX_HOME: codexHome } : {}),
   };
 }
 
@@ -1992,26 +2332,6 @@ function uniquePaths(paths: string[]): string[] {
     out.push(normalized);
   }
   return out;
-}
-
-async function pathExists(path: string): Promise<boolean> {
-  const IOUtils = (globalThis as any).IOUtils;
-  if (IOUtils?.exists) {
-    try {
-      return Boolean(await IOUtils.exists(path));
-    } catch {
-      return false;
-    }
-  }
-  const OSFile = (globalThis as any).OS?.File;
-  if (OSFile?.exists) {
-    try {
-      return Boolean(await OSFile.exists(path));
-    } catch {
-      return false;
-    }
-  }
-  return false;
 }
 
 async function readSubprocessStdout(proc: any): Promise<string> {
@@ -2148,6 +2468,16 @@ function getWindowsDirectory(path: string): string {
   return getPathDirectory(path);
 }
 
+/** The command, arguments and added environment that start `binary`'s app server. */
+export async function buildCodexLaunchInvocation(
+  binary: string,
+  info: ReturnType<typeof getRuntimePlatformInfo> = getRuntimePlatformInfo(),
+): Promise<CodexLaunchInvocation> {
+  return info.platform === "windows"
+    ? buildWindowsCodexInvocation(binary, info)
+    : buildPosixCodexInvocation(binary, info);
+}
+
 async function buildWindowsCodexInvocation(
   binary: string,
   info: ReturnType<typeof getRuntimePlatformInfo>,
@@ -2232,11 +2562,76 @@ async function buildPosixCodexInvocation(
   const path = uniquePaths([...pathEntries, ...inheritedPath.split(":")]).join(
     ":",
   );
+  const npmNative = await resolvePosixNpmNativeCodex(binary, info);
   return {
-    command: binary,
+    command: npmNative?.command ?? binary,
     args: ["app-server"],
-    ...(path ? { environment: { PATH: path } } : {}),
+    ...(path || npmNative
+      ? {
+          environment: {
+            ...(path ? { PATH: path } : {}),
+            ...npmNative?.environment,
+          },
+        }
+      : {}),
   };
+}
+
+/**
+ * npm installs `codex` as a Node script, @openai/codex/bin/codex.js, that
+ * replaces its own process with the platform package's native binary
+ * (`process.execve`, Node 23.11 and later). A Node process that Zotero
+ * starts is killed at that execve, before it prints anything, so on macOS
+ * and Linux the app server starts the native binary itself, found the way
+ * the script finds it and given the environment the script gives it. A
+ * missing platform package keeps the script, which names the problem.
+ */
+async function resolvePosixNpmNativeCodex(
+  binary: string,
+  info: ReturnType<typeof getRuntimePlatformInfo>,
+): Promise<{ command: string; environment: Record<string, string> } | null> {
+  const script = resolveRealPath(binary);
+  if (!script || !script.endsWith("/@openai/codex/bin/codex.js")) return null;
+  const packageRoot = getPathDirectory(getPathDirectory(script));
+  const arch = getRuntimeCpuArch();
+  if (!arch) return null;
+  const triple =
+    info.platform === "macos"
+      ? `${arch}-apple-darwin`
+      : `${arch}-unknown-linux-musl`;
+  const platformPackage = `codex-${info.platform === "macos" ? "darwin" : "linux"}-${arch === "aarch64" ? "arm64" : "x64"}`;
+  // Node resolves the platform package from the package's own node_modules,
+  // then from the node_modules that holds the package; the script falls back
+  // to a vendor folder of its own.
+  const vendorRoots = [
+    joinRuntimePath(
+      "/",
+      packageRoot,
+      "node_modules",
+      "@openai",
+      platformPackage,
+      "vendor",
+    ),
+    joinRuntimePath(
+      "/",
+      getPathDirectory(packageRoot),
+      platformPackage,
+      "vendor",
+    ),
+    joinRuntimePath("/", packageRoot, "vendor"),
+  ];
+  for (const vendorRoot of vendorRoots) {
+    const native = joinRuntimePath("/", vendorRoot, triple, "bin", "codex");
+    if (!(await pathExists(native))) continue;
+    return {
+      command: resolveRealPath(native) || native,
+      environment: {
+        CODEX_MANAGED_PACKAGE_ROOT: packageRoot,
+        CODEX_MANAGED_BY_NPM: "1",
+      },
+    };
+  }
+  return null;
 }
 
 function getWindowsNpmCodexJsPath(directory: string): string {
@@ -2290,7 +2685,7 @@ async function resolveWindowsNpmNativeCodexInvocation(
 
     const pathDir = joinRuntimePath("\\", nativeRoot, "path");
     const runtimePath =
-      getRuntimeEnvValue("PATH") || getRuntimeEnvValue("Path") || "";
+      readRuntimeEnvValue("PATH") || readRuntimeEnvValue("Path") || "";
     const environment: Record<string, string> = {
       CODEX_MANAGED_BY_NPM: "1",
     };
@@ -2448,6 +2843,164 @@ function isWindowsPathLike(path: string): boolean {
   );
 }
 
+/**
+ * Gecko's Subprocess rejects with plain objects (e.g. `{ errorCode }`) for
+ * some Windows launch failures, not `Error`s, so `error.message` alone loses
+ * the reason. Render those fields instead of a bare JSON blob.
+ */
+export function formatCodexSpawnError(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (typeof error === "string") return error;
+  if (error && typeof error === "object") {
+    const record = error as {
+      errorCode?: unknown;
+      message?: unknown;
+      errorMessage?: unknown;
+    };
+    const parts: string[] = [];
+    const message =
+      typeof record.message === "string" && record.message.trim()
+        ? record.message.trim()
+        : typeof record.errorMessage === "string" && record.errorMessage.trim()
+          ? record.errorMessage.trim()
+          : "";
+    if (message) parts.push(message);
+    if (
+      typeof record.errorCode === "number" &&
+      Number.isFinite(record.errorCode)
+    ) {
+      const hex = (record.errorCode >>> 0)
+        .toString(16)
+        .toUpperCase()
+        .padStart(8, "0");
+      parts.push(`errorCode ${record.errorCode} (0x${hex})`);
+    } else if (
+      record.errorCode !== undefined &&
+      record.errorCode !== null &&
+      String(record.errorCode).trim()
+    ) {
+      parts.push(`errorCode ${String(record.errorCode)}`);
+    }
+    if (parts.length) return parts.join(": ");
+  }
+  try {
+    return JSON.stringify(error) ?? String(error);
+  } catch {
+    return String(error);
+  }
+}
+
+/** `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`, from the shell path. */
+function getWindowsPowerShellPath(
+  info: ReturnType<typeof getRuntimePlatformInfo>,
+): string {
+  const systemRoot = getWindowsDirectory(getWindowsDirectory(info.shellPath));
+  if (!systemRoot) return "powershell.exe";
+  return joinRuntimePath(
+    "\\",
+    systemRoot,
+    "System32",
+    "WindowsPowerShell",
+    "v1.0",
+    "powershell.exe",
+  );
+}
+
+async function queryWindowsStoreCodexInstallLocations(params: {
+  packageName: string;
+  info: ReturnType<typeof getRuntimePlatformInfo>;
+  Subprocess: any;
+}): Promise<string[]> {
+  if (!params.Subprocess?.call) return [];
+  let script = "";
+  try {
+    script = buildWindowsStoreCodexLookupScript(params.packageName);
+  } catch {
+    return [];
+  }
+  const output = await runGeckoSubprocessForOutput(
+    params.Subprocess,
+    {
+      command: getWindowsPowerShellPath(params.info),
+      arguments: ["-NoProfile", "-NonInteractive", "-Command", script],
+    },
+    WINDOWS_STORE_CODEX_LOOKUP_TIMEOUT_MS,
+  );
+  return output ? parseWindowsStoreCodexInstallLocations(output) : [];
+}
+
+/**
+ * The codex.exe inside the Codex package installed now (newest version
+ * first). Undefined when no such package is installed or the lookup fails.
+ */
+async function resolveInstalledWindowsStoreCodexBinary(params: {
+  packageName?: string;
+  relativePath?: string;
+  info: ReturnType<typeof getRuntimePlatformInfo>;
+  Subprocess: any;
+}): Promise<string | undefined> {
+  const locations = await queryWindowsStoreCodexInstallLocations({
+    packageName: params.packageName || WINDOWS_STORE_CODEX_PACKAGE_NAME,
+    info: params.info,
+    Subprocess: params.Subprocess,
+  });
+  const relativePath = params.relativePath || WINDOWS_STORE_CODEX_RELATIVE_PATH;
+  for (const installLocation of locations) {
+    const candidate = joinWindowsStoreCodexExecutable(
+      installLocation,
+      relativePath,
+    );
+    if (await pathExists(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+function createWindowsStoreCodexStalePathError(
+  path: string,
+  packageName: string,
+): Error {
+  return new Error(
+    `The configured Codex CLI path no longer exists: ${path}. ` +
+      `It points inside a Microsoft Store app package folder (${packageName}), whose folder name changes with every Codex update, and no updated ${packageName} package was found. ` +
+      "Clear the Codex CLI path in Settings > Agent > Codex > Advanced so the plugin finds the installed Codex app automatically, or set it to the current codex.exe path.",
+  );
+}
+
+/**
+ * A Windows path the user configured (or CODEX_PATH names). An existing path
+ * is returned as is. When it is gone, a path inside a Microsoft Store
+ * package follows the installed package to its current version folder (the
+ * only case that runs `Get-AppxPackage`); any other missing path is reported
+ * by name here instead of as a spawn failure.
+ */
+async function resolveWindowsCodexPath(
+  path: string,
+  info: ReturnType<typeof getRuntimePlatformInfo>,
+  Subprocess: any,
+): Promise<string> {
+  const resolved = await resolveWindowsCodexShimPath(path);
+  if (!isWindowsPathLike(resolved) || (await pathExists(resolved))) {
+    return resolved;
+  }
+  const storeReference = parseWindowsStoreCodexPath(resolved);
+  if (storeReference) {
+    const installed = await resolveInstalledWindowsStoreCodexBinary({
+      packageName: storeReference.packageName,
+      relativePath: storeReference.relativePath,
+      info,
+      Subprocess,
+    });
+    if (installed) return installed;
+    throw createWindowsStoreCodexStalePathError(
+      resolved,
+      storeReference.packageName,
+    );
+  }
+  throw new Error(
+    `The configured Codex CLI path does not exist: ${resolved}. Set the Codex CLI path in Settings > Agent > Codex > Advanced to the absolute path of the codex executable, or clear it to auto-detect Codex.`,
+  );
+}
+
 async function resolveWindowsCodexShimPath(path: string): Promise<string> {
   if (!isWindowsPathLike(path)) return path;
 
@@ -2496,7 +3049,24 @@ async function resolveWindowsNativeCodexBinary(params: {
     params.Subprocess,
   );
   if (lookupResult) {
-    return await resolveWindowsCodexShimPath(lookupResult);
+    const resolvedLookup = await resolveWindowsCodexShimPath(lookupResult);
+    if (
+      !isWindowsPathLike(resolvedLookup) ||
+      (await pathExists(resolvedLookup))
+    ) {
+      return resolvedLookup;
+    }
+    const storeReference = parseWindowsStoreCodexPath(resolvedLookup);
+    if (storeReference) {
+      const installed = await resolveInstalledWindowsStoreCodexBinary({
+        packageName: storeReference.packageName,
+        relativePath: storeReference.relativePath,
+        info,
+        Subprocess: params.Subprocess,
+      });
+      if (installed) return installed;
+    }
+    // A stale `where codex` hit falls through to the candidates below.
   }
 
   const prefixCandidates = uniquePaths(
@@ -2521,7 +3091,12 @@ async function resolveWindowsNativeCodexBinary(params: {
     if (await pathExists(candidate)) return candidate;
   }
 
-  return undefined;
+  // Codex installed from the Microsoft Store desktop app: its package folder
+  // carries the version, so the Appx repository is the only way to its path.
+  return await resolveInstalledWindowsStoreCodexBinary({
+    info,
+    Subprocess: params.Subprocess,
+  });
 }
 
 export async function resolveCodexBinary(
@@ -2543,7 +3118,11 @@ export async function resolveCodexBinary(
       if (isUnsupportedWindowsWslCodexReference(normalizedExplicitPath)) {
         throw createWindowsWslCodexUnsupportedError();
       }
-      return await resolveWindowsCodexShimPath(normalizedExplicitPath);
+      return await resolveWindowsCodexPath(
+        normalizedExplicitPath,
+        info,
+        Subprocess,
+      );
     }
     return normalizedExplicitPath;
   }
@@ -2555,7 +3134,7 @@ export async function resolveCodexBinary(
       if (isUnsupportedWindowsWslCodexReference(codexPath)) {
         throw createWindowsWslCodexUnsupportedError();
       }
-      return await resolveWindowsCodexShimPath(codexPath);
+      return await resolveWindowsCodexPath(codexPath, info, Subprocess);
     }
     return codexPath;
   }
@@ -2643,27 +3222,17 @@ export async function resolveCodexBinary(
 }
 
 // Per-auth-mode singleton processes
-const processCache = new Map<string, Promise<CodexAppServerProcess>>();
-let unregisterQuitBlocker: (() => void) | null = null;
+const processPool = new KeyedProcessPool<CodexAppServerProcess>(
+  "LLM for Zotero: stop codex app-server",
+);
 
 /**
- * Stops every cached app-server. Quitting skips onShutdown, so the first spawn
- * registers this for quit too; otherwise the process outlives Zotero (or, on a
- * plugin update, keeps running under the old plugin until Zotero exits).
+ * Stops every cached app-server. The pool also runs this when Zotero quits,
+ * since quitting skips onShutdown; otherwise the process outlives Zotero (or,
+ * on a plugin update, keeps running under the old plugin until Zotero exits).
  */
 export async function destroyAllCachedCodexAppServerProcesses(): Promise<void> {
-  unregisterQuitBlocker?.();
-  unregisterQuitBlocker = null;
-  const pending = [...processCache.values()];
-  processCache.clear();
-  await Promise.all(
-    pending.map((promise) =>
-      promise.then(
-        (proc) => proc.destroyAndWait().catch(() => undefined),
-        () => undefined,
-      ),
-    ),
-  );
+  await processPool.destroyAll();
 }
 
 function buildProcessCacheKey(
@@ -2671,7 +3240,11 @@ function buildProcessCacheKey(
   options: CodexAppServerProcessOptions = {},
 ): string {
   const codexPath = resolveCodexAppServerBinaryPath(options.codexPath);
-  return codexPath ? `${cacheKey}\u0000${codexPath}` : cacheKey;
+  const codexHome = getCodexHomePref();
+  let key = codexPath ? `${cacheKey}\u0000${codexPath}` : cacheKey;
+  // A changed home folder must start a fresh app-server, like a changed path.
+  if (codexHome) key += `\u0000home=${codexHome}`;
+  return key;
 }
 
 export function destroyCachedCodexAppServerProcess(
@@ -2679,51 +3252,136 @@ export function destroyCachedCodexAppServerProcess(
   proc?: CodexAppServerProcess,
   options: CodexAppServerProcessOptions = {},
 ): void {
-  const effectiveCacheKey = buildProcessCacheKey(cacheKey, options);
-  const existing = processCache.get(effectiveCacheKey);
-  if (!existing) {
-    proc?.destroy();
-    return;
-  }
-
-  processCache.delete(effectiveCacheKey);
-  existing
-    .then((cachedProc) => {
-      if (proc && cachedProc !== proc) return;
-      cachedProc.destroy();
-    })
-    .catch(() => {
-      if (proc) {
-        proc.destroy();
-      }
-    });
+  processPool.destroy(buildProcessCacheKey(cacheKey, options), proc);
 }
 
+/**
+ * Removes a process from the cache without destroying it, so new turns start
+ * on a fresh process while the turns already on this one finish.
+ */
+export function detachCachedCodexAppServerProcess(
+  cacheKey: string,
+  proc: CodexAppServerProcess,
+  options: CodexAppServerProcessOptions = {},
+): void {
+  detachUntilClosed(buildProcessCacheKey(cacheKey, options), proc);
+}
+
+/**
+ * Processes taken out of the cache that still run (other turns finish on
+ * them). They still hold the threads they opened, so a thread's archive
+ * goes to the one that holds it (getCodexAppServerProcessForThread).
+ */
+const detachedProcesses = new Map<string, Set<CodexAppServerProcess>>();
+
+function detachUntilClosed(poolKey: string, proc: CodexAppServerProcess) {
+  processPool.detach(poolKey, proc);
+  if (proc.isClosed()) return;
+  let set = detachedProcesses.get(poolKey);
+  if (!set) {
+    set = new Set();
+    detachedProcesses.set(poolKey, set);
+  }
+  set.add(proc);
+  proc.onClose(() => {
+    const current = detachedProcesses.get(poolKey);
+    current?.delete(proc);
+    if (current && !current.size) detachedProcesses.delete(poolKey);
+  });
+}
+
+/**
+ * The process to send a request about this thread to: a process taken out
+ * of the cache that is still running and holds the thread, else the cached
+ * one. Codex refuses an archive from any process but the thread's own.
+ */
+export async function getCodexAppServerProcessForThread(
+  cacheKey: string,
+  threadId: string,
+  options: CodexAppServerProcessOptions = {},
+): Promise<CodexAppServerProcess> {
+  const poolKey = buildProcessCacheKey(cacheKey, options);
+  for (const proc of detachedProcesses.get(poolKey) || []) {
+    if (!proc.isClosed() && proc.holdsThread(threadId)) return proc;
+  }
+  return getOrCreateCodexAppServerProcess(cacheKey, options);
+}
+
+/**
+ * After a turn timed out or could not be stopped, its process is suspect. With
+ * no other live turn it is destroyed at once, as it always was. While another
+ * conversation still has a turn on it, it is taken out of the cache and
+ * destroyed when that turn ends, so the failure never kills a sibling turn.
+ */
+export function retireCodexAppServerProcessAfterTurnFailure(params: {
+  cacheKey: string;
+  proc: CodexAppServerProcess;
+  processOptions?: CodexAppServerProcessOptions;
+  otherLiveTurns: number;
+}): void {
+  if (params.otherLiveTurns <= 0) {
+    destroyCachedCodexAppServerProcess(
+      params.cacheKey,
+      params.proc,
+      params.processOptions,
+    );
+    return;
+  }
+  detachCachedCodexAppServerProcess(
+    params.cacheKey,
+    params.proc,
+    params.processOptions,
+  );
+  params.proc.destroyWhenIdle();
+}
+
+/**
+ * Runs one turn on the cached process for the cache key, queued behind the
+ * same turn key's earlier turns. If a failure retired that process while this
+ * turn waited, the turn starts once on a fresh cached process instead.
+ */
+export async function runCodexAppServerTurnOnCachedProcess<T>(
+  target: {
+    cacheKey: string;
+    options?: CodexAppServerProcessOptions;
+    turnKey: string;
+  },
+  callback: (proc: CodexAppServerProcess) => Promise<T>,
+): Promise<T> {
+  const runOn = async (proc: CodexAppServerProcess) =>
+    proc.runTurnExclusive(() => callback(proc), target.turnKey);
+  const proc = await getOrCreateCodexAppServerProcess(
+    target.cacheKey,
+    target.options,
+  );
+  try {
+    return await runOn(proc);
+  } catch (error) {
+    if (!(error instanceof CodexAppServerProcessRetiredError)) throw error;
+  }
+  return runOn(
+    await getOrCreateCodexAppServerProcess(target.cacheKey, target.options),
+  );
+}
+
+/**
+ * The cached process for the cache key, started on first use. A process
+ * whose Codex install changed on disk (an upgrade) is replaced: new work
+ * starts on the upgraded binary, and the old process stops once the turns
+ * still running on it end.
+ */
 export async function getOrCreateCodexAppServerProcess(
   cacheKey: string,
   options: CodexAppServerProcessOptions = {},
 ): Promise<CodexAppServerProcess> {
-  const effectiveCacheKey = buildProcessCacheKey(cacheKey, options);
-  const existing = processCache.get(effectiveCacheKey);
-  if (existing) {
-    return existing;
+  const poolKey = buildProcessCacheKey(cacheKey, options);
+  const pooled = processPool.current(poolKey);
+  if (pooled && (await pooled.hasLaunchBinaryChanged())) {
+    appLogger.info(
+      "Codex changed on disk since its app-server started; starting the new version",
+    );
+    detachUntilClosed(poolKey, pooled);
+    pooled.destroyWhenIdle();
   }
-  unregisterQuitBlocker ??= registerAppQuitBlocker(
-    "LLM for Zotero: stop codex app-server",
-    async () => {
-      unregisterQuitBlocker = null;
-      await destroyAllCachedCodexAppServerProcesses();
-    },
-  );
-  const promise = CodexAppServerProcess.spawn(options);
-  promise.then((proc) => {
-    proc.onClose(() => {
-      if (processCache.get(effectiveCacheKey) === promise) {
-        processCache.delete(effectiveCacheKey);
-      }
-    });
-  });
-  processCache.set(effectiveCacheKey, promise);
-  promise.catch(() => processCache.delete(effectiveCacheKey));
-  return promise;
+  return processPool.get(poolKey, () => CodexAppServerProcess.spawn(options));
 }

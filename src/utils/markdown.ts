@@ -31,7 +31,23 @@ import sql from "highlight.js/lib/languages/sql";
 import typescript from "highlight.js/lib/languages/typescript";
 import xml from "highlight.js/lib/languages/xml";
 import yaml from "highlight.js/lib/languages/yaml";
-import { Marked, Renderer, type Tokens } from "marked";
+import { Marked, marked, Renderer, Tokenizer, type Tokens } from "marked";
+import {
+  PREVIEW_SURFACE_ATTRIBUTE,
+  applySvgPreviewTheme,
+  needsPreviewThemeSheet,
+  previewSurfaceFor,
+} from "./previewTheme";
+import {
+  completePartialHtml,
+  completePartialMermaid,
+  completePartialSvg,
+  figureFenceKind,
+  hasDrawnHtmlContent,
+  hasDrawnSvgContent,
+} from "./partialFigure";
+import { isAbsoluteLocalPath, toFileUrl } from "./localPath";
+import { collapseWhitespace, escapeRegExp } from "../core/values";
 
 // =============================================================================
 // Types
@@ -64,6 +80,20 @@ interface TextBlock {
  */
 let zoteroNoteMode = false;
 let activeImageResolver: ((src: string) => string | null) | null = null;
+
+/**
+ * What a figure block without its closing fence renders as.
+ * - "stopped": the text is final, so the part that was written is drawn.
+ * - "live": the text is streaming and liveFigure.ts draws into a placeholder.
+ * - "code": the text is streaming where no live figure can be mounted.
+ */
+export type OpenFigureMode = "stopped" | "live" | "code";
+let activeOpenFigureMode: OpenFigureMode = "stopped";
+
+export type MarkdownRenderOptions = {
+  resolveImage?: (src: string) => string | null;
+  openFigures?: OpenFigureMode;
+};
 let markedMarkdownDisabled = false;
 let markedMarkdownFailureReported = false;
 
@@ -83,11 +113,21 @@ hljs.registerLanguage("yaml", yaml);
 // Constants
 // =============================================================================
 
+const KATEX_SAFE_URL_PROTOCOLS = /^(?:https?:|mailto:|#)/i;
+
 const KATEX_OPTIONS: katex.KatexOptions = {
   throwOnError: false,
   errorColor: "#cc0000",
   strict: false,
-  trust: true,
+  // Never allow javascript:/vbscript:/data: URLs or raw DOM attribute/style
+  // injection (\htmlData, \htmlStyle, \includegraphics) from untrusted LaTeX.
+  trust: (context) => {
+    if (context.command === "\\href" || context.command === "\\url") {
+      const url = typeof context.url === "string" ? context.url.trim() : "";
+      return Boolean(url) && KATEX_SAFE_URL_PROTOCOLS.test(url);
+    }
+    return false;
+  },
   macros: {
     "\\R": "\\mathbb{R}",
     "\\N": "\\mathbb{N}",
@@ -256,7 +296,11 @@ function renderSafeRawHtmlAttributes(
     const alt = attrs.alt || "";
     const attachmentKey = attrs["data-attachment-key"] || "";
     if (attachmentKey && /^[A-Za-z0-9_-]+$/.test(attachmentKey)) {
-      return ` data-attachment-key="${escapeAttribute(attachmentKey)}" alt="${escapeAttribute(alt)}"`;
+      const size = ["width", "height"]
+        .filter((name) => /^\d+(?:\.\d+)?$/.test(attrs[name] || ""))
+        .map((name) => ` ${name}="${attrs[name]}"`)
+        .join("");
+      return ` data-attachment-key="${escapeAttribute(attachmentKey)}" alt="${escapeAttribute(alt)}"${size}`;
     }
     const safeSrc = attrs.src ? sanitizeMarkdownUrl(attrs.src, "image") : null;
     if (!safeSrc) return null;
@@ -285,7 +329,12 @@ function renderSafeRawHtmlTag(
   const tagName =
     target === "zotero-note" && /^h[1-6]$/.test(rawTagName)
       ? rawTagName
-      : SAFE_RAW_HTML_TAG_ALIASES[rawTagName] || null;
+      : Object.prototype.hasOwnProperty.call(
+            SAFE_RAW_HTML_TAG_ALIASES,
+            rawTagName,
+          )
+        ? SAFE_RAW_HTML_TAG_ALIASES[rawTagName]
+        : null;
   if (!tagName) return null;
 
   if (tagMatch[1]) {
@@ -371,7 +420,7 @@ function restoreEscapedSafeRawHtmlTagsInSegment(
   target: MarkdownRenderTarget = getCurrentMarkdownRenderTarget(),
 ): string {
   const state: RawHtmlRenderState = { stack: [] };
-  return text.replace(
+  const rendered = text.replace(
     ESCAPED_RAW_HTML_TAG_PATTERN,
     (
       match,
@@ -385,13 +434,24 @@ function restoreEscapedSafeRawHtmlTagsInSegment(
       return renderSafeRawHtmlTag(rawTag, state, target) ?? match;
     },
   );
+  if (!state.stack.length) return rendered;
+  return `${rendered}${state.stack
+    .reverse()
+    .map((tagName) => `</${tagName}>`)
+    .join("")}`;
 }
 
 function restoreEscapedSafeRawHtmlTags(
   text: string,
   target: MarkdownRenderTarget = getCurrentMarkdownRenderTarget(),
 ): string {
-  if (!/&lt;\s*\/?\s*[a-z][a-z0-9-]*[\s\S]*?&gt;/i.test(text)) {
+  if (!text.includes("&lt;") || !text.includes("&gt;")) {
+    return text;
+  }
+  if (
+    !/&lt;\s*\/?\s*[a-z][a-z0-9-]*[^&]*?&gt;/i.test(text) &&
+    !/&lt;\s*\/?\s*[a-z][a-z0-9-]*[\s\S]{0,2000}?&gt;/i.test(text)
+  ) {
     return text;
   }
 
@@ -430,11 +490,13 @@ function wrapCopyable(
   copySource: string,
   kind: "code" | "math" | "table",
   display: "block" | "inline" = "block",
+  extraClass = "",
 ): string {
-  const className =
+  const baseClass =
     display === "inline"
       ? `llm-copyable llm-copyable-${kind} llm-copyable-inline`
       : `llm-copyable llm-copyable-${kind}`;
+  const className = extraClass ? `${baseClass} ${extraClass}` : baseClass;
   const tag = display === "inline" ? "span" : "div";
   return `<${tag} class="${className}" data-llm-copy-source="${escapeAttribute(copySource)}">${html}</${tag}>`;
 }
@@ -443,14 +505,9 @@ function wrapCopyable(
 function countOccurrences(text: string, pattern: string | RegExp): number {
   const regex =
     typeof pattern === "string"
-      ? new RegExp(escapeRegex(pattern), "g")
+      ? new RegExp(escapeRegExp(pattern), "g")
       : pattern;
   return (text.match(regex) || []).length;
-}
-
-/** Escape special regex characters */
-function escapeRegex(str: string): string {
-  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 function normalizeFenceLanguage(raw: string | undefined): string {
@@ -487,12 +544,42 @@ function highlightLanguageForFence(lang: string): string | null {
     yaml: "yaml",
     yml: "yaml",
   };
-  const language = aliases[normalized] || "";
+  const language = Object.prototype.hasOwnProperty.call(aliases, normalized)
+    ? aliases[normalized]
+    : "";
   return language && hljs.getLanguage(language) ? language : null;
 }
 
 function isMermaidFenceLanguage(lang: string): boolean {
   return lang === "mermaid" || lang === "mmd";
+}
+
+function isHtmlFenceLanguage(lang: string): boolean {
+  return lang === "html" || lang === "htm";
+}
+
+/**
+ * Whether a fenced code block's raw source ends with its closing fence.
+ * Marked emits a code token for a fence that is still streaming (no closing
+ * line yet); its raw then ends inside the code instead of on a fence line.
+ */
+function isClosedCodeFence(raw: string): boolean {
+  const trimmed = raw.replace(/\s+$/, "");
+  const opener = trimmed.match(/^[ \t]{0,3}(`{3,}|~{3,})/);
+  if (!opener) return true;
+  const fence = opener[1];
+  const lastNewline = trimmed.lastIndexOf("\n");
+  if (lastNewline < 0) return false;
+  const closing = trimmed.slice(lastNewline + 1).trim();
+  return (
+    closing.length >= fence.length &&
+    closing.split("").every((char) => char === fence[0])
+  );
+}
+
+function renderHtmlPreview(code: string): string {
+  if (!code.trim()) return "";
+  return `<div class="llm-html-preview" ${PREVIEW_SURFACE_ATTRIBUTE}="${previewSurfaceFor(code)}" data-llm-html-source="${escapeAttribute(code)}" aria-label="HTML preview"></div>`;
 }
 
 /**
@@ -530,7 +617,7 @@ function computeCodeHtml(trimmedCode: string, lang: string): string {
 
 function renderCodeHtml(code: string, lang: string): string {
   const trimmedCode = code.trim();
-  const cacheKey = `${lang} ${trimmedCode}`;
+  const cacheKey = `${lang}\u0000${trimmedCode}`;
   const cached = codeHighlightCache.get(cacheKey);
   if (cached !== undefined) {
     // Refresh recency for LRU ordering.
@@ -562,26 +649,7 @@ function renderCodeHtml(code: string, lang: string): string {
   return html;
 }
 
-export function __getCodeHighlightCacheStatsForTest(): {
-  size: number;
-  hits: number;
-  misses: number;
-} {
-  return {
-    size: codeHighlightCache.size,
-    hits: codeHighlightCacheHits,
-    misses: codeHighlightCacheMisses,
-  };
-}
-
-export function __resetCodeHighlightCacheForTest(): void {
-  codeHighlightCache.clear();
-  codeHighlightCacheBytes = 0;
-  codeHighlightCacheHits = 0;
-  codeHighlightCacheMisses = 0;
-}
-
-function trimSvgLeadingMetadata(svg: string): string {
+export function trimSvgLeadingMetadata(svg: string): string {
   let result = svg.trim().replace(/^\uFEFF/, "");
   let previous = "";
   while (previous !== result) {
@@ -593,12 +661,39 @@ function trimSvgLeadingMetadata(svg: string): string {
   return result;
 }
 
+function findOpeningSvgTagEnd(svg: string): number {
+  let quote: string | null = null;
+  for (let i = 4; i < svg.length; i += 1) {
+    const ch = svg[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === ">") {
+      return i + 1;
+    }
+  }
+  return -1;
+}
+
 function hasUnsafeSvgUrl(svg: string): boolean {
-  const attrPattern = /\b(?:href|src|xlink:href)\s*=\s*(["'])([\s\S]*?)\1/gi;
+  const attrPattern =
+    /\b(?:(?:[a-z_][\w.-]*:)?href|src|to|from|values)\s*=\s*(?:(["'])([\s\S]*?)\1|([^\s>"']+))/gi;
   let attrMatch: RegExpExecArray | null;
   while ((attrMatch = attrPattern.exec(svg)) !== null) {
-    const value = attrMatch[2].trim();
-    if (value && !value.startsWith("#")) return true;
+    const attrName = attrMatch[0].split("=")[0].trim().toLowerCase();
+    const rawValue = (attrMatch[2] ?? attrMatch[3] ?? "").trim();
+    if (!rawValue) continue;
+    const isUrlAttr =
+      attrName === "src" || attrName === "href" || attrName.endsWith(":href");
+    if (isUrlAttr) {
+      if (!rawValue.startsWith("#")) return true;
+    } else if (
+      /(?:javascript|vbscript|data)\s*:/i.test(rawValue) ||
+      /&#(?:x0*6a|0*106)/i.test(rawValue)
+    ) {
+      return true;
+    }
   }
 
   const cssUrlPattern = /url\(\s*(["']?)([^)"']+)\1\s*\)/gi;
@@ -611,7 +706,7 @@ function hasUnsafeSvgUrl(svg: string): boolean {
   return false;
 }
 
-function encodeBase64Utf8(value: string): string {
+export function encodeBase64Utf8(value: string): string {
   const bytes = new TextEncoder().encode(value);
   let binary = "";
   const chunkSize = 0x8000;
@@ -629,21 +724,26 @@ export function buildSafeSvgMarkup(
 ): string | null {
   if (!code || code.length > maxChars) return null;
 
-  let svg = trimSvgLeadingMetadata(code);
-  if (!/^<svg\b[\s\S]*(?:<\/svg>|\/>)\s*$/i.test(svg)) return null;
+  let svg = trimSvgLeadingMetadata(code).trimEnd();
+  if (!/^<svg(?=[\s/>])/i.test(svg)) return null;
+  const openTagEnd = findOpeningSvgTagEnd(svg);
+  if (openTagEnd < 0) return null;
+  const openingTag = svg.slice(0, openTagEnd);
+  const isSelfClosingRoot =
+    openingTag.endsWith("/>") && openTagEnd === svg.length;
+  if (!isSelfClosingRoot && !/<\/svg\s*>$/i.test(svg)) return null;
 
   const unsafePatterns = [
     /<!doctype\b/i,
     /<!entity\b/i,
-    /<\s*(?:script|foreignObject|iframe|object|embed|link|meta|base)\b/i,
-    /\bon[a-z]+\s*=/i,
-    /\bjavascript\s*:/i,
+    /<\s*(?:[a-z_][\w.-]*:)?(?:script|foreignObject|iframe|object|embed|link|meta|base|handler|set|animate|animateTransform|animateMotion)\b/i,
+    /[\s/]on[a-z]+\s*=/i,
+    /\b(?:javascript|vbscript)\s*:/i,
     /@import\b/i,
   ];
   if (unsafePatterns.some((pattern) => pattern.test(svg))) return null;
   if (hasUnsafeSvgUrl(svg)) return null;
 
-  const openingTag = svg.match(/^<svg\b[^>]*>/i)?.[0] || "";
   if (!/\sxmlns\s*=/.test(openingTag)) {
     svg = svg.replace(/^<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"');
   }
@@ -651,12 +751,8 @@ export function buildSafeSvgMarkup(
   return svg;
 }
 
-export function buildSafeSvgDataUri(
-  code: string,
-  maxChars = SVG_PREVIEW_MAX_CHARS,
-): string | null {
-  const svg = buildSafeSvgMarkup(code, maxChars);
-  if (!svg) return null;
+/** An already safe drawing as an image URI. */
+export function svgMarkupToDataUri(svg: string): string {
   return `data:image/svg+xml;base64,${encodeBase64Utf8(svg)}`;
 }
 
@@ -696,13 +792,32 @@ function isInsidePipeTableCell(text: string, markerIndex: number): boolean {
   );
 }
 
-/** Render LaTeX to HTML using KaTeX */
+const LATEX_RENDER_CACHE_MAX_ENTRIES = 1024;
+const latexRenderCache = new Map<string, string>();
+
+/** Render LaTeX to HTML using KaTeX (bounded LRU cache for streaming/repeated math). */
 function renderLatex(latex: string, displayMode: boolean): string {
-  try {
-    return katex.renderToString(latex, { ...KATEX_OPTIONS, displayMode });
-  } catch {
-    return `<span class="math-error" title="LaTeX error">${escapeHtml(latex)}</span>`;
+  const key = `${displayMode ? "1" : "0"}\u0000${latex}`;
+  const cached = latexRenderCache.get(key);
+  if (cached !== undefined) {
+    latexRenderCache.delete(key);
+    latexRenderCache.set(key, cached);
+    return cached;
   }
+  let html: string;
+  try {
+    html = katex.renderToString(latex, { ...KATEX_OPTIONS, displayMode });
+  } catch {
+    html = `<span class="math-error" title="LaTeX error">${escapeHtml(latex)}</span>`;
+  }
+  if (latex.length <= 8192) {
+    if (latexRenderCache.size >= LATEX_RENDER_CACHE_MAX_ENTRIES) {
+      const oldest = latexRenderCache.keys().next().value;
+      if (oldest !== undefined) latexRenderCache.delete(oldest);
+    }
+    latexRenderCache.set(key, html);
+  }
+  return html;
 }
 
 function findPreviousNonSpace(text: string, index: number): string {
@@ -750,12 +865,18 @@ function findTopLevelEqualsIndex(text: string): number {
   return -1;
 }
 
+function readLatexCommandName(text: string, slashIndex: number): string {
+  const match = /^[A-Za-z]+/.exec(text.slice(slashIndex + 1));
+  return match ? match[0] : "";
+}
+
 function splitTopLevelAdditiveTerms(text: string): string[] {
   const terms: string[] = [];
   let start = 0;
   let braceDepth = 0;
   let bracketDepth = 0;
   let parenDepth = 0;
+  let leftRightDepth = 0;
 
   const isBinaryAdditiveOperator = (index: number): boolean => {
     const ch = text[index];
@@ -771,7 +892,14 @@ function splitTopLevelAdditiveTerms(text: string): string[] {
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
     if (ch === "\\") {
-      i++;
+      // \left ... \right must stay on one line, so treat the pair as a
+      // group. The delimiter after them (e.g. \| or \{) is skipped too.
+      const command = readLatexCommandName(text, i);
+      if (command === "left") leftRightDepth += 1;
+      else if (command === "right") {
+        leftRightDepth = Math.max(0, leftRightDepth - 1);
+      }
+      i += command ? command.length : 1;
       continue;
     }
     if (ch === "{") braceDepth += 1;
@@ -785,6 +913,7 @@ function splitTopLevelAdditiveTerms(text: string): string[] {
       braceDepth === 0 &&
       bracketDepth === 0 &&
       parenDepth === 0 &&
+      leftRightDepth === 0 &&
       isBinaryAdditiveOperator(i)
     ) {
       const term = text.slice(start, i).trim();
@@ -834,7 +963,12 @@ function renderDisplayLatex(latex: string): string {
   const wrapped = buildWrappedDisplayMath(latex);
   if (wrapped) {
     const wrappedHtml = renderLatex(wrapped, true);
-    if (!wrappedHtml.includes('class="math-error"')) {
+    // KaTeX reports errors as "katex-error" (throwOnError is off), so check
+    // both labels before trusting the split version.
+    if (
+      !wrappedHtml.includes('class="math-error"') &&
+      !wrappedHtml.includes('class="katex-error"')
+    ) {
       return wrappedHtml;
     }
   }
@@ -857,7 +991,11 @@ function canOpenInlineDollarMath(text: string, index: number): boolean {
   return Boolean(next && !/\s/.test(next));
 }
 
-function canCloseInlineDollarMath(text: string, index: number): boolean {
+function canCloseInlineDollarMath(
+  text: string,
+  index: number,
+  openIndex: number,
+): boolean {
   if (text[index] !== "$") return false;
   if (isEscapedDelimiter(text, index)) return false;
   if (text[index - 1] === "$") return false;
@@ -865,15 +1003,18 @@ function canCloseInlineDollarMath(text: string, index: number): boolean {
   const next = text[index + 1] || "";
   if (!previous || /\s/.test(previous)) return false;
   // In prose, a dollar sign followed by a digit is almost always another
-  // currency amount, not the closing delimiter for math.
-  if (/\d/.test(next)) return false;
+  // currency amount, not the closing delimiter for math; unless what it
+  // closes holds a TeX command ("$\le$70%"), which no amount of money does.
+  if (/\d/.test(next)) {
+    return /\\[a-zA-Z]/.test(text.slice(openIndex + 1, index));
+  }
   return true;
 }
 
 function findClosingInlineDollarMath(text: string, openIndex: number): number {
   for (let index = openIndex + 1; index < text.length; index++) {
     if (text[index] !== "$") continue;
-    if (canCloseInlineDollarMath(text, index)) return index;
+    if (canCloseInlineDollarMath(text, index, openIndex)) return index;
   }
   return -1;
 }
@@ -1069,6 +1210,58 @@ function renderMathPreviewToken(math: string, display: boolean): string | null {
   return `<span class="${className}">${rendered}</span>`;
 }
 
+export type DelimitedMathSpan = {
+  /** Index just after the closing delimiter. */
+  end: number;
+  /** The span with its delimiters, as written. */
+  source: string;
+  /** The LaTeX between the delimiters. */
+  math: string;
+  display: boolean;
+};
+
+/**
+ * The delimited math span that opens at `cursor`, or null. The delimiter
+ * rules (`$…$`, `$$…$$`, `\(…\)`, `\[…\]`) live here for callers outside the
+ * chat's Markdown tokenizer.
+ */
+export function matchDelimitedMathAt(
+  text: string,
+  cursor: number,
+): DelimitedMathSpan | null {
+  const span = (
+    openLength: number,
+    closeIndex: number,
+    closeLength: number,
+    display: boolean,
+  ): DelimitedMathSpan => ({
+    end: closeIndex + closeLength,
+    source: text.slice(cursor, closeIndex + closeLength),
+    math: text.slice(cursor + openLength, closeIndex),
+    display,
+  });
+  if (text.startsWith("$$", cursor) && !isEscapedDelimiter(text, cursor)) {
+    const closeIndex = findClosingDisplayDollarMath(text, cursor);
+    if (closeIndex > cursor + 2) return span(2, closeIndex, 2, true);
+  } else if (
+    text.startsWith("\\(", cursor) &&
+    !isEscapedDelimiter(text, cursor)
+  ) {
+    const closeIndex = findClosingEscapedMathDelimiter(text, cursor, "\\)");
+    if (closeIndex > cursor + 2) return span(2, closeIndex, 2, false);
+  } else if (
+    text.startsWith("\\[", cursor) &&
+    !isEscapedDelimiter(text, cursor)
+  ) {
+    const closeIndex = findClosingEscapedMathDelimiter(text, cursor, "\\]");
+    if (closeIndex > cursor + 2) return span(2, closeIndex, 2, true);
+  } else if (canOpenInlineDollarMath(text, cursor)) {
+    const closeIndex = findClosingInlineDollarMath(text, cursor);
+    if (closeIndex > cursor + 1) return span(1, closeIndex, 1, false);
+  }
+  return null;
+}
+
 /**
  * Render only delimited LaTeX for a compact quote preview.
  *
@@ -1095,53 +1288,11 @@ export function renderMathPreviewHtml(text: string): string {
       continue;
     }
 
-    let source = "";
-    let math = "";
-    let display = false;
-    let end = cursor;
-
-    if (text.startsWith("$$", cursor) && !isEscapedDelimiter(text, cursor)) {
-      const closeIndex = findClosingDisplayDollarMath(text, cursor);
-      if (closeIndex > cursor + 2) {
-        end = closeIndex + 2;
-        source = text.slice(cursor, end);
-        math = text.slice(cursor + 2, closeIndex);
-        display = true;
-      }
-    } else if (
-      text.startsWith("\\(", cursor) &&
-      !isEscapedDelimiter(text, cursor)
-    ) {
-      const closeIndex = findClosingEscapedMathDelimiter(text, cursor, "\\)");
-      if (closeIndex > cursor + 2) {
-        end = closeIndex + 2;
-        source = text.slice(cursor, end);
-        math = text.slice(cursor + 2, closeIndex);
-      }
-    } else if (
-      text.startsWith("\\[", cursor) &&
-      !isEscapedDelimiter(text, cursor)
-    ) {
-      const closeIndex = findClosingEscapedMathDelimiter(text, cursor, "\\]");
-      if (closeIndex > cursor + 2) {
-        end = closeIndex + 2;
-        source = text.slice(cursor, end);
-        math = text.slice(cursor + 2, closeIndex);
-        display = true;
-      }
-    } else if (canOpenInlineDollarMath(text, cursor)) {
-      const closeIndex = findClosingInlineDollarMath(text, cursor);
-      if (closeIndex > cursor + 1) {
-        end = closeIndex + 1;
-        source = text.slice(cursor, end);
-        math = text.slice(cursor + 1, closeIndex);
-      }
-    }
-
-    if (source) {
-      const mathHtml = renderMathPreviewToken(math, display);
-      rendered.push(mathHtml || escapeHtml(source));
-      cursor = end;
+    const span = matchDelimitedMathAt(text, cursor);
+    if (span) {
+      const mathHtml = renderMathPreviewToken(span.math, span.display);
+      rendered.push(mathHtml || escapeHtml(span.source));
+      cursor = span.end;
       continue;
     }
 
@@ -1188,7 +1339,6 @@ function hasBalancedInlineDelimiter(text: string, delimiter: string): boolean {
 /** Split text into independent blocks for isolated rendering */
 function splitIntoBlocks(text: string): TextBlock[] {
   const blocks: TextBlock[] = [];
-  const remaining = text;
 
   // First, extract fenced code blocks (they're atomic)
   const codeBlockRegex = /```[ \t]*([^\s`]*)[^\n`]*\n?([\s\S]*?)```/g;
@@ -1468,10 +1618,6 @@ function hasExpectedTableCells(row: string, expectedCells: number): boolean {
   return readTableCells(row).length >= expectedCells;
 }
 
-function normalizeTableLine(line: string): string {
-  return line.trim().replace(/\s+/g, " ");
-}
-
 function collectTableBlock(
   lines: string[],
   startIndex: number,
@@ -1479,10 +1625,10 @@ function collectTableBlock(
   const dividerIndex = findTableDividerIndex(lines, startIndex);
   if (dividerIndex < 0) return null;
 
-  const header = normalizeTableLine(
+  const header = collapseWhitespace(
     lines.slice(startIndex, dividerIndex).join(" "),
   );
-  const divider = normalizeTableLine(lines[dividerIndex] || "");
+  const divider = collapseWhitespace(lines[dividerIndex] || "");
   const expectedCells = Math.max(
     readTableCells(header).length,
     readTableCells(divider).length,
@@ -1494,7 +1640,7 @@ function collectTableBlock(
   let i = dividerIndex + 1;
 
   while (i < lines.length) {
-    const trimmed = normalizeTableLine(lines[i] || "");
+    const trimmed = collapseWhitespace(lines[i] || "");
     if (!trimmed) break;
     if (
       !currentRow &&
@@ -1803,64 +1949,146 @@ function renderBlock(block: TextBlock): string {
   }
 }
 
+/**
+ * The place a live figure is drawn into (liveFigure.ts), or "" when the code
+ * is something the finished block would refuse to draw.
+ */
+function renderLiveFigurePlaceholder(code: string, lang: string): string {
+  const kind = figureFenceKind(lang);
+  if (!kind) return "";
+  if (kind === "svg") {
+    const partial = completePartialSvg(code);
+    const starting = !partial && /^\s*(?:<|$)/.test(code);
+    if (!starting && !buildSafeSvgMarkup(partial)) return "";
+  }
+  return `<div class="llm-live-figure" data-llm-live-figure="${kind}"><div class="llm-codeblock-shell" data-code-lang="${escapeAttribute(lang)}"><div class="llm-${kind}-preview"></div></div></div>`;
+}
+
 /** Render fenced code block */
 function renderCodeBlock(code: string, raw: string): string {
   // Extract language from raw if present
-  const langMatch = raw.match(/^```[ \t]*([^\s`]*)/);
+  const langMatch = raw.match(/^[ \t]{0,3}(?:`{3,}|~{3,})[ \t]*([^\s`~]*)/);
   const lang = normalizeFenceLanguage(langMatch?.[1]);
   const label = lang || "text";
   if (zoteroNoteMode) {
     const langClass = lang ? ` class="lang-${lang}"` : "";
     return `<pre${langClass}><code>${escapeHtml(code.trim())}</code></pre>`;
   }
+  const isOpen = !isClosedCodeFence(raw);
+  if (isOpen && activeOpenFigureMode === "live") {
+    const placeholder = renderLiveFigurePlaceholder(code, lang);
+    if (placeholder) return placeholder;
+  }
   const codeHtml = renderCodeHtml(code, lang);
+  const drawsStopped = isOpen && activeOpenFigureMode === "stopped";
 
-  const safeSvgMarkup = lang === "svg" ? buildSafeSvgMarkup(code) : null;
+  let safeSvgMarkup = lang === "svg" ? buildSafeSvgMarkup(code) : null;
+  let isUnfinished = false;
+  if (lang === "svg" && !safeSvgMarkup && drawsStopped) {
+    const partial = completePartialSvg(code);
+    if (hasDrawnSvgContent(partial))
+      safeSvgMarkup = buildSafeSvgMarkup(partial);
+    isUnfinished = Boolean(safeSvgMarkup);
+  }
+  // A themed drawing starts in the light theme; the chat swaps it to the
+  // current theme once it is mounted (syncPreviewThemes).
+  const svgSurface = safeSvgMarkup ? previewSurfaceFor(safeSvgMarkup) : null;
   const svgPreviewUri = safeSvgMarkup
-    ? buildSafeSvgDataUri(safeSvgMarkup)
+    ? svgMarkupToDataUri(
+        needsPreviewThemeSheet(safeSvgMarkup)
+          ? applySvgPreviewTheme(safeSvgMarkup, "light")
+          : safeSvgMarkup,
+      )
     : null;
+  const svgThemeAttribute =
+    svgSurface === "themed" ? ` data-llm-preview-theme="light"` : "";
   const svgPreview =
     safeSvgMarkup && svgPreviewUri
-      ? `<div class="llm-svg-preview" data-llm-svg-source="${escapeAttribute(safeSvgMarkup)}" aria-label="SVG preview"><img src="${escapeAttribute(svgPreviewUri)}" alt="SVG preview" /></div>`
+      ? `<div class="llm-svg-preview" ${PREVIEW_SURFACE_ATTRIBUTE}="${svgSurface}"${svgThemeAttribute} data-llm-svg-source="${escapeAttribute(safeSvgMarkup)}" aria-label="SVG preview"><img src="${escapeAttribute(svgPreviewUri)}" alt="SVG preview" /></div>`
       : "";
+  let mermaidCode = code;
+  if (drawsStopped && isMermaidFenceLanguage(lang)) {
+    const partial = completePartialMermaid(code);
+    // The first line only names the kind of diagram.
+    if (partial.includes("\n")) {
+      mermaidCode = partial;
+      isUnfinished = true;
+    }
+  }
   const mermaidPreview = isMermaidFenceLanguage(lang)
-    ? renderMermaidPreview(code)
+    ? renderMermaidPreview(mermaidCode)
     : "";
+  let htmlPreview = "";
+  if (isHtmlFenceLanguage(lang)) {
+    // A page that reached </html> is whole even without its closing fence.
+    if (!isOpen || (drawsStopped && /<\/html\s*>\s*$/i.test(code))) {
+      htmlPreview = renderHtmlPreview(code);
+    } else if (drawsStopped) {
+      const partial = completePartialHtml(code);
+      if (hasDrawnHtmlContent(partial)) {
+        htmlPreview = renderHtmlPreview(partial);
+        isUnfinished = true;
+      }
+    }
+  }
+  // Plain code (no visual preview) is the only kind the flat answer style
+  // restyles; previews keep the framed shell.
+  const isPlain = !svgPreview && !mermaidPreview && !htmlPreview;
+  const plainClass = isPlain
+    ? "llm-codeblock-shell llm-codeblock-plain"
+    : "llm-codeblock-shell";
   const html = [
-    `<div class="llm-codeblock-shell" data-code-lang="${escapeAttribute(label)}">`,
+    `<div class="${plainClass}" data-code-lang="${escapeAttribute(label)}"${isUnfinished ? ` data-llm-unfinished="true"` : ""}>`,
     `<div class="llm-codeblock-header"><span class="llm-codeblock-lang">${escapeHtml(label)}</span></div>`,
     svgPreview,
     mermaidPreview,
+    htmlPreview,
     `<div class="llm-codeblock-body">${codeHtml}</div>`,
     `</div>`,
   ].join("");
-  return wrapCopyable(html, raw.trim(), "code");
+  return wrapCopyable(
+    html,
+    raw.trim(),
+    "code",
+    "block",
+    isPlain ? "llm-copyable-plain-code" : "",
+  );
 }
 
-/** Render display math block */
-function renderMathBlock(content: string): string {
-  // Remove $$ or \[...\] delimiters
-  const copySource = content.trim();
-  let math = copySource;
+/** The LaTeX inside a display block's $$…$$ or \[…\] delimiters. */
+function stripDisplayMathDelimiters(content: string): string {
+  let math = content.trim();
   if (math.startsWith("$$") && math.endsWith("$$")) {
     math = math.slice(2, -2);
   } else {
     if (math.startsWith("\\[")) math = math.slice(2);
     if (math.endsWith("\\]")) math = math.slice(0, -2);
   }
-  math = math.trim();
+  return math.trim();
+}
+
+/**
+ * A display math block as the chat renders it, without the copy bar:
+ * `<div class="math-display">…KaTeX…</div>`.
+ */
+export function renderMathDisplayBlockHtml(content: string): string {
+  return `<div class="math-display">${renderDisplayLatex(
+    stripDisplayMathDelimiters(content),
+  )}</div>`;
+}
+
+/** Render display math block */
+function renderMathBlock(content: string): string {
+  const copySource = content.trim();
 
   if (zoteroNoteMode) {
     // Zotero note-editor expects <pre class="math">$$LaTeX$$</pre>
-    return `<pre class="math">$$${escapeHtml(math)}$$</pre>`;
+    return `<pre class="math">$$${escapeHtml(
+      stripDisplayMathDelimiters(content),
+    )}$$</pre>`;
   }
 
-  const rendered = renderDisplayLatex(math);
-  return wrapCopyable(
-    `<div class="math-display">${rendered}</div>`,
-    copySource,
-    "math",
-  );
+  return wrapCopyable(renderMathDisplayBlockHtml(content), copySource, "math");
 }
 
 /** Render header */
@@ -2167,13 +2395,19 @@ function renderInline(text: string): string {
       // Try resolver first for callers that provide a safe image mapping.
       if (activeImageResolver) {
         const resolved = activeImageResolver(trimmedSrc);
-        if (resolved) {
+        const safeResolved = resolved
+          ? sanitizeMarkdownUrl(resolved, "image")
+          : null;
+        if (safeResolved) {
           return protect(
-            `<img src="${escapeHtml(resolved)}" alt="${escapeHtml(alt)}" class="llm-chat-inline-figure" style="max-width:100%; border-radius:4px; margin:4px 0;" />`,
+            `<img src="${escapeAttribute(safeResolved)}" alt="${escapeAttribute(alt)}" class="llm-chat-inline-figure" style="max-width:100%; border-radius:4px; margin:4px 0;" />`,
           );
         }
       }
-      const safeSrc = sanitizeMarkdownUrl(trimmedSrc, "image");
+      const safeSrc = sanitizeMarkdownUrl(
+        markdownImageSource(trimmedSrc),
+        "image",
+      );
       if (!safeSrc) return escapeHtml(alt || trimmedSrc);
       // Always render as <img> — works for file://, data:, and http(s):// URLs
       return protect(
@@ -2205,6 +2439,92 @@ function renderInline(text: string): string {
   return result;
 }
 
+/**
+ * The address a Markdown picture loads from. A picture the reply names by its
+ * place on this computer (`![plot](/Users/me/plot.png)`, as an agent does for a
+ * file it saved) loads through a file: URL; anything else is left as written.
+ */
+function markdownImageSource(src: string): string {
+  return isAbsoluteLocalPath(src) ? toFileUrl(src) || src : src;
+}
+
+/**
+ * `![caption](/a folder/plot.png)`: a picture named by a local path that has
+ * spaces in it. Marked reads a link target only up to its first space, and the
+ * folders agents save into are named "KEY - Title", so without this the reply
+ * would show the raw Markdown. A trailing `"title"` stays a title.
+ */
+/**
+ * Linear-time parser for `![caption](/a folder/plot.png "title")` replacing
+ * the backtracking regex that exhibited O(n^3) ReDoS on unclosed whitespace runs.
+ */
+function matchLocalImageWithSpaces(src: string): {
+  raw: string;
+  alt: string;
+  href: string;
+  title: string | null;
+} | null {
+  if (!src.startsWith("![")) return null;
+  const lineEnd = src.indexOf("\n");
+  const limit = lineEnd >= 0 ? lineEnd : src.length;
+  const closeBracket = src.indexOf("]", 2);
+  if (closeBracket < 0 || closeBracket >= limit) return null;
+  if (src[closeBracket + 1] !== "(") return null;
+  const closeParen = src.indexOf(")", closeBracket + 2);
+  if (closeParen < 0 || closeParen >= limit) return null;
+  const alt = src.slice(2, closeBracket);
+  const inner = src.slice(closeBracket + 2, closeParen).trim();
+  if (!inner) return null;
+  let href = inner;
+  let title: string | null = null;
+  if (inner.endsWith('"')) {
+    const openQuote = inner.lastIndexOf('"', inner.length - 2);
+    if (openQuote > 0 && /\s/.test(inner[openQuote - 1])) {
+      title = inner.slice(openQuote + 1, -1);
+      href = inner.slice(0, openQuote).trimEnd();
+    }
+  }
+  if (href.includes('"')) return null;
+  const isLocal = href.startsWith("/") || /^[A-Za-z]:[\\/]/.test(href);
+  if (!isLocal || !/\s/.test(href)) return null;
+  return {
+    raw: src.slice(0, closeParen + 1),
+    alt,
+    href,
+    title,
+  };
+}
+
+function createLocalImageExtension(target: MarkdownRenderTarget) {
+  return {
+    name: "llmLocalImage",
+    level: "inline" as const,
+    start(src: string) {
+      const index = src.indexOf("![");
+      return index >= 0 ? index : undefined;
+    },
+    tokenizer(src: string) {
+      const match = matchLocalImageWithSpaces(src);
+      if (!match) return undefined;
+      return {
+        type: "llmLocalImage",
+        raw: match.raw,
+        alt: match.alt,
+        href: match.href,
+        title: match.title,
+      };
+    },
+    renderer(token: { alt?: string; href?: string; title?: string | null }) {
+      return renderMarkdownImage(
+        token.alt || "",
+        token.href || "",
+        token.title,
+        target,
+      );
+    },
+  };
+}
+
 function renderMarkdownImage(
   alt: string,
   href: string,
@@ -2216,7 +2536,10 @@ function renderMarkdownImage(
   if (activeImageResolver) {
     resolvedSrc = activeImageResolver(trimmedHref);
   }
-  const safeSrc = sanitizeMarkdownUrl(resolvedSrc || trimmedHref, "image");
+  const safeSrc = sanitizeMarkdownUrl(
+    resolvedSrc || markdownImageSource(trimmedHref),
+    "image",
+  );
   if (!safeSrc) return escapeHtml(alt || trimmedHref);
 
   const titleAttr = title ? ` title="${escapeAttribute(title)}"` : "";
@@ -2226,9 +2549,9 @@ function renderMarkdownImage(
 
 function createMarkedRenderer(
   target: MarkdownRenderTarget,
+  rawHtmlRenderState: RawHtmlRenderState = { stack: [] },
 ): Renderer<string, string> {
   const renderer = new Renderer<string, string>();
-  const rawHtmlRenderState: RawHtmlRenderState = { stack: [] };
   const parseInlineTokens = (
     parser: { parseInline: (tokens: Tokens.Generic[]) => string },
     tokens: Tokens.Generic[],
@@ -2291,6 +2614,13 @@ function createMarkedRenderer(
                 .split(HARD_BREAK_TOKEN)
                 .join("<br/>");
         return token.loose ? `<p>${inlineHtml}</p>` : inlineHtml;
+      }
+      // A bare rule as an item's text is a fill-in blank ("- [ ] ____"),
+      // not a divider: a rule inside an item is lost with the item's
+      // checkbox when Zotero opens the note.
+      if (child.type === "hr") {
+        const blank = escapeHtml(String(child.raw || "").trim());
+        return token.loose ? `<p>${blank}</p>` : blank;
       }
       return this.parser.parse([child], Boolean(token.loose));
     };
@@ -2391,22 +2721,150 @@ const literalTildeExtension = {
   },
 };
 
-function createMarkedMarkdownRenderer(target: MarkdownRenderTarget): Marked {
+const cachedMarkedRenderers: Partial<
+  Record<MarkdownRenderTarget, { marked: Marked; state: RawHtmlRenderState }>
+> = {};
+
+function getCachedMarkedMarkdownRenderer(target: MarkdownRenderTarget): {
+  marked: Marked;
+  state: RawHtmlRenderState;
+} {
+  let entry = cachedMarkedRenderers[target];
+  if (!entry) {
+    const state: RawHtmlRenderState = { stack: [] };
+    entry = { marked: createMarkedMarkdownRenderer(target, state), state };
+    cachedMarkedRenderers[target] = entry;
+  }
+  return entry;
+}
+
+function createMarkedMarkdownRenderer(
+  target: MarkdownRenderTarget,
+  rawHtmlRenderState: RawHtmlRenderState = { stack: [] },
+): Marked {
+  const mathExtensions = createMathExtensions();
   return new Marked({
     async: false,
     breaks: false,
     gfm: true,
-    renderer: createMarkedRenderer(target),
-    extensions: [...createMathExtensions(), literalTildeExtension],
+    renderer: createMarkedRenderer(target, rawHtmlRenderState),
+    extensions: [
+      ...mathExtensions,
+      literalTildeExtension,
+      createLocalImageExtension(target),
+    ],
+    tokenizer: {
+      html(src) {
+        // A note picture is inline content: Zotero's editor always keeps it
+        // in a paragraph. Read as an HTML block it would stay bare, and the
+        // Markdown on the line below it, such as a caption, would not render.
+        if (target === "zotero-note" && /^ {0,3}<img\b/i.test(src))
+          return undefined;
+        return Tokenizer.prototype.html.call(this, src);
+      },
+      lheading(src) {
+        const heading = Tokenizer.prototype.lheading.call(this, src);
+        if (!heading) return undefined;
+
+        // Marked checks Setext headings before applying an extension's start()
+        // hint to paragraphs. Without blank lines, a standalone '=' inside
+        // display math can therefore turn all preceding prose into a heading.
+        // Stop this tokenizer at a complete math block and let the existing
+        // paragraph/math tokenizers consume those blocks in order.
+        const mathStartPattern = /(?:^|\n)(\$\$|\\\[)/g;
+        let match: RegExpExecArray | null;
+        while ((match = mathStartPattern.exec(heading.raw)) !== null) {
+          const mathStart = match.index + match[0].length - match[1].length;
+          if (mathExtensions[0].tokenizer(src.slice(mathStart))) {
+            return Tokenizer.prototype.lheading.call(
+              this,
+              src.slice(0, mathStart),
+            );
+          }
+        }
+        return heading;
+      },
+    },
   });
+}
+
+const displayMathBlockTokenizer = createMathExtensions()[0].tokenizer;
+
+/**
+ * The leading blocks of a reply that is still streaming which later text can
+ * no longer change, as their raw source; joined, they are a prefix of `text`.
+ * Blocks come from Marked's plain lexer, whose tokens cover the source exactly,
+ * but a display equation is never cut: the plain lexer reads a line inside it
+ * such as `+ c` as a list, so the blocks an equation spans are joined into one.
+ * The last two tokens stay open (a blank line can still extend a list or
+ * table), and so does everything from a display-math opener whose closing
+ * delimiter has not arrived yet.
+ */
+export function splitSettledMarkdownBlocks(text: string): string[] {
+  const tokens = marked.lexer(text);
+  const codeRanges: Array<[number, number]> = [];
+  let offset = 0;
+  for (const token of tokens) {
+    if (token.type === "code") {
+      codeRanges.push([offset, offset + token.raw.length]);
+    }
+    offset += token.raw.length;
+  }
+  const mathRanges: Array<[number, number]> = [];
+  let openMathStart = text.length;
+  const opener = /(?:^|\n)[ \t]*(?=\$\$|\\\[)/g;
+  let match: RegExpExecArray | null;
+  while ((match = opener.exec(text)) !== null) {
+    const start = match.index + match[0].length;
+    opener.lastIndex = start + 1;
+    if (codeRanges.some(([from, to]) => start >= from && start < to)) continue;
+    const math = displayMathBlockTokenizer(text.slice(start));
+    if (!math) {
+      openMathStart = start;
+      break;
+    }
+    mathRanges.push([start, start + math.raw.length]);
+    // The equation's raw text ends with its newline, the next opener's `\n`.
+    opener.lastIndex = Math.max(start + math.raw.length - 1, start + 1);
+  }
+
+  const settled: string[] = [];
+  let pending = "";
+  offset = 0;
+  // A fenced block whose closing line has arrived cannot change, so it settles
+  // at once instead of waiting for two more blocks.
+  let settledCount = Math.max(0, tokens.length - 2);
+  for (let i = tokens.length - 1; i >= settledCount; i -= 1) {
+    const token = tokens[i];
+    if (
+      token.type === "code" &&
+      token.codeBlockStyle !== "indented" &&
+      (i < tokens.length - 1 || isClosedCodeFence(token.raw))
+    ) {
+      settledCount = i + 1;
+      break;
+    }
+  }
+  for (const token of tokens.slice(0, settledCount)) {
+    const end = offset + token.raw.length;
+    if (end > openMathStart) break;
+    pending += token.raw;
+    offset = end;
+    if (mathRanges.some(([from, to]) => end > from && end < to)) continue;
+    settled.push(pending);
+    pending = "";
+  }
+  return settled;
 }
 
 export function renderMarkdownWithLegacyParser(
   text: string,
-  options?: { resolveImage?: (src: string) => string | null },
+  options?: MarkdownRenderOptions,
 ): string {
   const prevResolver = activeImageResolver;
   if (options?.resolveImage) activeImageResolver = options.resolveImage;
+  const prevOpenFigureMode = activeOpenFigureMode;
+  if (options?.openFigures) activeOpenFigureMode = options.openFigures;
   try {
     const blocks = splitIntoBlocks(restoreEscapedSafeRawHtmlTags(text));
     return blocks
@@ -2425,6 +2883,7 @@ export function renderMarkdownWithLegacyParser(
     return `<div class="render-fallback">${escapeHtml(text)}</div>`;
   } finally {
     activeImageResolver = prevResolver;
+    activeOpenFigureMode = prevOpenFigureMode;
   }
 }
 
@@ -2436,11 +2895,6 @@ function reportMarkedMarkdownFailure(err: unknown): void {
     "Markdown parser failed; falling back to Zotero-compatible renderer:",
     err,
   );
-}
-
-export function __setMarkdownParserDisabledForTest(disabled: boolean): void {
-  markedMarkdownDisabled = disabled;
-  markedMarkdownFailureReported = false;
 }
 
 // =============================================================================
@@ -2457,7 +2911,7 @@ export function __setMarkdownParserDisabledForTest(disabled: boolean): void {
  */
 export function renderMarkdown(
   text: string,
-  options?: { resolveImage?: (src: string) => string | null },
+  options?: MarkdownRenderOptions,
 ): string {
   // Handle empty input
   if (!text || !text.trim()) {
@@ -2468,6 +2922,8 @@ export function renderMarkdown(
 
   const prevResolver = activeImageResolver;
   if (options?.resolveImage) activeImageResolver = options.resolveImage;
+  const prevOpenFigureMode = activeOpenFigureMode;
+  if (options?.openFigures) activeOpenFigureMode = options.openFigures;
 
   try {
     if (markedMarkdownDisabled) {
@@ -2477,7 +2933,15 @@ export function renderMarkdown(
     const normalized = normalizeMarkdownForMarked(
       restoreEscapedSafeRawHtmlTags(text, target),
     );
-    const rendered = createMarkedMarkdownRenderer(target).parse(normalized);
+    const { marked: markedInstance, state: htmlState } =
+      getCachedMarkedMarkdownRenderer(target);
+    htmlState.stack.length = 0;
+    let rendered: string | Promise<string>;
+    try {
+      rendered = markedInstance.parse(normalized);
+    } finally {
+      htmlState.stack.length = 0;
+    }
     if (typeof rendered === "string") {
       return rendered.trim();
     }
@@ -2490,7 +2954,67 @@ export function renderMarkdown(
     return renderMarkdownWithLegacyParser(text);
   } finally {
     activeImageResolver = prevResolver;
+    activeOpenFigureMode = prevOpenFigureMode;
   }
+}
+
+/**
+ * Rendered HTML for whole chat messages, keyed by render target and text.
+ * Switching conversations rebuilds every message bubble, and parsing plus
+ * KaTeX is most of that cost although the text has not changed. The output is
+ * a pure function of (target, text) as long as no image resolver is active and
+ * the Marked parser is in use: the renderer keeps no counters, ids, or dates,
+ * and its raw-HTML tag stack lives in a renderer created per call. Calls that
+ * break one of those conditions skip the cache.
+ */
+export const RENDERED_MARKDOWN_CACHE_MAX_ENTRIES = 2000;
+const RENDERED_MARKDOWN_CACHE_MAX_CHARS = 8 * 1024 * 1024;
+const renderedMarkdownCache = new Map<string, string>();
+let renderedMarkdownCacheChars = 0;
+let renderedMarkdownCacheHits = 0;
+let renderedMarkdownCacheMisses = 0;
+
+/**
+ * renderMarkdown with a bounded LRU cache of its output. Use it for settled
+ * text only; a streaming tail changes every frame and would only churn the
+ * cache, so callers render that with renderMarkdown directly.
+ */
+export function renderMarkdownMemoized(text: string): string {
+  if (!text || !text.trim()) return "";
+  if (markedMarkdownDisabled || activeImageResolver) {
+    return renderMarkdown(text);
+  }
+  const target = getCurrentMarkdownRenderTarget();
+  const cacheKey = `${target}\u0000${text}`;
+  const cached = renderedMarkdownCache.get(cacheKey);
+  if (cached !== undefined) {
+    renderedMarkdownCache.delete(cacheKey);
+    renderedMarkdownCache.set(cacheKey, cached);
+    renderedMarkdownCacheHits += 1;
+    return cached;
+  }
+  renderedMarkdownCacheMisses += 1;
+  const html = renderMarkdown(text);
+  // A failure inside renderMarkdown switches to the legacy parser; that
+  // output is not cached so the cache only ever holds Marked output.
+  if (markedMarkdownDisabled) return html;
+  const entryChars = cacheKey.length + html.length;
+  if (entryChars > RENDERED_MARKDOWN_CACHE_MAX_CHARS / 4) return html;
+  renderedMarkdownCache.set(cacheKey, html);
+  renderedMarkdownCacheChars += entryChars;
+  while (
+    renderedMarkdownCache.size > RENDERED_MARKDOWN_CACHE_MAX_ENTRIES ||
+    renderedMarkdownCacheChars > RENDERED_MARKDOWN_CACHE_MAX_CHARS
+  ) {
+    const oldestKey = renderedMarkdownCache.keys().next().value as
+      | string
+      | undefined;
+    if (oldestKey === undefined) break;
+    const oldest = renderedMarkdownCache.get(oldestKey) || "";
+    renderedMarkdownCache.delete(oldestKey);
+    renderedMarkdownCacheChars -= oldestKey.length + oldest.length;
+  }
+  return html;
 }
 
 /**

@@ -1,3 +1,5 @@
+import { fnv1a32Raw } from "../utils/fnv1a";
+import { resolveSharedCodexAppServerPath } from "./binaryPath";
 import { appLogger } from "../core/logging";
 import {
   buildZoteroMcpConfigValue,
@@ -10,16 +12,18 @@ import {
   ZOTERO_MCP_SAFE_READ_TOOL_NAMES,
   ZOTERO_MCP_SERVER_NAME,
   ZOTERO_MCP_SCOPE_HEADER,
+  ZOTERO_MCP_TOOL_TIMEOUT_SEC,
+  type CodexZoteroMcpWriteApprovalMode,
 } from "../agent/mcp/server";
 import { MCP_METHODS } from "../agent/mcp/protocol";
 import {
   extractCodexAppServerThreadId,
   getOrCreateCodexAppServerProcess,
-  resolveCodexAppServerBinaryPath,
   type CodexAppServerProcess,
 } from "../utils/codexAppServerProcess";
 import { resolveCodexPermissionExecution } from "./permissionProfiles";
 import { resolveCodexNativeRuntimeCwd } from "./runtimeCwd";
+import { trimmedString } from "../core/values";
 
 const DEFAULT_CODEX_APP_SERVER_NATIVE_PROCESS_KEY = "codex_app_server_native";
 const MCP_PREFLIGHT_SUCCESS_TTL_MS = 5 * 60 * 1000;
@@ -32,6 +36,16 @@ export const REQUIRED_CODEX_ZOTERO_MCP_TOOL_NAMES = [
   "file_io",
   "run_command",
 ] as const;
+/**
+ * Direct-path PDF turns read the PDF with Codex's own shell, so the host
+ * access tools are hidden and only the library tools must be ready. The MCP
+ * catalog also hides control tools per scope, so readiness never requires
+ * the whole enabled list.
+ */
+export const REQUIRED_CODEX_RAW_PDF_MCP_TOOL_NAMES = [
+  "library_search",
+  "library_read",
+] as const;
 export const REQUIRED_CLAUDE_ZOTERO_MCP_TOOL_NAMES = [
   "library_search",
   "library_read",
@@ -41,6 +55,15 @@ export const REQUIRED_CLAUDE_ZOTERO_MCP_TOOL_NAMES = [
   "run_command",
 ] as const;
 export const REQUIRED_CLAUDE_RAW_PDF_MCP_TOOL_NAMES = [
+  "library_search",
+] as const;
+export const REQUIRED_ANTIGRAVITY_ZOTERO_MCP_TOOL_NAMES = [
+  "library_search",
+  "library_read",
+  "library_retrieve",
+  "paper_read",
+] as const;
+export const REQUIRED_ANTIGRAVITY_RAW_PDF_MCP_TOOL_NAMES = [
   "library_search",
 ] as const;
 
@@ -53,8 +76,6 @@ export type CodexNativeMcpSetupStatus = {
   toolNames: string[];
   config?: unknown;
   mcpStatus?: unknown;
-  skills?: unknown;
-  plugins?: unknown;
   errors: string[];
 };
 
@@ -70,6 +91,8 @@ type SetupParams = {
   permissionExecution?: Awaited<
     ReturnType<typeof resolveCodexPermissionExecution>
   >;
+  /** How long the status requests wait for Codex; the default otherwise. */
+  requestTimeoutMs?: number;
 };
 
 type PreflightCacheEntry =
@@ -94,7 +117,7 @@ async function resolveProcess(
   params: SetupParams,
 ): Promise<CodexAppServerProcess> {
   if (params.proc) return params.proc;
-  const codexPath = resolveCodexAppServerBinaryPath(params.codexPath);
+  const codexPath = resolveSharedCodexAppServerPath(params.codexPath);
   return getOrCreateCodexAppServerProcess(
     params.processKey || DEFAULT_CODEX_APP_SERVER_NATIVE_PROCESS_KEY,
     { codexPath },
@@ -105,19 +128,25 @@ async function sendOptional(
   proc: CodexAppServerProcess,
   method: string,
   params?: unknown,
+  timeoutMs?: number,
 ): Promise<{ ok: true; value: unknown } | { ok: false; error: string }> {
   try {
-    return { ok: true, value: await proc.sendRequest(method, params) };
+    return {
+      ok: true,
+      // The app-server process is shared with the chats' turns. A request
+      // whose failure is tolerated here must not close it when Codex is slow
+      // to answer: that would cut off a reply streaming on the same
+      // connection (#646).
+      value: await proc.sendRequest(method, params, timeoutMs, {
+        failProcessOnTimeout: false,
+      }),
+    };
   } catch (error) {
     return {
       ok: false,
       error: error instanceof Error ? error.message : String(error),
     };
   }
-}
-
-function normalizeString(value: unknown): string {
-  return typeof value === "string" ? value.trim() : "";
 }
 
 function collectToolNames(value: unknown, names = new Set<string>()): string[] {
@@ -127,8 +156,8 @@ function collectToolNames(value: unknown, names = new Set<string>()): string[] {
   }
   if (!value || typeof value !== "object") return Array.from(names);
   const record = value as Record<string, unknown>;
-  const type = normalizeString(record.type).toLowerCase();
-  const name = normalizeString(record.name);
+  const type = trimmedString(record.type).toLowerCase();
+  const name = trimmedString(record.name);
   if (name && (!type || type.includes("tool") || record.inputSchema)) {
     names.add(name);
   }
@@ -145,7 +174,7 @@ function objectContainsServerName(value: unknown, serverName: string): boolean {
   if (!value || typeof value !== "object") return false;
   const record = value as Record<string, unknown>;
   for (const key of ["name", "serverName", "id"]) {
-    if (normalizeString(record[key]) === serverName) return true;
+    if (trimmedString(record[key]) === serverName) return true;
   }
   return Object.values(record).some((entry) =>
     objectContainsServerName(entry, serverName),
@@ -159,7 +188,7 @@ function objectContainsServerUrl(value: unknown, serverUrl: string): boolean {
   if (!value || typeof value !== "object") return false;
   const record = value as Record<string, unknown>;
   if (
-    Object.values(record).some((entry) => normalizeString(entry) === serverUrl)
+    Object.values(record).some((entry) => trimmedString(entry) === serverUrl)
   ) {
     return true;
   }
@@ -213,12 +242,7 @@ function getConfigHeaders(
 }
 
 function hashString(value: string): string {
-  let hash = 2166136261;
-  for (let index = 0; index < value.length; index += 1) {
-    hash ^= value.charCodeAt(index);
-    hash = Math.imul(hash, 16777619);
-  }
-  return (hash >>> 0).toString(16);
+  return fnv1a32Raw(value).toString(16);
 }
 
 function buildPreflightConfigSignature(
@@ -262,11 +286,17 @@ export function buildCodexZoteroMcpPreflightCacheKey(params: {
   serverUrl: string;
   configValue: Record<string, unknown>;
   rawPdfMode?: boolean;
+  /**
+   * The scope's runtime: the server lists a different tool set to some
+   * runtimes (Antigravity), so their readiness is cached apart.
+   */
+  runtimeAuthority?: string;
 }): string {
   return JSON.stringify({
     serverName: params.serverName,
     serverUrl: params.serverUrl,
     rawPdfMode: Boolean(params.rawPdfMode),
+    runtimeAuthority: params.runtimeAuthority || "",
     config: buildPreflightConfigSignature(params.configValue),
   });
 }
@@ -366,6 +396,8 @@ export async function preflightCodexZoteroMcpServer(
     scopeToken?: string;
     required?: boolean;
     rawPdfMode?: boolean;
+    /** The runtime the scope token names; see the cache key. */
+    runtimeAuthority?: string;
   } = {},
 ): Promise<CodexNativeMcpSetupStatus> {
   const serverName = params.serverName || ZOTERO_MCP_SERVER_NAME;
@@ -388,6 +420,7 @@ export async function preflightCodexZoteroMcpServer(
     serverUrl,
     configValue: cacheConfigValue,
     rawPdfMode: params.rawPdfMode,
+    runtimeAuthority: params.runtimeAuthority,
   });
   const now = Date.now();
   const cached = preflightCache.get(cacheKey);
@@ -491,23 +524,21 @@ export async function readCodexNativeMcpSetupStatus(
   const serverName = params.serverName || ZOTERO_MCP_SERVER_NAME;
   const serverUrl = params.serverUrl || getZoteroMcpServerUrl();
 
-  const [configResult, statusResult, skillsResult, pluginsResult] =
-    await Promise.all([
-      sendOptional(proc, "config/read"),
-      sendOptional(proc, "mcpServerStatus/list", {
-        detail: "toolsAndAuthOnly",
-        limit: 100,
-      }),
-      sendOptional(proc, "skills/list", { cwds: [] }),
-      sendOptional(proc, "plugin/list", { limit: 100 }),
-    ]);
+  // Only what the status is built from. Codex answers its requests one at
+  // a time, and some are slow (listing plugins took about a minute against a
+  // user's catalog), so a request whose answer is not used here would hold
+  // up every chat on the shared process.
+  const [configResult, statusResult] = await Promise.all([
+    sendOptional(proc, "config/read", {}, params.requestTimeoutMs),
+    sendOptional(
+      proc,
+      "mcpServerStatus/list",
+      { detail: "toolsAndAuthOnly", limit: 100 },
+      params.requestTimeoutMs,
+    ),
+  ]);
 
-  for (const result of [
-    configResult,
-    statusResult,
-    skillsResult,
-    pluginsResult,
-  ]) {
+  for (const result of [configResult, statusResult]) {
     if (!result.ok) errors.push(result.error);
   }
 
@@ -526,8 +557,6 @@ export async function readCodexNativeMcpSetupStatus(
     ),
     config: configValue,
     mcpStatus,
-    skills: skillsResult.ok ? skillsResult.value : undefined,
-    plugins: pluginsResult.ok ? pluginsResult.value : undefined,
     errors,
   };
 }
@@ -548,12 +577,19 @@ export async function probeCodexZoteroMcpThroughAppServer(
   });
   let threadId = "";
   try {
-    const threadResult = await proc.sendRequest("thread/start", {
-      ephemeral: true,
-      ...permissionExecution.thread,
-      ...(cwd ? { cwd } : {}),
-      config: threadConfig.config,
-    });
+    // A probe of the setup: slow answers fail the probe, not the process a
+    // chat's turn is using.
+    const threadResult = await proc.sendRequest(
+      "thread/start",
+      {
+        ephemeral: true,
+        ...permissionExecution.thread,
+        ...(cwd ? { cwd } : {}),
+        config: threadConfig.config,
+      },
+      undefined,
+      { failProcessOnTimeout: false },
+    );
     threadId = extractCodexAppServerThreadId(threadResult);
     if (!threadId) {
       throw new Error(
@@ -563,7 +599,9 @@ export async function probeCodexZoteroMcpThroughAppServer(
   } finally {
     if (threadId) {
       try {
-        await proc.sendRequest("thread/archive", { threadId });
+        await proc.sendRequest("thread/archive", { threadId }, undefined, {
+          failProcessOnTimeout: false,
+        });
       } catch (error) {
         appLogger.debug(
           "Codex app-server MCP probe: failed to archive disposable thread",
@@ -618,10 +656,28 @@ export async function installOrUpdateCodexZoteroMcpConfig(
   return { ...status, connected: true };
 }
 
-export async function ensureCodexZoteroMcpConfig(
-  params: SetupParams = {},
-): Promise<void> {
-  await installOrUpdateCodexZoteroMcpConfig(params);
+/**
+ * The user-level Zotero MCP entry, turned off for one plugin thread.
+ *
+ * Installing the MCP config writes `mcp_servers.llm_for_zotero` into the
+ * user's own Codex config with writes run unasked, and Codex loads it into
+ * every thread. A plugin thread reaches Zotero through its own scoped
+ * server, so a write the user declined there could be retried through the
+ * user-level one without a prompt. The plugin turns that entry off in its
+ * threads and leaves the user's file alone. The entry names its URL:
+ * Codex refuses a thread whose override names a server with no transport
+ * when the user has no such entry (checked against Codex 0.164).
+ */
+export function buildDisabledUserLevelZoteroMcpServer(): Record<
+  string,
+  unknown
+> {
+  return {
+    [ZOTERO_MCP_SERVER_NAME]: {
+      url: getZoteroMcpServerUrl(),
+      enabled: false,
+    },
+  };
 }
 
 export function buildCodexZoteroMcpThreadConfig(params: {
@@ -631,6 +687,8 @@ export function buildCodexZoteroMcpThreadConfig(params: {
   enableShellTool?: boolean;
   rawPdfMode?: boolean;
   enabled?: boolean;
+  /** From the thread's permission chip (`codexZoteroMcpWriteApprovalMode`). */
+  writeApprovalMode?: CodexZoteroMcpWriteApprovalMode;
 }): { serverName: string; config: Record<string, unknown> } {
   const serverName = getZoteroMcpServerName(params.profileSignature);
   return {
@@ -640,11 +698,15 @@ export function buildCodexZoteroMcpThreadConfig(params: {
         shell_tool: params.enableShellTool === true,
       },
       mcp_servers: {
+        ...(serverName !== ZOTERO_MCP_SERVER_NAME
+          ? buildDisabledUserLevelZoteroMcpServer()
+          : {}),
         [serverName]: buildZoteroMcpConfigValue({
           scopeToken: params.scopeToken,
           required: params.required,
           rawPdfMode: params.rawPdfMode,
           enabled: params.enabled,
+          writeApprovalMode: params.writeApprovalMode,
         }),
       },
     },
@@ -678,6 +740,10 @@ export function buildClaudeZoteroMcpServerConfig(params: {
         type: "http",
         url: serverUrl,
         headers: getConfigHeaders(configValue),
+        // Claude Code's per-server tool-call timeout in milliseconds. Without
+        // it an HTTP tool call ends after 60 s, before a paper_digest or a
+        // paper_read full call can finish.
+        timeout: ZOTERO_MCP_TOOL_TIMEOUT_SEC * 1000,
       },
     },
     allowedTools: buildClaudeZoteroMcpAllowedToolNames(
@@ -687,14 +753,50 @@ export function buildClaudeZoteroMcpServerConfig(params: {
   };
 }
 
+/**
+ * The Zotero MCP server for Antigravity's `agy`: one HTTP server, carrying
+ * the bearer token and the conversation-stable scope header. agy reads it
+ * from its own config file (src/antigravity/agyProfile.ts).
+ */
+export function buildAgyZoteroMcpServerConfig(params: {
+  profileSignature?: string;
+  scopeToken?: string;
+  required?: boolean;
+  rawPdfMode?: boolean;
+}): {
+  serverName: string;
+  url: string;
+  headers: Record<string, string>;
+} {
+  const configValue = buildZoteroMcpConfigValue({
+    scopeToken: params.scopeToken,
+    required: params.required,
+    rawPdfMode: params.rawPdfMode,
+  });
+  return {
+    serverName: getZoteroMcpServerName(params.profileSignature),
+    url:
+      typeof configValue.url === "string" && configValue.url.trim()
+        ? configValue.url.trim()
+        : getZoteroMcpServerUrl(),
+    headers: getConfigHeaders(configValue),
+  };
+}
+
+/**
+ * The Zotero tools Claude Code runs without asking: the safe reads, in
+ * raw-PDF turns only those the raw-PDF surface exposes. Write tools stay on
+ * the server and go through the chip's permission mode, as in every turn.
+ */
 export function buildClaudeZoteroMcpAllowedToolNames(
   serverName: string,
   rawPdfMode = false,
 ): string[] {
-  return (
-    rawPdfMode
-      ? getZoteroMcpDirectPdfToolNames()
-      : [...ZOTERO_MCP_SAFE_READ_TOOL_NAMES]
+  const directPdfToolNames = rawPdfMode
+    ? new Set(getZoteroMcpDirectPdfToolNames())
+    : null;
+  return ZOTERO_MCP_SAFE_READ_TOOL_NAMES.filter(
+    (toolName) => !directPdfToolNames || directPdfToolNames.has(toolName),
   ).map((toolName) => qualifyZoteroMcpToolName(serverName, toolName));
 }
 

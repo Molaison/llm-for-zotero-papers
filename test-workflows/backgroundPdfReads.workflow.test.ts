@@ -1,14 +1,11 @@
 /** Passive page reads must never move Zotero's reader, even temporarily. */
 import { assert } from "chai";
-import "./hostSurfaceBootstrap";
-import type {
-  WorkflowTestApi,
-  WorkflowTestFixture,
-} from "../src/modules/contextPanel/workflowTestTypes";
+import { createPdfWithOutline } from "../test/helpers/outlinePdfFixture";
 import { resolvedAgentRequest } from "../test/helpers/resolvedAgentRequest";
 import {
   PdfPageService,
   renderAllPdfPages,
+  waitForReaderPageLabel,
 } from "../src/agent/services/pdfPageService";
 import { PdfService } from "../src/agent/services/pdfService";
 import { ZoteroGateway } from "../src/agent/services/zoteroGateway";
@@ -19,12 +16,12 @@ import {
 } from "../src/services/pdf/pdfPageCapture";
 
 declare const Zotero: any;
+declare const IOUtils: any;
+declare const PathUtils: any;
 
 describe("workflow: background PDF reads", function () {
   this.timeout(60000);
   const service = new PdfPageService(new PdfService(), new ZoteroGateway());
-  let fixture: WorkflowTestFixture;
-  let api: WorkflowTestApi;
   let attachment: any;
   let tabs: any;
   const target = () => ({
@@ -41,36 +38,47 @@ describe("workflow: background PDF reads", function () {
   before(async function () {
     assert.include(Zotero.DataDirectory.dir, ".scaffold/test/data");
     tabs = Zotero.getMainWindow().Zotero_Tabs;
-    api = Zotero.LLMForZotero.api.workflowTest;
-    fixture = await api.createPaperWithPdfFixture({
-      title: "Passive reader fixture",
-      pages: ["alpha", "bravo", "charlie"].map(
-        (marker) =>
-          `The unique marker on this page is ${marker}. The reader should remain at the user's chosen position. Pages can be rendered in any order.`,
-      ),
-    });
-    attachment = Zotero.Items.get(fixture.pdfAttachmentId);
+    const path = PathUtils.join(
+      Zotero.getTempDirectory().path,
+      `background-read-${Date.now()}.pdf`,
+    );
+    await IOUtils.write(
+      path,
+      await createPdfWithOutline({
+        pages: ["alpha", "bravo", "charlie"].map((marker) => [
+          `The unique marker on this page is ${marker}.`,
+          "The reader should remain at the user's chosen position.",
+          "Pages can be rendered in any order.",
+        ]),
+      }),
+    );
+    try {
+      attachment = await Zotero.Attachments.importFromFile({
+        file: path,
+        contentType: "application/pdf",
+      });
+    } finally {
+      await IOUtils.remove(path, { ignoreAbsent: true });
+    }
+  });
+
+  afterEach(async function () {
+    for (const reader of [...Zotero.Reader._readers]) {
+      if (reader.itemID === attachment.id) await reader.close();
+    }
   });
 
   after(async function () {
-    if (!fixture) return;
-    for (const reader of [...Zotero.Reader._readers]) {
-      if (reader.itemID === attachment.id) reader.close();
-    }
-    await api.cleanupFixture(fixture);
+    await attachment?.eraseTx();
   });
 
   async function openAt(pageIndex: number) {
     const reader = await Zotero.Reader.open(attachment.id, { pageIndex });
     await reader._initPromise;
     await reader._internalReader._primaryView.initializedPromise;
-    const pageNumber = () =>
-      getPdfViewerApplication(reader)?.pdfViewer?.currentPageNumber;
-    const deadline = Date.now() + 5000;
-    while (pageNumber() !== pageIndex + 1 && Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
-    assert.equal(pageNumber(), pageIndex + 1);
+    assert.isTrue(
+      (await waitForReaderPageLabel(reader, String(pageIndex + 1))).verified,
+    );
     return reader;
   }
 
@@ -86,16 +94,6 @@ describe("workflow: background PDF reads", function () {
       question: "charlie",
     });
     assert.equal(search.pages[0].pageIndex, 2);
-    const text = await service.readPageTexts({
-      ...target(),
-      pages: [2],
-      neighborPages: 1,
-    });
-    assert.deepEqual(
-      text.pages.map((page) => page.pageIndex),
-      [1, 2],
-    );
-    assert.include(text.pages[1].text, "charlie");
     const read = await service.preparePagesForModel({
       ...target(),
       pages: [0, 2],

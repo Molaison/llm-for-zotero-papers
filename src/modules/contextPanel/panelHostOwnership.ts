@@ -1,17 +1,25 @@
 import { appLogger } from "../../core/logging";
 import { resolveActiveLibraryID } from "../../utils/zoteroLibraryScope";
+import { resolveChatFamilyItemID } from "../../services/notes/scope";
 import {
-  resolveActiveNoteSession,
   resolveConversationBaseItem,
   resolveConversationSystemForItem,
   resolveDisplayConversationKind,
-  resolvePreferredConversationSystem,
+  resolveSelectionPaperItem,
 } from "./portalScope";
 import { COMPOSER_BOUND_KEYS } from "./composerKeyBindings";
+import { disposeChatMessageViews } from "./chatMessageViews";
 import { getConversationKey } from "./conversationIdentity";
 import type { ConversationSystem } from "../../shared/types";
+import { isRuntimeConversationSystem } from "../../core/conversations/conversationSystems";
+import {
+  parseSelectionSurface,
+  type SelectionSurface,
+  type TornSurface,
+} from "./conversationSelection";
+import { positiveIntOrZero } from "../../core/values";
 
-export type PanelHostSurface = "reader" | "library" | "standalone";
+export type PanelHostSurface = "reader" | "library" | "standalone" | "side";
 
 export type PanelHostBinding = {
   surface: PanelHostSurface;
@@ -20,19 +28,17 @@ export type PanelHostBinding = {
   libraryID: number;
   rawItemID: number;
   basePaperItemID: number;
-  noteID: number;
-  noteParentItemID: number;
+  /** The selection surface the panel reads and writes (conversationSelection.ts). */
+  selectionSurface: SelectionSurface;
   generation: number;
 };
 
 export type ConversationScopeIdentity = {
   system: ConversationSystem;
   conversationKey: number;
-  kind: "paper" | "global" | "note";
+  kind: "paper" | "global";
   libraryID: number;
   paperItemID: number;
-  noteID: number;
-  noteParentItemID: number;
   explicitGlobalMode: boolean;
 };
 
@@ -52,11 +58,6 @@ export type PanelOperationLease = {
 
 const hostBindings = new WeakMap<Element, PanelHostBinding>();
 const loggedVerdicts = new WeakMap<Element, Set<string>>();
-
-function normalizePositiveInt(value: unknown): number {
-  const parsed = Number(value || 0);
-  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0;
-}
 
 function normalizeTabID(value: unknown): string {
   return typeof value === "string" || typeof value === "number"
@@ -81,20 +82,7 @@ function getReaderTabID(body: Element): string {
 }
 
 function getRawBasePaperItemID(item: Zotero.Item | null | undefined): number {
-  if (!item) return 0;
-  try {
-    if ((item as any).isNote?.()) {
-      return normalizePositiveInt(item.parentID);
-    }
-    if (item.isAttachment?.()) {
-      return (
-        normalizePositiveInt(item.parentID) || normalizePositiveInt(item.id)
-      );
-    }
-  } catch (_error) {
-    return 0;
-  }
-  return normalizePositiveInt(resolveConversationBaseItem(item)?.id);
+  return positiveIntOrZero(resolveSelectionPaperItem(item)?.id);
 }
 
 function buildHostIdentity(binding: PanelHostBinding): string {
@@ -105,8 +93,7 @@ function buildHostIdentity(binding: PanelHostBinding): string {
     binding.libraryID,
     binding.rawItemID,
     binding.basePaperItemID,
-    binding.noteID,
-    binding.noteParentItemID,
+    binding.selectionSurface,
   ].join("|");
 }
 
@@ -119,18 +106,16 @@ function buildLifecycleBinding(
   const tabID = getReaderTabID(body);
   const isReader =
     normalizedTabType.toLowerCase().includes("reader") || Boolean(tabID);
-  const note = resolveActiveNoteSession(item);
   return {
     surface: isReader ? "reader" : "library",
     tabType: normalizedTabType,
     tabID,
     libraryID:
-      normalizePositiveInt(item?.libraryID) ||
-      (!isReader && !item ? normalizePositiveInt(resolveActiveLibraryID()) : 0),
-    rawItemID: normalizePositiveInt(item?.id),
+      positiveIntOrZero(item?.libraryID) ||
+      (!isReader && !item ? positiveIntOrZero(resolveActiveLibraryID()) : 0),
+    rawItemID: positiveIntOrZero(item?.id),
     basePaperItemID: getRawBasePaperItemID(item),
-    noteID: normalizePositiveInt(note?.noteId),
-    noteParentItemID: normalizePositiveInt(note?.parentItemId),
+    selectionSurface: "embedded",
   };
 }
 
@@ -162,22 +147,79 @@ export function bindEmbeddedPanelHost(
   return commitHostBinding(body, buildLifecycleBinding(body, item, tabType));
 }
 
-/** The standalone mount controller deliberately owns its changing target. */
+/**
+ * The standalone mount controller deliberately owns its changing target. A
+ * torn-off window binds the same way under its own selection surface.
+ */
 export function bindStandalonePanelHost(
   body: Element,
   item: Zotero.Item | null | undefined,
+  selectionSurface: "standalone" | TornSurface = "standalone",
 ): PanelHostBinding {
-  const note = resolveActiveNoteSession(item);
   return commitHostBinding(body, {
     surface: "standalone",
     tabType: "standalone",
     tabID: "",
-    libraryID: normalizePositiveInt(item?.libraryID),
-    rawItemID: normalizePositiveInt(item?.id),
+    libraryID: positiveIntOrZero(item?.libraryID),
+    rawItemID: positiveIntOrZero(item?.id),
     basePaperItemID: getRawBasePaperItemID(item),
-    noteID: normalizePositiveInt(note?.noteId),
-    noteParentItemID: normalizePositiveInt(note?.parentItemId),
+    selectionSurface,
   });
+}
+
+/**
+ * The standalone window's temporary side chat. Like the window's own panel,
+ * its mount controller owns its changing target, so any scope belongs to it.
+ */
+export function bindSidePanelHost(
+  body: Element,
+  item: Zotero.Item | null | undefined,
+): PanelHostBinding {
+  return commitHostBinding(body, {
+    surface: "side",
+    tabType: "side",
+    tabID: "",
+    libraryID: positiveIntOrZero(item?.libraryID),
+    rawItemID: positiveIntOrZero(item?.id),
+    basePaperItemID: getRawBasePaperItemID(item),
+    selectionSurface: "side",
+  });
+}
+
+/**
+ * The one way a panel body declares itself the window's side chat. It sets
+ * `data-side-panel` (and `data-standalone`, so it looks like the window's
+ * panel) on the body and on its `#llm-main` root when that exists, and, given
+ * the mounted item, binds the side host. A side body:
+ * - resolves to the "side" selection surface (no slot, no pref writes);
+ * - passes panel ownership like the window's panel;
+ * - does not restore a paper conversation on mount;
+ * - never registers as a Zotero "Add as context" target.
+ * Call it before buildUI/setupHandlers, and again with the item once mounted.
+ */
+export function markSidePanelBody(
+  body: Element,
+  item?: Zotero.Item | null,
+): void {
+  const marked = [
+    body as HTMLElement,
+    body.querySelector?.("#llm-main") as HTMLElement | null,
+  ];
+  for (const element of marked) {
+    if (!element?.dataset) continue;
+    element.dataset.standalone = "true";
+    element.dataset.sidePanel = "true";
+  }
+  if (item !== undefined) bindSidePanelHost(body, item);
+}
+
+/** Whether a body (or its panel root) was marked by markSidePanelBody. */
+export function isSidePanelBody(body: Element | null | undefined): boolean {
+  if (!body) return false;
+  if ((body as HTMLElement).dataset?.sidePanel === "true") return true;
+  if (hostBindings.get(body)?.surface === "side") return true;
+  const root = body.querySelector?.("#llm-main") as HTMLElement | null;
+  return root?.dataset?.sidePanel === "true";
 }
 
 /** Synthetic panels bypass Zotero lifecycle hooks, so tests bind explicitly. */
@@ -200,34 +242,58 @@ export function getPanelHostBinding(
   return hostBindings.get(body);
 }
 
+/** The surface a body or its panel root declares in `data-selection-surface`. */
+function readDeclaredSelectionSurface(body: Element): SelectionSurface | null {
+  const root = body.querySelector?.("#llm-main") as HTMLElement | null;
+  return (
+    parseSelectionSurface((body as HTMLElement).dataset?.selectionSurface) ||
+    parseSelectionSurface(root?.dataset?.selectionSurface)
+  );
+}
+
+/**
+ * The selection surface a panel body reads and writes (see
+ * conversationSelection.ts): the standalone window's panel is "standalone"; a
+ * torn-off window's is its "torn:<id>"; the standalone window's side chat
+ * (markSidePanelBody) is "side"; every sidebar panel — library item pane or
+ * reader tab — is "embedded". The side marker decides first;
+ * then the host binding once it exists; before that, the surface the body or
+ * its panel root declares in `data-selection-surface`, and last the window's
+ * `data-standalone` mark on its content area and panel root.
+ */
+export function resolveSelectionSurfaceForBody(
+  body: Element | null | undefined,
+): SelectionSurface {
+  if (!body) return "embedded";
+  if (isSidePanelBody(body)) return "side";
+  const binding = hostBindings.get(body);
+  if (binding) return binding.selectionSurface;
+  const declared = readDeclaredSelectionSurface(body);
+  if (declared) return declared;
+  if ((body as HTMLElement).dataset?.standalone === "true") return "standalone";
+  const root = body.querySelector?.("#llm-main") as HTMLElement | null;
+  return root?.dataset?.standalone === "true" ? "standalone" : "embedded";
+}
+
 function resolveScopeForItem(
   item: Zotero.Item | null | undefined,
   explicitGlobalMode = false,
 ): ConversationScopeIdentity | null {
   if (!item) return null;
-  const note = resolveActiveNoteSession(item);
-  const kind = note
-    ? "note"
-    : resolveDisplayConversationKind(item) === "global"
-      ? "global"
-      : "paper";
+  const kind =
+    resolveDisplayConversationKind(item) === "global" ? "global" : "paper";
   const basePaper = kind === "paper" ? resolveConversationBaseItem(item) : null;
-  const conversationKey = normalizePositiveInt(getConversationKey(item));
-  const libraryID = normalizePositiveInt(item.libraryID);
+  const conversationKey = positiveIntOrZero(getConversationKey(item));
+  const libraryID = positiveIntOrZero(item.libraryID);
   if (!conversationKey || !libraryID) return null;
   return {
-    system: note
-      ? resolvePreferredConversationSystem({ item })
-      : resolveConversationSystemForItem(item) ||
-        resolvePreferredConversationSystem({ item }),
+    // A raw paper is the built-in chat. A runtime preference can already
+    // name the destination while this conversation is still mounted.
+    system: resolveConversationSystemForItem(item) || "upstream",
     conversationKey,
     kind,
     libraryID,
-    paperItemID: normalizePositiveInt(
-      kind === "note" ? note?.parentItemId : basePaper?.id,
-    ),
-    noteID: normalizePositiveInt(note?.noteId),
-    noteParentItemID: normalizePositiveInt(note?.parentItemId),
+    paperItemID: positiveIntOrZero(basePaper?.id),
     explicitGlobalMode,
   };
 }
@@ -235,31 +301,24 @@ function resolveScopeForItem(
 function resolveMountedScope(body: Element): ConversationScopeIdentity | null {
   const root = body.querySelector("#llm-main") as HTMLElement | null;
   if (!root) return null;
-  const conversationKey = normalizePositiveInt(root.dataset.itemId);
-  const libraryID = normalizePositiveInt(root.dataset.libraryId);
-  const noteID = normalizePositiveInt(root.dataset.noteId);
-  const noteParentItemID = normalizePositiveInt(root.dataset.noteParentItemId);
+  const conversationKey = positiveIntOrZero(root.dataset.itemId);
+  const libraryID = positiveIntOrZero(root.dataset.libraryId);
   const displayedKind = root.dataset.conversationKind;
-  const kind = noteID
-    ? "note"
-    : displayedKind === "global"
+  const kind =
+    displayedKind === "global"
       ? "global"
       : displayedKind === "paper"
         ? "paper"
         : null;
   if (!kind || !conversationKey || !libraryID) return null;
   return {
-    system:
-      root.dataset.conversationSystem === "claude_code" ||
-      root.dataset.conversationSystem === "codex"
-        ? root.dataset.conversationSystem
-        : "upstream",
+    system: isRuntimeConversationSystem(root.dataset.conversationSystem)
+      ? root.dataset.conversationSystem
+      : "upstream",
     conversationKey,
     kind,
     libraryID,
-    paperItemID: normalizePositiveInt(root.dataset.basePaperItemId),
-    noteID,
-    noteParentItemID,
+    paperItemID: positiveIntOrZero(root.dataset.basePaperItemId),
     explicitGlobalMode: displayedKind === "global",
   };
 }
@@ -268,16 +327,12 @@ function scopeBelongsToHost(
   binding: PanelHostBinding,
   scope: ConversationScopeIdentity,
 ): boolean {
-  if (binding.surface === "standalone") return true;
-  if (!binding.libraryID || scope.libraryID !== binding.libraryID) return false;
-  if (binding.noteID) {
-    return (
-      scope.kind === "note" &&
-      scope.noteID === binding.noteID &&
-      scope.noteParentItemID === binding.noteParentItemID
-    );
+  if (binding.surface === "standalone" || binding.surface === "side") {
+    return true;
   }
-  if (scope.kind === "note") return false;
+  if (!binding.libraryID || scope.libraryID !== binding.libraryID) return false;
+  // A host showing a paper, or one of its notes (whose base paper is its
+  // parent), owns that paper's chats.
   if (scope.kind === "global") return scope.explicitGlobalMode;
   return (
     Boolean(binding.basePaperItemID) &&
@@ -294,9 +349,7 @@ function sameScope(
     left.conversationKey === right.conversationKey &&
     left.kind === right.kind &&
     left.libraryID === right.libraryID &&
-    left.paperItemID === right.paperItemID &&
-    left.noteID === right.noteID &&
-    left.noteParentItemID === right.noteParentItemID
+    left.paperItemID === right.paperItemID
   );
 }
 
@@ -321,7 +374,7 @@ export function evaluatePanelOwnership(
       root &&
       !root.dataset.itemId &&
       !root.dataset.conversationKind &&
-      normalizePositiveInt(root.dataset.libraryId) === binding.libraryID
+      positiveIntOrZero(root.dataset.libraryId) === binding.libraryID
     )
       return candidateItem ? "stale-candidate" : "match";
     return "unresolved";
@@ -404,10 +457,8 @@ function logOwnershipVerdict(
       tabID: binding?.tabID || "",
       hostLibraryID: binding?.libraryID || 0,
       hostPaperItemID: binding?.basePaperItemID || 0,
-      hostNoteID: binding?.noteID || 0,
       mountedLibraryID: mounted?.libraryID || 0,
       mountedPaperItemID: mounted?.paperItemID || 0,
-      mountedNoteID: mounted?.noteID || 0,
       conversationKey: mounted?.conversationKey || 0,
       verdict,
     });
@@ -429,11 +480,20 @@ export function renderPanelOwnershipBlocked(
   root.setAttribute("aria-busy", "true");
   const chatBox = body.querySelector("#llm-chat-box") as HTMLElement | null;
   if (chatBox) {
+    disposeChatMessageViews(chatBox);
     chatBox.replaceChildren();
-    const state = body.ownerDocument?.createElement?.("div");
-    if (state) {
+    // The panel refuses this chat; nothing reloads it on its own, so say
+    // what happened and what the reader can do rather than promise a load.
+    const doc = body.ownerDocument;
+    const state = doc?.createElement?.("div");
+    if (state && doc) {
       state.className = "llm-welcome";
-      state.textContent = "Restoring this conversation…";
+      const message = doc.createElement("div");
+      message.textContent = "This chat isn’t available for the selected item.";
+      const hint = doc.createElement("div");
+      hint.className = "llm-welcome-text";
+      hint.textContent = "Select the item again, or switch to Library chat.";
+      state.append(message, hint);
       chatBox.appendChild(state);
     }
   }
@@ -454,7 +514,7 @@ export function renderPanelOwnershipBlocked(
   }
   const status = body.querySelector("#llm-status") as HTMLElement | null;
   if (status) {
-    status.textContent = "Restoring conversation…";
+    status.textContent = "Chat not available";
     status.className = "llm-status llm-status-sending";
   }
   for (const control of Array.from(
@@ -472,13 +532,11 @@ export function renderPanelOwnershipBlocked(
  * the conversation it is showing and then switches, so the fence must deliver
  * the event instead of destroying it — otherwise the reader has no way out.
  *
- * Both surfaces that render these controls give every button the shared
- * `llm-runtime-system-toggle` class on top of their own
- * (`llm-panel-runtime-system-toggle`, `llm-standalone-runtime-system-toggle`),
- * so the shared class is what this matches.
+ * The runtime badge (`#llm-runtime-mode-toggle`) opens a menu
+ * (`#llm-runtime-menu`); its options are the controls that switch runtime.
  */
 const OWNERSHIP_FENCE_EXEMPT_SELECTOR =
-  "#llm-runtime-mode-toggle, .llm-runtime-system-toggle";
+  "#llm-runtime-mode-toggle, #llm-runtime-menu";
 
 function matchesWithin(target: unknown, selector: string): boolean {
   const element = target as {
@@ -542,10 +600,8 @@ export function requireCurrentPanelOwnership(
   if (verdict === "match") return true;
   const root = body.querySelector("#llm-main") as HTMLElement | null;
   if (verdict === "unresolved" && !root?.dataset.handlersInitialized) {
-    const displayedKey = normalizePositiveInt(root?.dataset.itemId);
-    const candidateKey = item
-      ? normalizePositiveInt(getConversationKey(item))
-      : 0;
+    const displayedKey = positiveIntOrZero(root?.dataset.itemId);
+    const candidateKey = item ? positiveIntOrZero(getConversationKey(item)) : 0;
     return !displayedKey || !candidateKey || displayedKey === candidateKey;
   }
   if (verdict === "host-mismatch" || verdict === "unresolved") {
@@ -617,7 +673,6 @@ export function canLifecycleCommitPanelConversation(
     const validEmptyHost =
       !binding.rawItemID &&
       !binding.basePaperItemID &&
-      !binding.noteID &&
       (!binding.libraryID || binding.surface === "library");
     if (!validEmptyHost) {
       logOwnershipVerdict(body, operation, "unresolved");
@@ -645,21 +700,14 @@ export function isPanelHostCompatibleWithPaper(
     return Boolean(paperItem) && !root?.dataset.handlersInitialized;
   }
   if (!paperItem) return false;
-  if (binding.surface === "standalone") return true;
-  if (binding.noteID) {
-    return (
-      binding.libraryID === normalizePositiveInt(paperItem.libraryID) &&
-      binding.noteID === normalizePositiveInt(paperItem.id)
-    );
+  if (binding.surface === "standalone" || binding.surface === "side") {
+    return true;
   }
+  if (binding.libraryID !== positiveIntOrZero(paperItem.libraryID))
+    return false;
+  // The same rule as scopeBelongsToHost: a paper and its notes.
   return (
-    binding.libraryID === normalizePositiveInt(paperItem.libraryID) &&
-    binding.basePaperItemID === normalizePositiveInt(paperItem.id)
+    Boolean(binding.basePaperItemID) &&
+    resolveChatFamilyItemID(paperItem.id) === binding.basePaperItemID
   );
-}
-
-export function getConversationScopeIdentityForTests(
-  item: Zotero.Item,
-): ConversationScopeIdentity | null {
-  return resolveScopeForItem(item);
 }

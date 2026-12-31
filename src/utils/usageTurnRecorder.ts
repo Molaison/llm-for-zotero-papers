@@ -32,6 +32,7 @@
  * total, and `flush` catches everything and reports a boolean.
  */
 
+import { isEphemeralConversationKey } from "../shared/conversationKeySpace";
 import type { UsageStats } from "../shared/llm";
 import { appLogger } from "../core/logging";
 import {
@@ -43,6 +44,7 @@ import {
   resolveUsageScope,
   type UsageEventRuntime,
 } from "./usageStore";
+import { positiveIntOrZero } from "../core/values";
 
 export type UsageTurnIdentity = {
   conversationKey: number;
@@ -94,12 +96,9 @@ const EMPTY_TOTALS: UsageTurnTotals = {
   cacheWriteTokens: 0,
 };
 
-function normalizeTokenCount(value: unknown): number {
-  const parsed = Math.floor(Number(value));
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
-}
-
 function defaultIsWriteAllowed(identity: UsageTurnIdentity): boolean {
+  // A temporary side chat records no usage.
+  if (isEphemeralConversationKey(identity.conversationKey)) return false;
   if (areConversationWritesFrozen(identity.conversationKey)) return false;
   if (identity.conversationGeneration === undefined) return true;
   return isConversationWriteGenerationCurrent(
@@ -172,11 +171,11 @@ export function createTurnUsageRecorder(
       // superseded conversation must not accumulate usage either.
       if (!isWriteAllowed(identity)) return;
       const sample: UsageTurnTotals = {
-        promptTokens: normalizeTokenCount(usage?.promptTokens),
-        completionTokens: normalizeTokenCount(usage?.completionTokens),
-        totalTokens: normalizeTokenCount(usage?.totalTokens),
-        cacheReadTokens: normalizeTokenCount(usage?.cacheReadTokens),
-        cacheWriteTokens: normalizeTokenCount(usage?.cacheWriteTokens),
+        promptTokens: positiveIntOrZero(usage?.promptTokens),
+        completionTokens: positiveIntOrZero(usage?.completionTokens),
+        totalTokens: positiveIntOrZero(usage?.totalTokens),
+        cacheReadTokens: positiveIntOrZero(usage?.cacheReadTokens),
+        cacheWriteTokens: positiveIntOrZero(usage?.cacheWriteTokens),
       };
       if (
         !sample.promptTokens &&

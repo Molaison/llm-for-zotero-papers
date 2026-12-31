@@ -35,6 +35,12 @@ let openPromise: Promise<LibraryTextIndexDb | null> | null = null;
 let deletingFiles = false;
 /** Set when Zotero quits: a late search or job must not open a new handle. */
 let quitting = false;
+/**
+ * True from a stop until the next start. Work that was already running when
+ * the index stopped (the startup scan, a search) must not open it again:
+ * nobody would close that handle, and Zotero's exit waits for every one.
+ */
+let stopped = false;
 
 const SCHEMA_SQL = [
   `CREATE TABLE IF NOT EXISTS index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
@@ -73,6 +79,16 @@ const SCHEMA_SQL = [
      PRIMARY KEY (term, attachment_id)
    )`,
   `CREATE INDEX IF NOT EXISTS postings_attachment_idx ON postings (attachment_id)`,
+  // The tokenizer version each document's postings were written with. A
+  // document without a row predates the table (tokenizer version 1). The row
+  // copies the document's indexed_at: an older build that re-indexes the
+  // document moves indexed_at and leaves the row behind, which marks the
+  // postings as unknown again.
+  `CREATE TABLE IF NOT EXISTS document_tokenizer (
+     attachment_id INTEGER PRIMARY KEY,
+     tokenizer_version INTEGER NOT NULL,
+     indexed_at INTEGER NOT NULL
+   )`,
   `CREATE TABLE IF NOT EXISTS queue (
      attachment_id INTEGER PRIMARY KEY,
      library_id INTEGER NOT NULL,
@@ -83,20 +99,15 @@ const SCHEMA_SQL = [
      next_attempt_at INTEGER NOT NULL DEFAULT 0,
      last_error TEXT
    )`,
-  `CREATE TABLE IF NOT EXISTS vector_documents (
-     attachment_id INTEGER NOT NULL,
-     namespace TEXT NOT NULL,
-     dims INTEGER NOT NULL,
-     chunk_count INTEGER NOT NULL,
-     path TEXT NOT NULL,
-     source_fingerprint TEXT NOT NULL,
-     indexed_at INTEGER NOT NULL,
-     PRIMARY KEY (attachment_id, namespace)
-   )`,
+  `CREATE INDEX IF NOT EXISTS queue_dequeue_idx ON queue (attempts, priority DESC, enqueued_at ASC, next_attempt_at)`,
+  `CREATE INDEX IF NOT EXISTS queue_library_idx ON queue (library_id, attempts)`,
 ];
 const TABLES = [
   "postings",
+  "document_tokenizer",
   "chunks",
+  // No longer created; listed so a schema rebuild drops it from an index
+  // made while the vector stage existed.
   "vector_documents",
   "queue",
   "documents",
@@ -132,6 +143,10 @@ export async function ensureLibraryTextIndexSchema(
     for (const table of TABLES) await q(`DROP TABLE IF EXISTS ${table}`);
   }
   for (const sql of SCHEMA_SQL) await q(sql);
+  // Only a new or rebuilt index gets the stamp. Rewriting an unchanged one
+  // would modify the file at every Zotero start (#576); the CREATE ... IF NOT
+  // EXISTS statements above write nothing when the schema is already there.
+  if (recorded === LIBRARY_TEXT_INDEX_SCHEMA_VERSION) return;
   await q(
     `INSERT OR REPLACE INTO index_meta (key, value) VALUES ('schema_version', ?)`,
     [String(LIBRARY_TEXT_INDEX_SCHEMA_VERSION)],
@@ -149,7 +164,7 @@ export function setLibraryTextIndexDbForTests(
 export async function openLibraryTextIndexDb(): Promise<LibraryTextIndexDb | null> {
   // A connection opened mid-delete would keep writing to an unlinked file,
   // and SQLite's shared cache would make the next open of the path read-only.
-  if (deletingFiles || quitting) return null;
+  if (deletingFiles || quitting || stopped) return null;
   if (testOverride) {
     await ensureLibraryTextIndexSchema(testOverride);
     return testOverride;
@@ -207,8 +222,9 @@ export function refuseLibraryTextIndexOpensForQuit(): void {
   quitting = true;
 }
 
-export function resetLibraryTextIndexQuitForTests(): void {
-  quitting = false;
+/** Called first thing by a stop (true) and by a start (false); the last call wins. */
+export function setLibraryTextIndexStopped(value: boolean): void {
+  stopped = value;
 }
 
 export async function closeLibraryTextIndexDb(): Promise<void> {
@@ -238,14 +254,15 @@ export async function closeLibraryTextIndexDb(): Promise<void> {
 }
 
 /**
- * The error a query on a permanently closed connection throws (Zotero's
- * "Database permanently closed; not re-opening"). Late work that races a
+ * The error a query on a closed connection throws: Zotero's "Database
+ * permanently closed; not re-opening", or Firefox's "Connection is not open"
+ * when the close lands while the query is already on its way. Late work that races a
  * stop or a Clear hits it; callers treat it as "the index went away", not as
  * a failure worth a warning.
  */
 export function isLibraryTextIndexClosedError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error ?? "");
-  return /permanently closed/i.test(message);
+  return /permanently closed|connection is not open/i.test(message);
 }
 
 type FileRemover = {

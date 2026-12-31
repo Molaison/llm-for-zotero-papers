@@ -1,41 +1,108 @@
+import {syncPaperEffort} from "./papers/reader";
+import {restoreRetryFocus} from "./answerMoreMenu";
+import { createPaperHistoryActions } from "./papers/historyActions";
 import { PAPERS_ANNOTATION_IMAGES } from "../../services/pdf/annotationBudget";
 import { createAnnotationReplyController } from "./setupHandlers/controllers/annotationReplyController";
+import { syncSegmentedChatModeTabs } from "./segmentedChatModeTabs";
+import { finishPendingRuntimeSessionResets } from "./runtimeSessionReset";
 import { appLogger } from "../../core/logging";
-import { copyNoteEditingSelectedTextContext } from "./noteEditing/selectionController";
 import {
+  bindTaskProgressToggle,
+  closeTaskPaperCard,
   disposeTaskProgressPanel,
+  isTaskPaperCardOpen,
   syncTaskProgressPanel,
 } from "./taskProgress/panel";
 import {
   TASK_PROGRESS_OPEN_PASSAGE_EVENT,
   TASK_PROGRESS_REMOVE_PAPER_EVENT,
+  TASK_PROGRESS_RESTORE_PAPER_EVENT,
 } from "./taskProgress/view";
+import {
+  TASK_PROGRESS_OFFER_EVENT,
+  TASK_PROGRESS_OPEN_SOURCE_EVENT,
+  TASK_PROGRESS_SHOW_IN_ANSWER_EVENT,
+  type TaskProgressOfferDetail,
+  type TaskProgressOpenSourceDetail,
+  type TaskProgressShowInAnswerDetail,
+} from "./taskProgress/outsideView";
 import type { TaskPaperPassageTarget } from "./taskProgress/passageSource";
-import { navigateToTaskPaperPassage } from "./assistantCitationLinks";
+import {
+  noteRemovedTaskPaper,
+  restoreRemovedTaskPaper,
+} from "./taskProgress/scopeRemovals";
+import {
+  findCitationChipForItem,
+  navigateToTaskPaperPassage,
+} from "./assistantCitationLinks";
+import { openWebSourceLink } from "./webSourcesSidePanel";
+import {
+  clearAnswerQuoteHighlights,
+  findAnswerRoots,
+  highlightAnswerQuote,
+  highlightAnswerQuoteCard,
+  highlightQuotedAnswerText,
+  highlightSentenceBeforeMark,
+  SHOW_QUOTED_ANSWER_TEXT_EVENT,
+  type ShowQuotedAnswerTextDetail,
+  sentenceClosingMarks,
+  pulseAnswerQuote,
+} from "./answerQuoteHighlight";
 import { resolveTaskPaperScopeItemIds } from "../../agent/context/taskPaperScopeListing";
 import { libraryIndexService } from "../../services/libraryIndexService";
-import { createNoteConversationItem } from "../../services/notes/conversationItem";
 /* eslint-disable @typescript-eslint/no-require-imports */
-import { createElement } from "../../utils/domHelpers";
+import { createElement, isOnScreen } from "../../utils/domHelpers";
 import { t } from "../../utils/i18n";
-import { observeHistoryActivity } from "./historyActivity";
+import { CLAUDE_FAST_MODE_TIER } from "../../claudeCode/constants";
+import { effortGaugeLevel } from "./effortGauge";
+import {
+  describeClaudeFastModeUnavailable,
+  getClaudeFastModeReport,
+  onClaudeFastModeReport,
+} from "../../claudeCode/fastModeStatus";
+import {
+  bindHistoryOriginCard,
+  observeHistoryActivity,
+} from "./historyActivity";
+import { isLivePanelBody } from "./panelLiveness";
 import { revealLocalPath } from "../../utils/revealLocalPath";
-import { getAllSkills } from "../../agent/skills";
-import type { AgentSkill } from "../../agent/skills/skillLoader";
-import type { RuntimeModelEntry } from "../../utils/modelProviders";
+import { isReaderApiEntry } from "../../agent/reader/readerChoiceFromSelection";
 import type { ConversationSystem } from "../../shared/types";
 import {
-  getLastUsedModelEntryId,
+  isConversationSystem,
+  isRuntimeConversationSystem as isRuntimeSystem,
+  mapRuntimeConversationSystems,
+  RUNTIME_CONVERSATION_SYSTEM_DESCRIPTORS,
+  RUNTIME_CONVERSATION_SYSTEMS,
+  usesExternalTurnHost,
+} from "../../core/conversations/conversationSystems";
+import {
+  isRuntimeConversationSystemEnabled,
+  isRuntimeListed,
+} from "../../shared/conversationSystemPrefs";
+import {
+  explainMissingModels,
   getModelEntryById,
   getModelProviderGroups,
   resolveConfiguredModelCapabilities,
+  getRecentModelEntryIds,
+  groupModelChoices,
+  noteRecentModelEntry,
+  refreshConfiguredProviderModelCatalogs,
+  type RuntimeModelEntry,
 } from "../../utils/modelProviders";
+import {
+  bindSurfaceChoices,
+  demoteConversationSystemOnEverySurface,
+} from "./surfaceChoices";
 import {
   buildQueuedFollowUpThreadKey,
   enqueueQueuedFollowUp,
   getQueuedFollowUps,
   registerQueuedFollowUpBody,
   removeQueuedFollowUp,
+  steerQueuedFollowUp,
+  type QueuedFollowUpInput,
   restoreQueuedFollowUp,
   scheduleQueuedFollowUpDrainForThread,
   SCHEDULE_QUEUED_FOLLOW_UP_DRAIN_PROPERTY,
@@ -44,32 +111,38 @@ import {
   shiftQueuedFollowUp,
   unregisterQueuedFollowUpBody,
 } from "./queuedFollowUps";
+import { canSteerTurn } from "../../agent/steering/turnSteering";
 import {
   buildDefaultUpstreamGlobalConversationKey,
   config,
-  MAX_FULL_TEXT_PAPER_CONTEXTS,
   MAX_SELECTED_IMAGES,
-  MAX_SELECTED_PAPER_CONTEXTS,
-  PERSISTED_HISTORY_LIMIT,
   formatFigureCountLabel,
   formatFileCountLabel,
   GLOBAL_CONVERSATION_KEY_BASE,
-  GLOBAL_HISTORY_LIMIT,
   isUpstreamGlobalConversationKey,
   PREFERENCES_PANE_ID,
 } from "./constants";
 import { bindChatScrollLifecycle } from "./chatScrollLifecycle";
+import { getChatCoveredTop } from "./chatScrollGeometry";
+import {
+  isChatViewportVisible,
+  navigateChatToMessage,
+} from "./chatScrollSnapshots";
+import {
+  flushPendingChatRender,
+  getPendingChatRender,
+} from "./progressiveChatRender";
 import { bindChatLatestButton } from "./chatLatestButton";
+import { bindFloatingComposer } from "./chatFloatingComposer";
+import { bindShortcutRow } from "./shortcutRow";
+import { showRequestRunning } from "./panelRequestUI";
 import {
   createConversationTurnNavigator,
   disposeConversationTurnNavigator,
   SIDEBAR_TURN_NAVIGATOR_MIN_WIDTH_PX,
   STANDALONE_TURN_NAVIGATOR_MIN_WIDTH_PX,
 } from "./conversationTurnNavigator";
-import {
-  clearManualTextareaHeight,
-  resizeTextareaToContent,
-} from "./textareaSizing";
+import { resizeTextareaToContent } from "./textareaSizing";
 import {
   noteQuoteValidationUserActivity,
   QUOTE_PROVENANCE_REVALIDATION_REQUEST_EVENT,
@@ -78,6 +151,8 @@ import { createContextIcon } from "./contextIcons";
 import {
   selectedReasoningCache,
   selectedReasoningProviderCache,
+  reasoningCacheKey,
+  clearSelectedReasoningForSurface,
   selectedRuntimeModeCache,
   selectedImageCache,
   selectedFileAttachmentCache,
@@ -100,114 +175,74 @@ import {
   getAbortController,
   isRequestPending,
   isRequestOwner,
-  responseMenuTarget,
+  getResponseMenuTarget,
   setResponseMenuTarget,
-  promptMenuTarget,
+  getPromptMenuTarget,
   setPromptMenuTarget,
+  releaseMenuTargets,
   chatHistory,
   loadedConversationKeys,
   webChatIsolatedConversationKeys,
   markWebChatConversationForceNewChat,
   clearWebChatConversationForceNewChat,
   consumeWebChatConversationForceNewChat,
-  currentRequestId,
-  activeConversationModeByLibrary,
-  activeGlobalConversationByLibrary,
-  activePaperConversationByPaper,
   draftInputCache,
   webChatDraftInputCache,
   activeContextPanels,
   unregisterContextPanel,
   activeContextPanelRawItems,
   activeContextPanelStateSync,
-  inlineEditTarget,
-  setInlineEditTarget,
-  inlineEditCleanup,
-  setInlineEditCleanup,
-  setInlineEditInputSection,
-  setInlineEditSavedDraft,
   addAutoLockedGlobalConversationKey,
   removeAutoLockedGlobalConversationKey,
   isAutoLockedGlobalConversation,
-  getConversationWriteGeneration,
 } from "./state";
-import { pdfTextCache } from "../../services/paperContent/contextCache";
+import { paperTextStore } from "../../services/paperContent/paperTextStore";
 import {
   setStatus,
-  clearInactivePaperContextHint,
   buildQuestionWithSelectedTextContexts,
   buildModelPromptWithFileContext,
   resolvePromptText,
   getAttachmentTypeLabel,
 } from "./textUtils";
 import { sanitizeText } from "../../utils/textSanitization";
-import {
-  createCprPaperHistoryController,
-  shouldOfferCprPaperHistory,
-  type CprPaperHistoryRequest,
-} from "./cprPaperHistoryDialog";
-import {
-  createCprLocalHistoryRecoveryController,
-  shouldOfferCprLocalHistoryRecovery,
-} from "./cprLocalHistoryRecovery";
-import { hasConversationRestorePoint } from "../../utils/chatStore";
 import { normalizeSelectedTextSource } from "../../services/context/normalizers";
 import { resolveSelectedTextAnchors } from "./selectedTextAnchors";
-import {
-  formatActionLabel,
-  resolveActionCompletionStatusText,
-} from "./actionStatusText";
-import {
-  normalizeAttachmentContentHash,
-  normalizeSelectedTextPaperContexts,
-} from "../../services/context/normalizers";
-import {
-  positionMenuBelowButton,
-  positionMenuAtPointer,
-} from "./menuPositioning";
+import { positionMenuAtPointer } from "./menuPositioning";
 import {
   getAvailableModelEntries,
   getStringPref,
-  getAgentModeEnabled,
+  getAgentModeEnabled, getLastUsedRuntimeMode,
   getClaudeCodeModeEnabled,
-  getSelectedModelEntry,
   applyPanelFontScale,
   getAdvancedModelParamsForEntry,
-  setSelectedModelEntry,
-  getLastUsedReasoningLevel,
-  getLastUsedReasoningLevelForProvider,
-  getLastUsedRuntimeMode,
-  setLastUsedReasoningLevel,
-  setLastUsedReasoningLevelForProvider,
-  setLastUsedRuntimeMode,
-  setLastUsedUpstreamConversationMode,
-  setLastUsedUpstreamGlobalConversationKey,
-  getLastUsedPaperConversationKey,
-  removeLastUsedPaperConversationKey,
   getLockedGlobalConversationKey,
   setLockedGlobalConversationKey,
-  buildPaperStateKey,
 } from "./prefHelpers";
-import { refreshConfiguredProviderModelCatalogs } from "../../utils/modelProviders";
+import {
+  isTornSurface,
+  recall,
+  recallActive,
+  remember,
+  rememberMode,
+  type SelectionSurface,
+} from "./conversationSelection";
 import {
   refreshModelCapabilityRegistry,
   subscribeModelCapabilities,
-  getModelCapabilities,
 } from "../../modelCapabilities";
 import type { ModelProfileOverride } from "../../modelCapabilities";
 import {
   sendQuestion,
+  runAutoCompactCommandInChat,
   refreshChat,
-  replaceCurrentPaperChat,
-  restoreCurrentPaperChat,
   syncUserContextAlignmentWidths,
   getConversationKey,
+  shouldMoveToOwnWebChatSession,
   ensureConversationLoaded,
   persistChatScrollSnapshot,
   requestChatScrollFollowBottom,
   disposeChatRendering,
   withScrollGuard,
-  copyTextToClipboard,
   refreshConversationPanels,
   beginPanelRequest,
   finishPanelRequest,
@@ -216,18 +251,23 @@ import {
   getReasoningOptions,
   getSelectedReasoningForItem,
   retryLatestAssistantResponse,
-  resetSessionTokens,
   editLatestUserMessageAndRetry,
   editUserTurnAndRetry,
   findLatestRetryPair,
+  registerContextPanelModelSync,
   type EditLatestTurnMarker,
+  loadEarlierConversationMessages,
+  loadWholeConversationHistory,
 } from "./chat";
+import { getChatPanelExtensions } from "./chatPanelExtensions";
 import { scheduleConversationQuoteRevalidation } from "./quoteValidation/scheduling";
 import {
   getWorkflowTestSendInterceptor,
   notifyWorkflowTestSendSettled,
 } from "./workflowTestHooks";
+import { isEphemeralConversationKey } from "../../shared/conversationKeySpace";
 import {
+  bindSidePanelHost,
   bindStandalonePanelHost,
   bindTestPanelHost,
   canCommitPanelConversation,
@@ -236,26 +276,51 @@ import {
   getPanelHostBinding,
   isPanelHostCompatibleWithPaper,
   isPanelOperationLeaseCurrent,
+  renderPanelOwnershipBlocked,
   requireCurrentPanelOwnership,
+  isSidePanelBody,
+  resolveSelectionSurfaceForBody,
   shouldOwnershipFenceSwallowEvent,
 } from "./panelHostOwnership";
+import { clearCompletedPanelLifecycleSignature } from "./panelLifecycleSignature";
+import { runInPlacePaperSwitch } from "./inPlacePaperSwitch";
+import {
+  publishPanelHandle,
+  unpublishPanelHandle,
+  type PanelHandle,
+} from "./panelHandle";
+import {
+  resolveStandaloneConversationSwitch,
+  type StandaloneConversationSwitchDecision,
+} from "./standaloneConversationSwitch";
+import {
+  buildSeededConversationHandover,
+  buildSeededConversationMessages,
+  normalizeSeededTurns,
+  seededConversationNeedsHandover,
+  seedConversationRefusal,
+} from "./seededConversation";
+import { createChatInputLock } from "./chatInputLock";
+import {
+  addComposerContextHandoff,
+  type ComposerContextHandoff,
+  readComposerContextHandoff,
+} from "./contexts/composerContextHandoff";
+import {
+  askSideQuestionFromSlashItem,
+  openSideChatFromSlashItem,
+  isSideQuestionAvailable,
+  parseSideQuestionCommand,
+} from "./sideChatSlashItem";
 import {
   getActiveContextAttachmentFromTabs,
   addSelectedTextContext,
-  appendSelectedTextContextForItem,
   applySelectedTextPreview,
-  formatSelectedTextContextPageLabel,
   getSelectedTextContextEntries,
-  getSelectedTextContexts,
-  getSelectedTextExpandedIndex,
-  isNoteContextExpanded,
-  refreshNoteChipPreview,
-  refreshActiveNoteChipPreview,
   resolveContextSourceItem,
   resolveContextSourceItemAsync,
-  setNoteContextExpanded,
   setSelectedTextContextEntries,
-  setSelectedTextExpandedIndex,
+  updateSelectedTextContextQueryForItem,
 } from "./contextResolution";
 import {
   isTextLikeAttachmentSourceMode,
@@ -267,13 +332,10 @@ import {
   isChatOnlyProfile,
   resolveRuntimeModeForConversation,
 } from "./modeBehavior";
-import {
-  resolveSlashActionChatMode,
-  shouldRenderDynamicSlashMenu,
-  shouldRenderSkillSlashMenu,
-} from "./slashMenuBehavior";
+import { shouldRenderDynamicSlashMenu } from "./slashMenuBehavior";
 import { FULL_PDF_UNSUPPORTED_MESSAGE } from "./pdfSupportMessages";
 import { buildPaperKey } from "../../services/paperContent/pdfContext";
+import { ownerScopedPaperKey } from "../../shared/paperKey";
 import { isSupportedContextAttachment } from "../../services/paperContent/contextAttachmentSupport";
 import { getContextSourceModeCssClassName } from "../../services/paperContent/contextSourceModes";
 import {
@@ -312,27 +374,32 @@ import {
   clearSelectedTextState as clearSelectedTextState_,
   retainPinnedTextState as retainPinnedTextState_,
 } from "./contexts/textContextState";
+import { composeContextStore } from "./contexts/composeContextStore";
+import {
+  buildAttachedConversationRef,
+  formatAttachedConversationLabel,
+  isPastConversationEntry,
+  listPastConversationEntries,
+  listPastConversationPage,
+  searchPastConversationEntries,
+} from "./pastConversationSource";
+import { createHistorySearchPopupController } from "./setupHandlers/controllers/historySearchPopupController";
+import {
+  MAX_ATTACHED_CONVERSATIONS,
+  normalizeAttachedConversationRefs,
+} from "../../services/context/normalizers";
 import { optimizeImageDataUrl } from "./screenshot";
-import { readNoteSnapshot } from "../../services/notes/noteSnapshot";
 import {
   persistAttachmentBlob,
-  extractManagedBlobHash,
   isManagedBlobPath,
   removeAttachmentFile,
 } from "../../services/attachmentStorage";
 import { conversationRepository } from "../../core/conversations/repository";
-import { pendingDeletionStore } from "../../core/conversations/pendingDeletionStore";
-import {
-  touchPaperConversationTitle,
-  touchGlobalConversationTitle,
-} from "../../utils/chatStore";
 import {
   ATTACHMENT_GC_MIN_AGE_MS,
   collectAndDeleteUnreferencedBlobs,
-  replaceOwnerAttachmentRefs,
 } from "../../utils/attachmentRefStore";
 import type {
-  Message,
   ChatRuntimeMode,
   ReasoningLevelSelection,
   ReasoningOption,
@@ -341,74 +408,34 @@ import type {
   OtherContextRef,
   CollectionContextRef,
   TagContextRef,
+  AttachedConversationRef,
   PaperContextSendMode,
   PaperContentSourceMode,
   ResolvedContextSource,
-  SelectedTextContext,
 } from "./types";
 import type { ReasoningLevel as LLMReasoningLevel } from "../../utils/llmClient";
-import {
-  isReasoningLevelActive,
-  loadCprPaperHistory,
-} from "../../utils/llmClient";
-import { resolveCprPaperSessionId } from "../../utils/cprPapers";
 import type { ReasoningConfig as LLMReasoningConfig } from "../../utils/llmClient";
 import {
-  browseAllItemCandidates,
-  searchAllItemCandidates,
-  searchCollectionCandidates,
-  ZOTERO_NOTE_CONTENT_TYPE,
-  normalizePaperSearchText,
   parsePaperSearchSlashToken,
   parseSkillSearchDollarToken,
-  parseAtSearchToken,
-  type PaperBrowseCollectionCandidate,
-  type PaperSearchAttachmentCandidate,
-  type PaperSearchGroupCandidate,
   type PaperSearchSlashToken,
 } from "./paperSearch";
-import {
-  resolvePaperScopedDefaultInput,
-  type PaperScopedActionCollectionCandidate,
-  type PaperScopedActionProfile,
-} from "./paperScopeCommand";
 import { getAgentApi, initAgentSubsystem } from "../../agent/index";
-import type { ActionRequestContext } from "../../agent/actions";
-import { renderPendingActionCard } from "./agentTrace/render";
-import type {
-  AgentPendingAction,
-  AgentConfirmationResolution,
-} from "../../agent/types";
 import {
-  resolveConversationKeyForNoteFocus,
-  createGlobalPortalItem,
-  createPaperPortalItem,
-  resolveActiveNoteSession,
   resolveConversationSystemForItem,
   resolveDisplayConversationKind,
   resolveConversationBaseItem,
   resolvePaperChatSourceItem,
   resolveInitialPanelItemState,
+  isPaperlessSelection,
   resolvePreferredConversationSystem,
-  resolveNoteFocusSystemSwitch,
   resolveShortcutMode,
 } from "./portalScope";
 import { isGlobalPortalItem } from "../../services/context/portalItems";
 import { resolveActiveLibraryID } from "../../utils/zoteroLibraryScope";
+import type { RuntimeConversationSystem } from "../../core/conversations/conversationSystems";
+import { resolveSidebarChatModeToggleState } from "./sidebarChatModeToggle";
 import {
-  RUNTIME_CONVERSATION_SYSTEMS,
-  resolveRuntimeSystemToggleTarget,
-  syncRuntimeSystemControls,
-  type RuntimeConversationSystem,
-  type RuntimeSystemControls,
-} from "./runtimeSystemControls";
-import {
-  resolveSidebarChatModeToggleState,
-  type SidebarChatModeTab,
-} from "./sidebarChatModeToggle";
-import { conversationScopeLabel } from "./standaloneTabLabel";
-import {
-  playSidebarModeChangeFade,
   removeSidebarModeSwitchDot,
   showSidebarModeSwitchDot,
   syncSidebarModeSwitch,
@@ -427,13 +454,44 @@ import {
 import { createWebChatFeature } from "./setupHandlers/features/webChat";
 import {
   MODEL_MENU_OPEN_CLASS,
-  REASONING_MENU_OPEN_CLASS,
   RETRY_MODEL_MENU_OPEN_CLASS,
   SLASH_MENU_OPEN_CLASS,
   isFloatingMenuOpen,
   positionFloatingMenu,
   setFloatingMenuOpen,
 } from "./setupHandlers/controllers/menuController";
+import { positionModelPicker } from "./setupHandlers/controllers/modelPickerSurface";
+import {
+  pickerProviders,
+  renderModelPicker,
+} from "./setupHandlers/controllers/modelPickerCard";
+import { shortModelName } from "../modelDisplayName";
+import {
+  effortLabel,
+  isEffortAuto,
+  sameEffortValue,
+  type EffortChoice,
+  type EffortControl,
+} from "./setupHandlers/controllers/modelEffortSlider";
+import {
+  createReaderMenuController,
+  describeReaderSelection,
+  formatReaderTooltipLine,
+  type ReaderLevelChoices,
+} from "./setupHandlers/controllers/readerMenuController";
+import {
+  AUTO_READER_LEVEL,
+  readerRuntimeKeyForSystem,
+  sortReaderLevels,
+  type ReaderRuntimeKey,
+  type ReaderSelection,
+} from "../../shared/readerSelection";
+import { readerLevelChoices } from "../../utils/utilityLLM";
+import {
+  MENUS_CLOSED_BY_MODEL_MENU,
+  MENUS_CLOSED_BY_RETRY_MODEL_MENU,
+  createMenuRegistry,
+} from "./setupHandlers/controllers/menuRegistry";
 import { createActionLayoutController } from "./setupHandlers/controllers/actionLayoutController";
 import {
   getReasoningLevelDisplayLabel,
@@ -441,24 +499,7 @@ import {
   isScreenshotUnsupportedModel,
   getModelPdfSupport,
 } from "./setupHandlers/controllers/modelReasoningController";
-import {
-  type ConversationHistoryEntry,
-  type HistorySwitchTarget,
-  formatGlobalHistoryTimestamp,
-  formatHistoryRowDisplayTitle,
-  groupHistoryEntriesByDay,
-  normalizeConversationTitleSeed,
-  normalizeHistoryTitle,
-} from "./setupHandlers/controllers/conversationHistoryController";
-import {
-  appendHistorySearchHighlightedText,
-  buildHistorySearchResults,
-  createHistorySearchDocument,
-  normalizeHistorySearchQuery,
-  tokenizeHistorySearchQuery,
-  type HistorySearchDocument,
-  type HistorySearchResult,
-} from "./setupHandlers/controllers/historySearchController";
+import { createHistorySearchDocument } from "./setupHandlers/controllers/historySearchController";
 import {
   createWebChatModeController,
   type LeaveWebChatModeOptions,
@@ -470,7 +511,6 @@ import {
   hasPaperChipSourceMenuOption,
   isPaperContextReaderFocusableSourceMode,
   normalizePaperContextEntries,
-  resolvePaperContextDisplayMetadata,
   resolvePaperContextForcedSendMode,
 } from "./setupHandlers/controllers/composeContextController";
 import { getPaperContextCollapseState } from "./setupHandlers/controllers/paperContextCollapseController";
@@ -487,10 +527,6 @@ import {
   prunePinnedImageKeys,
   removePinnedFile,
   removePinnedImage,
-  removePinnedSelectedText,
-  togglePinnedFile,
-  togglePinnedImage,
-  togglePinnedSelectedText,
 } from "./setupHandlers/controllers/pinnedContextController";
 import {
   createFileIntakeController,
@@ -504,25 +540,48 @@ import {
   type SendFlowOptions,
 } from "./setupHandlers/controllers/sendFlowController";
 import { cancelVisiblePendingConfirmationCards } from "./setupHandlers/controllers/cancelPendingConfirmationController";
-import { buildInlineEditRetryContextSnapshot } from "./setupHandlers/controllers/inlineEditRetryController";
+import {
+  buildInlineEditRetryContextSnapshot,
+  resolveInlineEditSubmitText,
+} from "./setupHandlers/controllers/inlineEditRetryController";
+import {
+  endInlineEdit,
+  getInlineEditTarget,
+  releaseInlineEdit,
+} from "./inlineEditState";
 import { attachAssistantSelectionPopup } from "./setupHandlers/controllers/assistantSelectionPopupController";
 import { attachMenuActionController } from "./setupHandlers/controllers/menuActionController";
 import { createPdfPaperAttachmentResolver } from "./setupHandlers/controllers/pdfPaperAttachmentResolver";
 import { createLocalPdfResourceResolver } from "./setupHandlers/controllers/localPdfResourceResolver";
 import { isZoteroPdfAttachmentCandidate } from "./setupHandlers/controllers/pdfAttachmentPolicy";
 import { resolvePdfModeModelInputs } from "./setupHandlers/controllers/pdfPaperModelInputController";
-import { attachFooterPermissionControl } from "./footerPermissionControl";
+import {
+  FOOTER_PERMISSION_MENU_OPEN_CLASS,
+  attachFooterPermissionControl,
+} from "./footerPermissionControl";
+import { resolveRuntimeBadgeState } from "./runtimeBadge";
 import { attachFooterQuotaControl } from "./footerQuotaControl";
+import { preparingStatus, readingStatus } from "./footerStatus";
 import { readFooterQuota } from "./footerQuotaReader";
 import { resolveQuotaTarget } from "../../providers/quota";
 import { createWebChatHistoryController } from "./setupHandlers/controllers/webChatHistoryController";
 import {
   createHistoryLifecycleController,
   disposePendingDeletionSubscriptionForBody,
+  disposeConversationCatalogSubscriptionForBody,
+  type RuntimeHistoryTarget,
 } from "./setupHandlers/controllers/historyLifecycleController";
+import { resolveUnifiedHistorySystems } from "./unifiedHistorySource";
 import { attachComposePreviewInteractionController } from "./setupHandlers/controllers/composePreviewInteractionController";
+import {
+  canRemoveOpenNotePaper,
+  isOpenNotePaperRemoved,
+  removeOpenNotePaper,
+} from "./noteEditing/openNoteContext";
 import { attachFontScaleShortcutController } from "./setupHandlers/controllers/fontScaleShortcutController";
-import { updateHeaderSpacing } from "./setupHandlers/controllers/headerSpacing";
+import { attachComposerTextSizeController } from "./setupHandlers/controllers/composerTextSizeController";
+import { attachHeaderMoreMenuController } from "./setupHandlers/controllers/headerMoreMenuController";
+import { updateHeaderFit } from "./setupHandlers/controllers/headerSpacing";
 import { attachComposeCaptureController } from "./setupHandlers/controllers/composeCaptureController";
 import { attachFloatingMenuInteractionController } from "./setupHandlers/controllers/floatingMenuInteractionController";
 import { createPaperPickerController } from "./setupHandlers/controllers/paperPickerController";
@@ -547,92 +606,55 @@ import {
 import { clearAllAgentToolCaches } from "../../agent/tools";
 import { clearAgentConversationState } from "./agentConversationCleanup";
 import { renderShortcuts } from "./shortcuts";
-import { loadConversationHistoryScope } from "./historyLoader";
+
 import {
   buildClaudeScope,
   getClaudeRuntimeModelEntries as getFallbackClaudeRuntimeModelEntries,
   invalidateAllClaudeHotRuntimes,
   listClaudeEfforts,
   listClaudeModels,
-  rememberClaudeConversationSelection,
-  resolveRememberedClaudeConversationKey,
   refreshClaudeSlashCommands,
-  touchClaudeConversation,
 } from "../../claudeCode/runtime";
 import {
   getClaudeBridgeUrl,
-  getClaudeReasoningModePref,
-  getClaudeRuntimeModelPref,
   getClaudeSettingSourcesCsvByPref,
-  getConversationSystemPref,
-  getLastUsedClaudeGlobalConversationKey,
-  setClaudeCodeModeEnabled,
-  setConversationSystemPref,
-  getLastUsedClaudePaperConversationKey,
-  removeLastUsedClaudeGlobalConversationKey,
-  removeLastUsedClaudePaperConversationKey,
-  setClaudeReasoningModePref,
-  setClaudeRuntimeModelPref,
-  setLastUsedClaudeConversationMode,
 } from "../../claudeCode/prefs";
 import {
   buildClaudeRuntimeModelEntries,
   type ClaudeModelCatalogEntry,
   type ClaudeModelCatalogRequestContext,
 } from "../../claudeCode/modelCatalog";
-import {
-  getCodexReasoningModePref,
-  getCodexRuntimeModelPref,
-  getLastUsedCodexConversationMode,
-  getLastUsedCodexGlobalConversationKey,
-  getLastUsedCodexPaperConversationKey,
-  isCodexAppServerModeEnabled,
-  removeLastUsedCodexGlobalConversationKey,
-  removeLastUsedCodexPaperConversationKey,
-  setLastUsedCodexGlobalConversationKey,
-  setLastUsedCodexConversationMode,
-  setCodexReasoningModePref,
-  setCodexRuntimeModelPref,
-} from "../../codexAppServer/prefs";
+import { isCodexAppServerModeEnabled } from "../../codexAppServer/prefs";
 import { getConfiguredCodexAppServerBinaryPath } from "../../codexAppServer/binaryPath";
 import { buildCodexAppServerReasoningConfig } from "../../codexAppServer/reasoning";
 import {
   buildCodexRuntimeModelEntries,
+  formatCodexAppServerReasoningLabel,
   getCodexAppServerReasoningChoices,
+  getCodexServiceTierChoices,
   loadCodexAppServerModelCatalog,
   resolveCodexAppServerReasoningSelection,
   type CodexAppServerModelCatalogEntry,
 } from "../../codexAppServer/modelCatalog";
 import {
-  activeClaudeConversationModeByLibrary,
-  activeClaudeGlobalConversationByLibrary,
-  activeClaudePaperConversationByPaper,
-  buildClaudeLibraryStateKey,
-  buildClaudePaperStateKey,
-} from "../../claudeCode/state";
-import {
-  activeCodexConversationModeByLibrary,
-  activeCodexGlobalConversationByLibrary,
-  activeCodexPaperConversationByPaper,
-  buildCodexLibraryStateKey,
-  buildCodexPaperStateKey,
-} from "../../codexAppServer/state";
+  CODEX_STANDARD_SERVICE_TIER,
+  resolveCodexServiceTier,
+  type CodexReasoningChoice,
+} from "../../codex/catalogSelection";
+import { loadAntigravityPickerModelCatalog } from "../../antigravity/runtime";
+import type { AntigravityModelCatalog } from "../../antigravity/modelCatalog";
+import { DEFAULT_TEMPERATURE } from "../../utils/llmDefaults";
 import {
   retainClaudeRuntimeForBody,
   releaseClaudeRuntimeForBody,
 } from "../../claudeCode/runtimeRetention";
-import { isClaudePaperPortalItem } from "../../claudeCode/portal";
-import { touchClaudeConversationTitle } from "../../claudeCode/store";
+import { openPluginPreferencesTab } from "../../utils/preferencesStartTab";
+import { installChatShellResizeBehavior } from "./chatShellResize";
 import {
-  createClaudeGlobalPortalItem,
-  createClaudePaperPortalItem,
-} from "../../claudeCode/portal";
-import { touchCodexConversationTitle } from "../../codexAppServer/store";
-import {
-  createCodexGlobalPortalItem,
-  createCodexPaperPortalItem,
-} from "../../codexAppServer/portal";
-import type { CodexReasoningChoice } from "../../codex/catalogSelection";
+  classifySendBoxKey,
+  matchesShortcut,
+  sendKeyLabels,
+} from "../keyboardShortcuts";
 import {
   createCodexDirectModelReasoningController,
   type CodexDirectModelReasoningController,
@@ -661,6 +683,17 @@ export type ContextPreviewRenderMetrics = {
 
 export type SetupHandlersHooks = {
   onConversationHistoryChanged?: () => void;
+  /**
+   * The panel moved to another conversation by itself (its own New chat
+   * button, a deleted chat's fallback). The standalone window adopts it, so
+   * its state and Miscellaneous view follow the chat the panel shows.
+   * Fired only when the key changed; a window-driven switch has already moved
+   * the window to this key, which makes the handler a no-op.
+   */
+  onConversationIdentityChanged?: (
+    item: Zotero.Item,
+    conversationKey: number,
+  ) => void;
   onDefaultContextRendered?: () => void;
   onContextPreviewRendered?: (metrics: ContextPreviewRenderMetrics) => void;
   onWebChatModeChanged?: (isWebChat: boolean) => void;
@@ -678,6 +711,12 @@ export type SetupHandlersHooks = {
   leaveWebChatMode?: () => Promise<boolean>;
   /** Called by standalone to resolve the currently selected model consistently. */
   getCurrentModelName?: () => string | null;
+  /**
+   * Called when the runtime badge menu picks a runtime. The standalone window
+   * owns its runtime and remounts the panel, so it switches itself (with a
+   * fresh draft). Without this hook the panel switches the sidebar runtime.
+   */
+  requestConversationSystem?: (system: ConversationSystem) => void;
 };
 
 const setupHandlersCleanupByBody = new WeakMap<Element, () => void>();
@@ -701,29 +740,56 @@ export function setupHandlers(
     return;
   }
   disposeSetupHandlers(body);
-  const preferredConversationSystem =
-    existingPanelRoot?.dataset?.conversationSystem === "claude_code"
-      ? "claude_code"
-      : existingPanelRoot?.dataset?.conversationSystem === "codex"
-        ? "codex"
-        : existingPanelRoot?.dataset?.conversationSystem === "upstream"
-          ? "upstream"
-          : resolveConversationSystemForItem(initialItem);
+  const existingConversationSystem =
+    existingPanelRoot?.dataset?.conversationSystem;
+  const preferredConversationSystem = isConversationSystem(
+    existingConversationSystem,
+  )
+    ? existingConversationSystem
+    : resolveConversationSystemForItem(initialItem);
   const preferredConversationMode =
     existingPanelRoot?.dataset?.conversationKind === "global"
       ? "global"
       : existingPanelRoot?.dataset?.conversationKind === "paper"
         ? "paper"
         : undefined;
+  // Which surface's remembered selection this panel reads and writes: the
+  // standalone window's own, or the one every sidebar panel shares.
+  const selectionSurface = (): SelectionSurface =>
+    resolveSelectionSurfaceForBody(body);
+  // The window and its side chat: neither takes nor releases the sidebar's
+  // library lock. Only the sidebar (embedded) surface writes prefs.
+  const isStandaloneSelectionSurface = () => selectionSurface() !== "embedded";
+  // The window's temporary side chat (markSidePanelBody): never saved, and
+  // never a Zotero "Add as context" target.
+  const isSidePanel = isSidePanelBody(body);
+  // WebChat drives one browser session that only the sidebar and the
+  // standalone window use: a side chat is never saved, and a torn-off window
+  // never takes the session from the standalone window.
+  const offersWebChatModels = () =>
+    !isSidePanel && !isTornSurface(selectionSurface());
+  // The model and backend this panel's surface has chosen (surfaceChoices.ts):
+  // the sidebar's are the saved prefs; the window's live in memory.
+  const panelChoices = bindSurfaceChoices(selectionSurface);
   const resolvedInitialState = resolveInitialPanelItemState(initialItem, {
     conversationSystem: preferredConversationSystem,
     conversationMode: preferredConversationMode,
+    surface: selectionSurface(),
   });
   const rawPanelItem =
     activeContextPanelRawItems.get(body) || initialItem || null;
   if (__env__ !== "production" && !getPanelHostBinding(body)) {
-    if (existingPanelRoot?.dataset.standalone === "true") {
-      bindStandalonePanelHost(body, rawPanelItem);
+    // A body declares its own surface (a torn window's "torn:<id>"); the
+    // standalone window's is the default.
+    const declaredSurface = selectionSurface();
+    if (isSidePanel) {
+      bindSidePanelHost(body, rawPanelItem);
+    } else if (existingPanelRoot?.dataset.standalone === "true") {
+      bindStandalonePanelHost(
+        body,
+        rawPanelItem,
+        isTornSurface(declaredSurface) ? declaredSurface : "standalone",
+      );
     } else {
       bindTestPanelHost(body, rawPanelItem);
     }
@@ -738,15 +804,6 @@ export function setupHandlers(
   let basePaperItem =
     resolvedInitialState.basePaperItem ||
     resolveConversationBaseItem(rawPanelItem);
-  const buildPaperStateKey = (libraryID: number, paperItemID: number): string =>
-    `${Math.floor(libraryID)}:${Math.floor(paperItemID)}`;
-  const resolveLibraryIdFromItem = (
-    targetItem: Zotero.Item | null | undefined,
-  ): number => {
-    const parsed = Number(targetItem?.libraryID);
-    if (Number.isFinite(parsed) && parsed > 0) return Math.floor(parsed);
-    return resolveActiveLibraryID() || 0;
-  };
 
   const panelRefs = getPanelDomRefs(body);
   const {
@@ -757,19 +814,18 @@ export function setupHandlers(
     modelBtn,
     modelSlot,
     modelMenu,
-    reasoningBtn,
     runtimeModeBtn,
-    reasoningSlot,
-    reasoningMenu,
+    runtimeMenu,
     actionsRow,
     actionsLeft,
-    actionsRight,
     popoutBtn,
     settingsBtn,
     exportBtn,
     remoteHistoryBtn,
     restoreHistoryBtn,
     clearBtn,
+    headerMoreBtn,
+    headerMoreMenu,
     titleStatic,
     historyBar,
     historyNewBtn,
@@ -789,9 +845,6 @@ export function setupHandlers(
     historyUndoText,
     historyUndoBtn,
     topToast,
-    runtimeSystemControls,
-    codexSystemToggleBtn,
-    claudeSystemToggleBtn,
     selectTextBtn,
     screenshotBtn,
     uploadBtn,
@@ -799,8 +852,11 @@ export function setupHandlers(
     slashMenu,
     slashUploadOption,
     slashReferenceOption,
+    slashPastConversationOption,
     slashPdfPageOption,
     slashPdfMultiplePagesOption,
+    slashSideChatOption,
+    slashSideQuestionOption,
     imagePreview,
     contextPreviews,
     selectedContextList,
@@ -842,6 +898,7 @@ export function setupHandlers(
     permissionMenu,
     chatBox,
     panelRoot,
+    textSizeBtn,
   } = panelRefs;
 
   if (!inputBox || !sendBtn) {
@@ -857,6 +914,22 @@ export function setupHandlers(
   const panelLifecycle = new PanelLifecycle();
 
   const isStandalonePanel = panelRoot.dataset.standalone === "true";
+  // The header's Task progress button. The standalone window binds its own
+  // title-bar button to this body, so its hidden header button stays unbound.
+  const taskProgressToggleBtn = body.querySelector(
+    "#llm-task-progress-toggle",
+  ) as HTMLButtonElement | null;
+  const unbindTaskProgressToggle =
+    taskProgressToggleBtn && !isStandalonePanel
+      ? bindTaskProgressToggle(body, taskProgressToggleBtn)
+      : null;
+  // The sidebar's corner handle resizes the chat area. The standalone window
+  // has none: users resize the window itself.
+  const shellResizeWin = body.ownerDocument?.defaultView;
+  const uninstallChatShellResize =
+    !isStandalonePanel && shellResizeWin
+      ? installChatShellResizeBehavior(shellResizeWin, body as HTMLElement)
+      : null;
   const chatShell = body.querySelector(
     "#llm-chat-shell",
   ) as HTMLDivElement | null;
@@ -935,251 +1008,22 @@ export function setupHandlers(
   let renderQueuedFollowUpInputs: () => void = () => {};
   let scheduleQueuedFollowUpDrain: () => void = () => {};
   let isQueuedFollowUpSendAvailable: () => boolean = () => false;
-  let queueFollowUpInput: (text: string) => void = () => {};
+  let steerComposerInput: () => boolean = () => false;
+  let queueFollowUpInput: (
+    text: string,
+    options?: { preserveInputDraft?: boolean },
+  ) => boolean = () => false;
 
   // ---- Remote papers conversation synchronization ------------------------
   // The header button reuses the conversation's own transport settings and its
   // request slot, so fetching remote history can never race a send.
-  let remoteHistoryBusy = false;
-  let localHistoryRecoveryBusy = false;
-  const resolveRemoteHistoryContext = (): {
-    visible: boolean;
-    request: CprPaperHistoryRequest | null;
-  } => {
-    try {
-      const target = item;
-      const profile = target ? getSelectedProfile() : null;
-      const model = (
-        profile?.model ||
-        getSelectedModelInfo().currentModel ||
-        ""
-      ).trim();
-      const paperItemId = target
-        ? (resolveConversationBaseItem(target)?.id ?? null)
-        : null;
-      const paperSessionId = target
-        ? resolveCprPaperSessionId(getConversationKey(target), false)
-        : undefined;
-      const visible =
-        Boolean(target) &&
-        !resolveActiveNoteSession(target) &&
-        getCurrentRuntimeMode() === "chat" &&
-        shouldOfferCprPaperHistory({
-          conversationSystem: getConversationSystem(),
-          paperRegistry: profile?.paperRegistry === true,
-          paperItemId,
-        });
-      return {
-        visible,
-        request:
-          visible && profile?.apiBase
-            ? {
-                itemId: paperItemId as number,
-                apiBase: profile.apiBase,
-                apiKey: profile.apiKey || "",
-                model,
-                ...(paperSessionId ? { paperSessionId } : {}),
-              }
-            : null,
-      };
-    } catch {
-      // Model selection can still be resolving during the first sync.
-      return { visible: false, request: null };
-    }
+  const modelRouteHint = (entry: RuntimeModelEntry) => {
+    if (entry.providerLabel !== "Magpie") return "";
+    return entry.providerProtocol === "responses_api"
+      ? "，Responses API"
+      : "，Chat Completions";
   };
-
-  const isLocalHistoryRecoveryAvailable = (): boolean => {
-    try {
-      return shouldOfferCprLocalHistoryRecovery({
-        conversationSystem: getConversationSystem(),
-        paperItemId: item ? resolveConversationBaseItem(item)?.id : null,
-        isNoteSession: Boolean(item && resolveActiveNoteSession(item)),
-      });
-    } catch {
-      // Initial panel setup can run before its conversation system is resolved.
-      return false;
-    }
-  };
-
-  const syncRemoteHistoryButton = () => {
-    const { visible } = resolveRemoteHistoryContext();
-    const restoreVisible = isLocalHistoryRecoveryAvailable();
-    const activeKey = item ? getConversationKey(item) : null;
-    const busy =
-      remoteHistoryBusy ||
-      localHistoryRecoveryBusy ||
-      (activeKey !== null && isRequestPending(activeKey));
-    let layoutChanged = false;
-    for (const [button, offered] of [
-      [remoteHistoryBtn, visible],
-      [restoreHistoryBtn, restoreVisible],
-    ] as const) {
-      if (!button) continue;
-      const display = offered ? "" : "none";
-      if (button.style.display !== display) {
-        button.style.display = display;
-        layoutChanged = true;
-      }
-      button.disabled = !offered || busy;
-    }
-    if (layoutChanged) {
-      updateHeaderSpacing(
-        headerTop?.querySelector<HTMLElement>(".llm-header-nav-row") ||
-          headerTop,
-      );
-    }
-  };
-
-  const remoteHistoryController = createCprPaperHistoryController({
-    begin: () => {
-      const { request } = resolveRemoteHistoryContext();
-      const targetItem = item;
-      if (!request || !targetItem) return null;
-      const started = beginPanelRequest(
-        body,
-        targetItem,
-        t("Syncing remote conversation…"),
-      );
-      if (!started) return null;
-      const lease = capturePanelOperationLease(body);
-      const targetPaperId = request.itemId;
-      const expectedGeneration = getConversationWriteGeneration(
-        started.conversationKey,
-      );
-      const isCurrent = () => {
-        const current = resolveRemoteHistoryContext().request;
-        return (
-          !started.signal.aborted &&
-          isPanelOperationLeaseCurrent(lease) &&
-          getConversationKey(targetItem) === started.conversationKey &&
-          current?.itemId === targetPaperId &&
-          current.model === request.model &&
-          current.apiBase === request.apiBase &&
-          current.apiKey === request.apiKey &&
-          current.paperSessionId === request.paperSessionId
-        );
-      };
-      return {
-        request,
-        signal: started.signal,
-        isCurrent,
-        applyHistory: (history) =>
-          replaceCurrentPaperChat({
-            body,
-            item: targetItem,
-            conversationKey: started.conversationKey,
-            expectedGeneration,
-            messages: history.messages,
-            isCurrent,
-          }),
-        finish: () =>
-          finishPanelRequest(
-            body,
-            targetItem,
-            started.conversationKey,
-            started.requestId,
-          ),
-      };
-    },
-    loadHistory: (params) => loadCprPaperHistory(params),
-    setBusy: (busy) => {
-      remoteHistoryBusy = busy;
-      syncRemoteHistoryButton();
-    },
-    setStatusMessage: (message, level, conversationUrl) => {
-      if (!status) return;
-      setStatus(status, message, level);
-      if (level !== "ready" || !conversationUrl) return;
-      const link = status.ownerDocument.createElement("a");
-      link.href = conversationUrl;
-      link.target = "_blank";
-      link.rel = "noopener noreferrer";
-      link.textContent = t("View original ChatGPT conversation");
-      link.addEventListener("click", (event) => {
-        event.preventDefault();
-        Zotero.launchURL(conversationUrl);
-      });
-      status.append("，", link);
-    },
-    logError: (message, error) => {
-      appLogger.debug(message, error);
-    },
-  });
-  const openRemotePaperHistory = () => remoteHistoryController.open();
-
-  const localHistoryRecoveryController =
-    createCprLocalHistoryRecoveryController({
-      begin: () => {
-        const targetItem = item;
-        if (!targetItem || !isLocalHistoryRecoveryAvailable()) return null;
-        const started = beginPanelRequest(
-          body,
-          targetItem,
-          t("Restoring local history…"),
-        );
-        if (!started) return null;
-        const lease = capturePanelOperationLease(body);
-        const expectedGeneration = getConversationWriteGeneration(
-          started.conversationKey,
-        );
-        const isCurrent = () =>
-          !started.signal.aborted &&
-          isPanelOperationLeaseCurrent(lease) &&
-          item === targetItem &&
-          getConversationKey(targetItem) === started.conversationKey &&
-          isLocalHistoryRecoveryAvailable();
-        return {
-          signal: started.signal,
-          isCurrent,
-          hasRestorePoint: () =>
-            hasConversationRestorePoint(started.conversationKey),
-          restoreHistory: () =>
-            restoreCurrentPaperChat({
-              body,
-              item: targetItem,
-              conversationKey: started.conversationKey,
-              expectedGeneration,
-              isCurrent,
-            }),
-          finish: () =>
-            finishPanelRequest(
-              body,
-              targetItem,
-              started.conversationKey,
-              started.requestId,
-            ),
-        };
-      },
-      confirmRestore: () => {
-        const win = body.ownerDocument?.defaultView;
-        if (!win) return false;
-        const title = t("Restore local history");
-        const message = t(
-          "Replace the currently displayed local messages with the saved pre-sync history? This consumes the restore point and replaces any messages added since that point. The server conversation is unchanged.",
-        );
-        const prompt = (
-          globalThis as {
-            Services?: {
-              prompt?: {
-                confirm?: (win: Window, title: string, text: string) => boolean;
-              };
-            };
-          }
-        ).Services?.prompt;
-        return prompt?.confirm
-          ? prompt.confirm(win, title, message)
-          : win.confirm(message);
-      },
-      setBusy: (busy) => {
-        localHistoryRecoveryBusy = busy;
-        syncRemoteHistoryButton();
-      },
-      setStatusMessage: (message, level) => {
-        if (status) setStatus(status, message, level);
-      },
-      logError: (message, error) => appLogger.debug(message, error),
-    });
-  const restoreLocalPaperHistory = () => localHistoryRecoveryController.open();
+  const {syncRemoteHistoryButton,openRemotePaperHistory,restoreLocalPaperHistory}=createPaperHistoryActions({body,status,remoteHistoryBtn,restoreHistoryBtn,getItem:()=>item,getSelectedProfile:()=>getSelectedProfile(),getSelectedModelInfo:()=>getSelectedModelInfo(),getCurrentRuntimeMode:()=>getCurrentRuntimeMode(),getConversationSystem:()=>getConversationSystem()});
 
   let quotaControl: ReturnType<typeof attachFooterQuotaControl> | null = null;
   let quotaPendingConversationKey: number | null = null;
@@ -1200,13 +1044,10 @@ export function setupHandlers(
     }
     quotaPendingConversationKey = activeConversationKey;
     quotaRequestWasPending = isCurrentConversationPending;
+    showRequestRunning({ sendBtn, cancelBtn }, isCurrentConversationPending);
     if (sendBtn) {
-      sendBtn.style.display = isCurrentConversationPending ? "none" : "";
       sendBtn.disabled = !item;
       sendBtn.title = t("Send");
-    }
-    if (cancelBtn) {
-      cancelBtn.style.display = isCurrentConversationPending ? "" : "none";
     }
     if (inputBox) {
       inputBox.disabled =
@@ -1237,8 +1078,6 @@ export function setupHandlers(
   panelRoot.tabIndex = 0;
   applyPanelFontScale(panelRoot);
 
-  const resolveCurrentNoteSession = () => resolveActiveNoteSession(item);
-  const isNoteSession = () => Boolean(resolveCurrentNoteSession());
   const notifyConversationHistoryChanged = () => {
     try {
       hooks?.onConversationHistoryChanged?.();
@@ -1248,24 +1087,35 @@ export function setupHandlers(
   };
   const isGlobalMode = () => resolveDisplayConversationKind(item) === "global";
   const isPaperMode = () => resolveDisplayConversationKind(item) === "paper";
-  const initialConversationSystem: ConversationSystem =
-    panelRoot.dataset.conversationSystem === "claude_code"
-      ? "claude_code"
-      : panelRoot.dataset.conversationSystem === "codex"
-        ? "codex"
-        : resolvePreferredConversationSystem({ item });
+  const mountedConversationSystem = panelRoot.dataset.conversationSystem;
+  const initialConversationSystem: ConversationSystem = isRuntimeSystem(
+    mountedConversationSystem,
+  )
+    ? mountedConversationSystem
+    : resolvePreferredConversationSystem({
+        item,
+        surface: selectionSurface(),
+      });
   let currentConversationSystem: ConversationSystem =
     resolvePreferredConversationSystem({
       item,
       preferredSystem: initialConversationSystem,
+      surface: selectionSurface(),
     });
   const getConversationSystem = (): ConversationSystem =>
     currentConversationSystem;
   const isClaudeConversationSystem = () =>
     getConversationSystem() === "claude_code";
   const isCodexConversationSystem = () => getConversationSystem() === "codex";
+  const isAntigravityConversationSystem = () =>
+    getConversationSystem() === "antigravity";
   const isRuntimeConversationSystem = () =>
-    isClaudeConversationSystem() || isCodexConversationSystem();
+    isRuntimeSystem(getConversationSystem());
+  /** The panel's runtime, or null for the plugin's own systems. */
+  const getRuntimeConversationSystem = (): RuntimeConversationSystem | null => {
+    const system = getConversationSystem();
+    return isRuntimeSystem(system) ? system : null;
+  };
   const shouldRenderDynamicSlashMenuForCurrentConversation = () =>
     shouldRenderDynamicSlashMenu({
       itemPresent: Boolean(item),
@@ -1273,17 +1123,10 @@ export function setupHandlers(
       runtimeMode: getCurrentRuntimeMode(),
       conversationSystem: getConversationSystem(),
     });
-  const shouldRenderSkillSlashMenuForCurrentConversation = () =>
-    shouldRenderSkillSlashMenu({
-      itemPresent: Boolean(item),
-      isWebChat: isWebChatModeActive(),
-      runtimeMode: getCurrentRuntimeMode(),
-      conversationSystem: getConversationSystem(),
-    });
   panelRoot.dataset.conversationSystem = currentConversationSystem;
   syncQueuedFollowUpRegistration();
-  const isClaudeModeAvailable = () => getClaudeCodeModeEnabled();
-  const isCodexModeAvailable = () => isCodexAppServerModeEnabled();
+  const isRuntimeModeAvailable = (system: RuntimeConversationSystem) =>
+    isRuntimeConversationSystemEnabled(system);
   let claudeModelCatalogStatus: "idle" | "loading" | "ready" | "error" = "idle";
   let claudeModelCatalogError = "";
   let claudeModelCatalogModels: ClaudeModelCatalogEntry[] = [];
@@ -1297,8 +1140,17 @@ export function setupHandlers(
   let codexModelCatalogStatus: "idle" | "loading" | "ready" | "error" = "idle";
   let codexModelCatalogError = "";
   let codexModelCatalogModels: CodexAppServerModelCatalogEntry[] = [];
+  /** The `service_tier` the user's Codex config sets, read with the catalog. */
+  let codexConfigServiceTier: string | undefined;
   let codexModelCatalogInFlight: Promise<void> | null = null;
   let codexModelCatalogPath = "";
+  let codexModelCatalogRequestId = 0;
+  let antigravityModelCatalogStatus: "idle" | "loading" | "ready" | "error" =
+    "idle";
+  let antigravityModelCatalogError = "";
+  let antigravityModelCatalog: AntigravityModelCatalog | null = null;
+  let antigravityModelCatalogInFlight: Promise<void> | null = null;
+  let antigravityModelCatalogRequestId = 0;
   const resolveClaudeModelCatalogContext = ():
     | ClaudeModelCatalogRequestContext
     | undefined => {
@@ -1343,15 +1195,9 @@ export function setupHandlers(
       context?.scopeType || "",
       context?.scopeId || "",
     ].join("|");
-  const refreshOpenClaudeModelMenu = () => {
+  const refreshOpenRuntimeModelMenus = () => {
     updateModelButton();
-    if (!modelMenu || !modelBtn || !isFloatingMenuOpen(modelMenu)) return;
-    rebuildModelMenu();
-    if (!modelMenu.childElementCount) {
-      closeModelMenu();
-      return;
-    }
-    positionFloatingMenu(body, modelMenu, modelBtn);
+    if (isFloatingMenuOpen(modelMenu)) refreshOpenModelMenu();
   };
   const ensureClaudeModelCatalogLoaded = (force = false): Promise<void> => {
     if (!isClaudeConversationSystem()) return Promise.resolve();
@@ -1386,9 +1232,13 @@ export function setupHandlers(
     claudeModelCatalogIdentity = identity;
     claudeModelCatalogInFlightForced = force;
     const requestId = ++claudeModelCatalogRequestId;
-    refreshOpenClaudeModelMenu();
+    refreshOpenRuntimeModelMenus();
     claudeModelCatalogInFlight = initAgentSubsystem()
-      .then((coreRuntime) => listClaudeModels(coreRuntime, force, context))
+      .then((coreRuntime) =>
+        listClaudeModels(coreRuntime, force, context, {
+          conversationSystem: getConversationSystem(),
+        }),
+      )
       .then((catalog) => {
         if (
           requestId !== claudeModelCatalogRequestId ||
@@ -1418,17 +1268,17 @@ export function setupHandlers(
         if (requestId !== claudeModelCatalogRequestId) return;
         claudeModelCatalogInFlight = null;
         claudeModelCatalogInFlightForced = false;
-        refreshOpenClaudeModelMenu();
+        refreshOpenRuntimeModelMenus();
       });
     return claudeModelCatalogInFlight;
   };
   const getClaudeRuntimeModelEntries = (): RuntimeModelEntry[] =>
     buildClaudeRuntimeModelEntries({
       models: claudeModelCatalogModels,
-      selectedModel: getClaudeRuntimeModelPref(),
+      selectedModel: panelChoices.getClaudeRuntimeModel(),
     });
   const getSelectedClaudeRuntimeEntry = (): RuntimeModelEntry => {
-    const selectedModel = getClaudeRuntimeModelPref();
+    const selectedModel = panelChoices.getClaudeRuntimeModel();
     const entries = getClaudeRuntimeModelEntries();
     return (
       entries.find((entry) => entry.model === selectedModel) ||
@@ -1438,74 +1288,153 @@ export function setupHandlers(
   };
   const resolveCurrentCodexReasoningSelection = () =>
     resolveCodexAppServerReasoningSelection({
-      mode: getCodexReasoningModePref(),
+      mode: panelChoices.getCodexReasoningMode(),
       choices: getCodexAppServerReasoningChoices({
         models: codexModelCatalogModels,
-        selectedModel: getCodexRuntimeModelPref(),
+        selectedModel: panelChoices.getCodexRuntimeModel(),
       }),
       catalogReady: codexModelCatalogStatus === "ready",
     });
   const getCodexReasoningChoices = () =>
     resolveCurrentCodexReasoningSelection().choices;
+  /** The speeds beyond standard the selected Codex model offers. */
+  const getCodexServiceTiers = () =>
+    getCodexServiceTierChoices({
+      models: codexModelCatalogModels,
+      selectedModel: panelChoices.getCodexRuntimeModel(),
+    });
+  /** The selected Claude model's catalog entry, once the catalog loaded. */
+  const getSelectedClaudeCatalogModel = () => {
+    const selected = panelChoices.getClaudeRuntimeModel();
+    return (
+      claudeModelCatalogModels.find((model) => model.value === selected) ||
+      claudeModelCatalogModels.find((model) => model.resolvedModel === selected)
+    );
+  };
+  /** Claude Code's fast mode, offered when the selected model supports it. */
+  const getClaudeFastModeTiers = () => {
+    if (getSelectedClaudeCatalogModel()?.supportsFastMode !== true) return [];
+    const unavailable = getClaudeFastModeUnavailableReason();
+    return [
+      {
+        id: CLAUDE_FAST_MODE_TIER.id,
+        name: t(CLAUDE_FAST_MODE_TIER.name),
+        description: t(CLAUDE_FAST_MODE_TIER.description),
+        ...(unavailable
+          ? { notice: `${t("Not used")}: ${t(unavailable)}` }
+          : {}),
+      },
+    ];
+  };
+  /**
+   * Why this chat's last fast-mode turn ran at standard speed, as Claude
+   * Code reported it; undefined when it ran fast or none has run yet.
+   */
+  const getClaudeFastModeUnavailableReason = () =>
+    item
+      ? describeClaudeFastModeUnavailable(
+          getClaudeFastModeReport(getConversationKey(item)),
+        )
+      : undefined;
+  /**
+   * The name of the faster speed the current runtime runs at, such as
+   * "Fast", or "" at standard speed.
+   */
+  const getActiveFastSpeedName = (): string => {
+    if (isClaudeConversationSystem()) {
+      // A Fast that Claude Code reported it could not serve shows no bolt;
+      // the menu's Speed row says why.
+      const [tier] = getClaudeFastModeTiers();
+      return tier && panelChoices.getClaudeFastMode() && !tier.notice
+        ? tier.name
+        : "";
+    }
+    if (isCodexConversationSystem()) {
+      const activeTier = getActiveCodexServiceTier();
+      return (
+        getCodexServiceTiers().find((tier) => tier.id === activeTier)?.name ||
+        ""
+      );
+    }
+    if (codexDirectController?.getSelectedEntry()) {
+      const activeTier = codexDirectController.getActiveServiceTier();
+      return (
+        codexDirectController
+          .getServiceTiers()
+          .find((tier) => tier.id === activeTier)?.name || ""
+      );
+    }
+    return "";
+  };
+  /** The tier the surface's speed choice runs at; "" for standard. */
+  const getActiveCodexServiceTier = () => {
+    const selectedModel = panelChoices
+      .getCodexRuntimeModel()
+      .trim()
+      .toLowerCase();
+    return resolveCodexServiceTier({
+      choice: panelChoices.getCodexServiceTier(),
+      model: codexModelCatalogModels.find(
+        (entry) => entry.model.toLowerCase() === selectedModel,
+      ),
+      configServiceTier: codexConfigServiceTier,
+    });
+  };
   const reconcileSelectedCodexReasoningMode = () => {
-    const currentMode = getCodexReasoningModePref();
+    const currentMode = panelChoices.getCodexReasoningMode();
     const reconciledMode = resolveCurrentCodexReasoningSelection().mode;
     if (codexModelCatalogStatus === "ready" && reconciledMode !== currentMode) {
-      setCodexReasoningModePref(reconciledMode);
+      panelChoices.setCodexReasoningMode(reconciledMode);
     }
     return reconciledMode;
   };
-  const refreshOpenCodexModelMenu = () => {
-    updateModelButton();
-    updateReasoningButton();
-    if (reasoningMenu && reasoningBtn && isFloatingMenuOpen(reasoningMenu)) {
-      rebuildReasoningMenu();
-      positionFloatingMenu(body, reasoningMenu, reasoningBtn);
-    }
-    if (!modelMenu || !modelBtn || !isFloatingMenuOpen(modelMenu)) return;
-    rebuildModelMenu();
-    if (!modelMenu.childElementCount) {
-      closeModelMenu();
-      return;
-    }
-    positionFloatingMenu(body, modelMenu, modelBtn);
-  };
-  const ensureCodexModelCatalogLoaded = (): Promise<void> => {
+  const ensureCodexModelCatalogLoaded = (force = false): Promise<void> => {
     if (!isCodexConversationSystem()) return Promise.resolve();
     const codexPath = getConfiguredCodexAppServerBinaryPath();
-    if (
-      codexModelCatalogStatus === "ready" &&
-      codexPath === codexModelCatalogPath
-    ) {
+    const pathChanged = codexPath !== codexModelCatalogPath;
+    if (!force && codexModelCatalogStatus === "ready" && !pathChanged) {
       return Promise.resolve();
     }
-    if (codexModelCatalogInFlight) return codexModelCatalogInFlight;
+    if (codexModelCatalogInFlight && !pathChanged)
+      return codexModelCatalogInFlight;
+    if (pathChanged) {
+      codexModelCatalogModels = [];
+      codexConfigServiceTier = undefined;
+    }
+    const requestId = ++codexModelCatalogRequestId;
+    const isCurrentRequest = () =>
+      !setupHandlersCleaned &&
+      requestId === codexModelCatalogRequestId &&
+      codexPath === getConfiguredCodexAppServerBinaryPath();
     codexModelCatalogStatus = "loading";
     codexModelCatalogError = "";
     codexModelCatalogPath = codexPath;
-    refreshOpenCodexModelMenu();
+    refreshOpenRuntimeModelMenus();
     codexModelCatalogInFlight = loadCodexAppServerModelCatalog({ codexPath })
       .then((catalog) => {
+        if (!isCurrentRequest()) return;
         codexModelCatalogModels = catalog.models;
+        codexConfigServiceTier = catalog.configServiceTier;
         codexModelCatalogStatus = "ready";
         codexModelCatalogError = "";
         reconcileSelectedCodexReasoningMode();
       })
       .catch((error: unknown) => {
-        codexModelCatalogModels = [];
+        if (!isCurrentRequest()) return;
         codexModelCatalogStatus = "error";
         codexModelCatalogError =
           error instanceof Error ? error.message : String(error);
         appLogger.warn("Codex app-server: failed to load model catalog", error);
       })
       .finally(() => {
+        if (requestId !== codexModelCatalogRequestId) return;
         codexModelCatalogInFlight = null;
-        refreshOpenCodexModelMenu();
+        if (!setupHandlersCleaned) refreshOpenRuntimeModelMenus();
       });
     return codexModelCatalogInFlight;
   };
   const getCodexRuntimeModelEntries = (): RuntimeModelEntry[] => {
-    const model = getCodexRuntimeModelPref();
+    const model = panelChoices.getCodexRuntimeModel();
     return buildCodexRuntimeModelEntries({
       models: codexModelCatalogModels,
       selectedModel: model,
@@ -1513,12 +1442,158 @@ export function setupHandlers(
     });
   };
   const getSelectedCodexRuntimeEntry = (): RuntimeModelEntry => {
-    const selectedModel = getCodexRuntimeModelPref().toLowerCase();
+    const selectedModel = panelChoices.getCodexRuntimeModel().toLowerCase();
     const entries = getCodexRuntimeModelEntries();
     return (
       entries.find((entry) => entry.model.toLowerCase() === selectedModel) ||
       entries[0]!
     );
+  };
+  /** The Default entry: agy's own model, stored as "". */
+  const ANTIGRAVITY_DEFAULT_ENTRY_ID = "antigravity_runtime::";
+  const createAntigravityRuntimeModelEntry = (params: {
+    entryId: string;
+    model: string;
+    displayModelLabel: string;
+    providerOrder: number;
+  }): RuntimeModelEntry => ({
+    entryId: params.entryId,
+    groupId: "antigravity_runtime",
+    model: params.model,
+    apiBase: "",
+    apiKey: "",
+    authMode: "api_key",
+    providerProtocol: "openai_chat_compat",
+    providerLabel: "Antigravity",
+    providerOrder: params.providerOrder,
+    displayModelLabel: params.displayModelLabel,
+    advanced: {
+      temperature: DEFAULT_TEMPERATURE,
+      outputTokenLimit: { mode: "auto" },
+    },
+  });
+  /**
+   * Default first, then the catalog's models. A saved model the catalog
+   * lacks (or a catalog not loaded yet) still shows, as Codex's does.
+   */
+  const getAntigravityRuntimeModelEntries = (): RuntimeModelEntry[] => {
+    const selectedModel = panelChoices.getAntigravityRuntimeModel();
+    const models = antigravityModelCatalog?.models || [];
+    const entries = [
+      createAntigravityRuntimeModelEntry({
+        entryId: ANTIGRAVITY_DEFAULT_ENTRY_ID,
+        model: antigravityModelCatalog?.defaultModel || "",
+        displayModelLabel: t("Default"),
+        providerOrder: -1,
+      }),
+    ];
+    if (selectedModel && !models.some((model) => model.id === selectedModel)) {
+      entries.push(
+        createAntigravityRuntimeModelEntry({
+          entryId: `antigravity_runtime::${selectedModel}`,
+          model: selectedModel,
+          displayModelLabel: selectedModel,
+          providerOrder: 0,
+        }),
+      );
+    }
+    for (const [index, model] of models.entries()) {
+      entries.push(
+        createAntigravityRuntimeModelEntry({
+          entryId: `antigravity_runtime::${model.id}`,
+          model: model.id,
+          displayModelLabel: model.name || model.id,
+          providerOrder: index + 1,
+        }),
+      );
+    }
+    return entries;
+  };
+  const getSelectedAntigravityRuntimeEntry = (): RuntimeModelEntry => {
+    const selectedModel = panelChoices.getAntigravityRuntimeModel();
+    const entries = getAntigravityRuntimeModelEntries();
+    return (
+      (selectedModel &&
+        entries.find(
+          (entry) => entry.entryId === `antigravity_runtime::${selectedModel}`,
+        )) ||
+      entries[0]!
+    );
+  };
+  /** Default, then the levels of the model agy will run. */
+  const getAntigravityThoughtLevelChoices = (): CodexReasoningChoice[] => {
+    const modelId =
+      panelChoices.getAntigravityRuntimeModel() ||
+      antigravityModelCatalog?.defaultModel ||
+      "";
+    const model = antigravityModelCatalog?.models.find(
+      (entry) => entry.id === modelId,
+    );
+    return [
+      { value: "", label: t("Default") },
+      ...(model?.thoughtLevels || []).map((level) => ({
+        value: level.value,
+        label: level.name,
+      })),
+    ];
+  };
+  /**
+   * Drops a stored level the selected model does not have. The last catalog
+   * still decides while a refresh is in flight.
+   */
+  const reconcileSelectedAntigravityThoughtLevel = () => {
+    const level = panelChoices.getAntigravityThoughtLevel();
+    if (!antigravityModelCatalog || !level) return level;
+    if (
+      getAntigravityThoughtLevelChoices().some(
+        (choice) => choice.value === level,
+      )
+    ) {
+      return level;
+    }
+    panelChoices.setAntigravityThoughtLevel("");
+    return "";
+  };
+  /**
+   * The catalog agy reported, read lazily. A load reads the catalog the
+   * runtime remembers from its turns, or starts agy once when it has none;
+   * a refresh (each menu open) re-reads it and never starts agy again.
+   */
+  const ensureAntigravityModelCatalogLoaded = (
+    refresh = false,
+  ): Promise<void> => {
+    if (!isAntigravityConversationSystem()) return Promise.resolve();
+    if (!refresh && antigravityModelCatalogStatus === "ready") {
+      return Promise.resolve();
+    }
+    if (antigravityModelCatalogInFlight) return antigravityModelCatalogInFlight;
+    const requestId = ++antigravityModelCatalogRequestId;
+    const isCurrentRequest = () =>
+      !setupHandlersCleaned && requestId === antigravityModelCatalogRequestId;
+    antigravityModelCatalogStatus = "loading";
+    antigravityModelCatalogError = "";
+    refreshOpenRuntimeModelMenus();
+    antigravityModelCatalogInFlight = loadAntigravityPickerModelCatalog()
+      .then((catalog) => {
+        if (!isCurrentRequest()) return;
+        antigravityModelCatalog = catalog;
+        antigravityModelCatalogStatus = "ready";
+        antigravityModelCatalogError = "";
+        reconcileSelectedAntigravityThoughtLevel();
+      })
+      .catch((error: unknown) => {
+        if (!isCurrentRequest()) return;
+        antigravityModelCatalogStatus = "error";
+        antigravityModelCatalogError =
+          error instanceof Error ? error.message : String(error);
+        appLogger.warn("Antigravity: failed to load model catalog", error);
+      })
+      .finally(() => {
+        if (requestId !== antigravityModelCatalogRequestId) return;
+        antigravityModelCatalogInFlight = null;
+        if (!setupHandlersCleaned) refreshOpenRuntimeModelMenus();
+      });
+    return antigravityModelCatalogInFlight;
   };
   const getCurrentLibraryID = (): number => {
     const fromItem =
@@ -1530,18 +1605,12 @@ export function setupHandlers(
   };
   const getCurrentRuntimeMode = (): ChatRuntimeMode => {
     if (!item) return "chat";
-    const key = getConversationKey(item);
-    const noteSession = resolveCurrentNoteSession();
     return resolveRuntimeModeForConversation({
-      cachedMode: selectedRuntimeModeCache.get(key) || null,
       isRuntimeConversationSystem: isRuntimeConversationSystem(),
       runtimeConversationSystem: getConversationSystem(),
       isWebChat: isWebChatModeActive(),
       profile: getSelectedProfile(),
-      agentModeEnabled: getAgentModeEnabled(),
-      displayConversationKind: resolveDisplayConversationKind(item),
-      noteKind: noteSession?.noteKind || null,
-      lastUsedRuntimeMode: getLastUsedRuntimeMode(),
+      agentModeEnabled: getAgentModeEnabled(), cachedMode:selectedRuntimeModeCache.get(getConversationKey(item)), lastUsedRuntimeMode: getLastUsedRuntimeMode(),
     });
   };
   let syncFooterPermissionControl = () => Promise.resolve();
@@ -1552,84 +1621,82 @@ export function setupHandlers(
     // Plain chat lists the scope only; Agent mode records reads.
     syncTaskProgressPanel(body);
   };
-  const updateRuntimeModeButtonState = () => {
-    void syncFooterPermissionControl();
-    if (!runtimeModeBtn) return;
-    const indicator = runtimeModeBtn.querySelector(
-      ".llm-agent-toggle-indicator",
-    ) as HTMLSpanElement | null;
-    if (isRuntimeConversationSystem()) {
-      const labelText = isCodexConversationSystem() ? "Codex" : "Claude Code";
-      const staticMode: ChatRuntimeMode = isCodexConversationSystem()
-        ? "chat"
-        : "agent";
-      runtimeModeBtn.style.display = "";
-      const label = runtimeModeBtn.querySelector(
-        ".llm-agent-toggle-label",
-      ) as HTMLSpanElement | null;
-      if (label) {
-        label.textContent = labelText;
-      }
-      runtimeModeBtn.classList.remove("llm-agent-toggle-enabled");
-      runtimeModeBtn.classList.add("llm-runtime-mode-static");
-      runtimeModeBtn.dataset.mode = staticMode;
-      runtimeModeBtn.dataset.system = getConversationSystem();
-      runtimeModeBtn.title = isCodexConversationSystem()
-        ? "Codex native runtime"
-        : labelText;
-      runtimeModeBtn.setAttribute(
-        "aria-label",
-        isCodexConversationSystem() ? "Codex native runtime" : labelText,
-      );
-      runtimeModeBtn.setAttribute("aria-pressed", "false");
-      runtimeModeBtn.setAttribute("aria-disabled", "true");
-      runtimeModeBtn.disabled = true;
-      if (indicator) indicator.style.display = "none";
-      panelRoot.dataset.runtimeMode = staticMode;
-      return;
-    }
-    runtimeModeBtn.classList.remove("llm-runtime-mode-static");
-    delete runtimeModeBtn.dataset.system;
-    runtimeModeBtn.removeAttribute("aria-disabled");
-    runtimeModeBtn.disabled = false;
-    if (indicator) indicator.style.display = "";
-    const agentFeatureEnabled = getAgentModeEnabled();
-    // [webchat] Agent mode not available in webchat — hide toggle
+  /** True while this panel switches runtime; the badge is disabled meanwhile. */
+  let runtimeSystemSwitchInFlight = false;
+  const closeRuntimeMenu = () => {
+    if (!runtimeMenu) return;
+    setFloatingMenuOpen(runtimeMenu, FOOTER_PERMISSION_MENU_OPEN_CLASS, false);
+    runtimeMenu.replaceChildren();
+    runtimeModeBtn?.setAttribute("aria-expanded", "false");
+  };
+  const getRuntimeBadgeState = () => {
     let webChatActive = false;
     try {
       webChatActive = isWebChatModeActive();
     } catch {
       /* not ready */
     }
-    // Hide the entire toggle when agent feature is disabled or in webchat mode.
-    const shouldHide =
-      !agentFeatureEnabled ||
-      webChatActive ||
-      isChatOnlyProfile(getSelectedProfile());
-    runtimeModeBtn.style.display = shouldHide ? "none" : "";
-    if (shouldHide) {
-      panelRoot.dataset.runtimeMode = "chat";
+    return resolveRuntimeBadgeState({
+      system: getConversationSystem(),
+      agentEnabled: getAgentModeEnabled(),
+      runtimeEnabled: mapRuntimeConversationSystems(isRuntimeModeAvailable),
+      isWebChat: webChatActive,
+      isTornWindow: isTornSurface(selectionSurface()),
+      allRuntimesAdded: RUNTIME_CONVERSATION_SYSTEMS.every((system) =>
+        isRuntimeListed(system),
+      ),
+    });
+  };
+  const updateRuntimeModeButtonState = () => {
+    void syncFooterPermissionControl();
+    if (!runtimeModeBtn) return;
+    const state = getRuntimeBadgeState();
+    const mode = getCurrentRuntimeMode();
+    panelRoot.dataset.runtimeMode = mode;
+    runtimeModeBtn.style.display = state.visible ? "" : "none";
+    if (!state.visible) {
+      closeRuntimeMenu();
       return;
     }
-    const mode = getCurrentRuntimeMode();
-    const enabled = mode === "agent";
     const label = runtimeModeBtn.querySelector(
       ".llm-agent-toggle-label",
     ) as HTMLSpanElement | null;
-    if (label) {
-      label.textContent = "Agent";
-    }
-    runtimeModeBtn.classList.toggle("llm-agent-toggle-enabled", enabled);
+    if (label) label.textContent = state.label;
+    const icon = runtimeModeBtn.querySelector(
+      ".llm-runtime-icon",
+    ) as HTMLSpanElement | null;
+    if (icon) icon.dataset.system = getConversationSystem();
     runtimeModeBtn.dataset.mode = mode;
-    runtimeModeBtn.title = enabled
-      ? t("Agent mode ON. Click to switch to Chat mode")
-      : t("Agent mode OFF. Click to switch to Agent mode");
-    runtimeModeBtn.setAttribute(
-      "aria-label",
-      mode === "agent" ? t("Switch to Chat mode") : t("Switch to Agent mode"),
+    runtimeModeBtn.dataset.system = getConversationSystem();
+    // The runtimes the menu offers, and whether a switch is under way.
+    runtimeModeBtn.dataset.runtimeSystems = state.items
+      .map((entry) => entry.system)
+      .join(",");
+    runtimeModeBtn.dataset.switching = String(runtimeSystemSwitchInFlight);
+    runtimeModeBtn.classList.toggle(
+      "llm-runtime-mode-static",
+      !state.clickable,
     );
-    runtimeModeBtn.setAttribute("aria-pressed", enabled ? "true" : "false");
-    panelRoot.dataset.runtimeMode = mode;
+    runtimeModeBtn.disabled = !state.clickable || runtimeSystemSwitchInFlight;
+    if (state.clickable) {
+      runtimeModeBtn.removeAttribute("aria-disabled");
+      runtimeModeBtn.setAttribute("aria-haspopup", "menu");
+      if (!runtimeModeBtn.hasAttribute("aria-expanded")) {
+        runtimeModeBtn.setAttribute("aria-expanded", "false");
+      }
+      runtimeModeBtn.title = t("Switch runtime");
+      runtimeModeBtn.setAttribute(
+        "aria-label",
+        `${state.label}, ${t("Switch runtime")}`,
+      );
+    } else {
+      closeRuntimeMenu();
+      runtimeModeBtn.setAttribute("aria-disabled", "true");
+      runtimeModeBtn.removeAttribute("aria-haspopup");
+      runtimeModeBtn.removeAttribute("aria-expanded");
+      runtimeModeBtn.title = state.label;
+      runtimeModeBtn.setAttribute("aria-label", state.label);
+    }
   };
   const setCurrentRuntimeMode = (mode: ChatRuntimeMode) => {
     if (
@@ -1643,45 +1710,25 @@ export function setupHandlers(
     selectedRuntimeModeCache.set(getConversationKey(item), mode);
     updateRuntimeModeButton();
   };
-  const panelRuntimeSystemControls: RuntimeSystemControls = {
-    group: runtimeSystemControls,
-    buttons: {
-      codex: codexSystemToggleBtn,
-      claude_code: claudeSystemToggleBtn,
-    },
-  };
-  let runtimeSystemSwitchInFlight = false;
-  const runtimeDivider = body.querySelector(
-    "#llm-header-runtime-controls .llm-header-runtime-divider",
-  ) as HTMLElement | null;
-  const updateRuntimeSystemToggles = () => {
-    const state = syncRuntimeSystemControls(panelRuntimeSystemControls, {
-      activeSystem: getConversationSystem(),
-      codexEnabled: isCodexModeAvailable(),
-      claudeEnabled: isClaudeModeAvailable(),
-      busy: runtimeSystemSwitchInFlight,
-    });
-    // The divider before the runtime systems goes when they do. Their
-    // wrapper stays: in the Stacked layout it also holds the mode chip.
-    if (runtimeDivider) {
-      runtimeDivider.style.display = state.groupVisible ? "" : "none";
-    }
-  };
+  const updateRuntimeSwitchControls = () => updateRuntimeModeButton();
   let claudeWarmupInFlight: Promise<void> | null = null;
   const warmClaudeModeCaches = () => {
-    if (!isClaudeModeAvailable()) return;
+    if (!isRuntimeModeAvailable("claude_code")) return;
     if (claudeWarmupInFlight) return;
     claudeWarmupInFlight = initAgentSubsystem()
       .then((coreRuntime) => {
         const context = resolveClaudeModelCatalogContext();
+        // This panel's own system gates the lists, not the saved one.
+        const gate = { conversationSystem: getConversationSystem() };
         return Promise.allSettled([
           refreshClaudeSlashCommands(coreRuntime, false),
           listClaudeEfforts(
             coreRuntime,
             getSelectedClaudeRuntimeEntry().model,
             context,
+            gate,
           ),
-          listClaudeModels(coreRuntime, false, context),
+          listClaudeModels(coreRuntime, false, context, gate),
         ]);
       })
       .catch((err: unknown) => {
@@ -1694,15 +1741,12 @@ export function setupHandlers(
   };
   let resetComposePreviewUI = () => {};
   let updateModelButton: (onlyIfChanged?: boolean) => void = () => {};
-  let updateReasoningButton: (onlyIfChanged?: boolean) => void = () => {};
+  let getEffortControl: () => EffortControl | null = () => null;
   let getSelectedModelInfo: () => {
     selectedEntryId: string;
     selectedEntry: RuntimeModelEntry | null;
     choices: RuntimeModelEntry[];
-    groupedChoices: Array<{
-      providerLabel: string;
-      entries: RuntimeModelEntry[];
-    }>;
+    groupedChoices: ReturnType<typeof groupModelChoices>;
     currentModel: string;
     currentModelDisplay: string;
     currentModelHint: string;
@@ -1720,9 +1764,15 @@ export function setupHandlers(
   let refreshGlobalHistoryHeader: () => Promise<void> = async () => {};
   let switchGlobalConversation: (
     nextConversationKey: number,
+    options?: { quietHistory?: boolean },
   ) => Promise<boolean> = async () => false;
   let switchPaperConversation: (
     nextConversationKey?: number,
+    options?: {
+      paperItem?: Zotero.Item | null;
+      allowedCatalogPaperItemID?: number;
+      quietHistory?: boolean;
+    },
   ) => Promise<boolean | void> = async () => {};
   let createAndSwitchGlobalConversation: (
     forceFresh?: boolean,
@@ -1750,82 +1800,49 @@ export function setupHandlers(
   let clearForcedSkill = () => {};
   let renderWebChatHistoryMenu: () => Promise<void> = async () => {};
   let isWebChatMode = () => isWebChatModeActive();
+  /**
+   * Moves this panel to `nextSystem`. Without a target it opens that runtime's
+   * remembered conversation (or a fresh draft with `forceFresh`). With a
+   * `target` (a history row of that runtime) it opens the target directly and
+   * never loads the remembered conversation first. Resolves true when the
+   * panel ended on the requested runtime.
+   */
   const switchConversationSystem = async (
     nextSystem: ConversationSystem,
-    options?: { forceFresh?: boolean },
-  ) => {
+    options?: { forceFresh?: boolean; target?: RuntimeHistoryTarget },
+  ): Promise<boolean> => {
     if (
       !item ||
       !requireCurrentPanelOwnership(body, item, "switch-provider-system")
     ) {
-      return;
+      return false;
+    }
+    // A side chat has no saved chat to open in the other runtime: its mount
+    // controller moves its turns there and mounts the panel again.
+    if (isSidePanel) {
+      persistDraftInputForCurrentConversation();
+      return (
+        getChatPanelExtensions(body)?.switchSideChatRuntime?.(nextSystem) ??
+        false
+      );
     }
     const ownershipLease = capturePanelOperationLease(body);
-    if (!ownershipLease) return;
+    if (!ownershipLease) return false;
     // WebChat is an upstream-only provider mode. Restore a non-webchat model
     // entry before the runtime changes so a later return to upstream (or the
     // next Zotero start) cannot silently re-enter webchat. The runtime switch
     // below replaces the conversation, so no paper conversation restore here.
     if (isWebChatModeActive()) {
       await leaveWebChatMode({ restoreConversation: false });
-      if (!isPanelOperationLeaseCurrent(ownershipLease)) return;
+      if (!isPanelOperationLeaseCurrent(ownershipLease)) return false;
     }
-    const noteSession = resolveCurrentNoteSession();
-    if (noteSession) {
-      const resolvedNextSystem = resolveNoteFocusSystemSwitch({
-        nextSystem,
-        codexAvailable: isCodexModeAvailable(),
-        claudeAvailable: isClaudeModeAvailable(),
-      });
-      if (!resolvedNextSystem) return;
-      if (resolvedNextSystem === getConversationSystem()) return;
-      persistDraftInputForCurrentConversation();
-      const nextKey = resolveConversationKeyForNoteFocus(item, {
-        conversationSystem: resolvedNextSystem,
-      });
-      if (!nextKey) return;
-      const nextItem = createNoteConversationItem(
-        item,
-        resolvedNextSystem,
-        nextKey,
-      );
-      if (
-        !canCommitPanelConversation(
-          body,
-          nextItem,
-          "switch-note-provider",
-          ownershipLease,
-        )
-      )
-        return;
-      item = nextItem;
-      setConversationSystemPref(resolvedNextSystem);
-      currentConversationSystem = resolvedNextSystem;
-      syncConversationIdentity();
-      syncQueuedFollowUpRegistration();
-      if (resolvedNextSystem === "claude_code") {
-        warmClaudeModeCaches();
-      }
-      updateRuntimeModeButton();
-      updateRuntimeSystemToggles();
-      if (options?.forceFresh === true) {
-        await createAndSwitchPaperConversation(true);
-        return;
-      }
-      await ensureConversationLoaded(item);
-      restoreDraftInputForCurrentConversation();
-      refreshChatPreservingScroll();
-      resetComposePreviewUI();
-      updateModelButton();
-      updateReasoningButton();
-      return;
-    }
-    if (nextSystem === getConversationSystem()) return;
+    if (nextSystem === getConversationSystem()) return true;
     const libraryID = getCurrentLibraryID();
-    if (!libraryID) return;
+    if (!libraryID) return false;
     const forceFresh = options?.forceFresh === true;
+    const previousSystem = getConversationSystem();
     persistDraftInputForCurrentConversation();
-    setConversationSystemPref(nextSystem);
+    panelChoices.setConversationSystem(nextSystem);
     currentConversationSystem = nextSystem;
     // The mounted DOM scope must keep describing the conversation the panel is
     // actually on. `dataset.conversationSystem` is half of that scope, so
@@ -1835,78 +1852,114 @@ export function setupHandlers(
     // by `syncConversationIdentity` instead, together with the new key, once
     // the panel has committed the conversation of the system being entered.
     syncQueuedFollowUpRegistration();
-    updateRuntimeSystemToggles();
+    updateRuntimeSwitchControls();
     if (nextSystem === "claude_code") {
       warmClaudeModeCaches();
     }
-    if (isGlobalMode()) {
-      if (forceFresh) {
-        await createAndSwitchGlobalConversation(true);
-        return;
+    // The runtime is chosen above before its conversation opens below. A
+    // conversation that cannot open must not leave the badge naming a runtime
+    // the panel is not on: a message would then go to the runtime of the chat
+    // still mounted, with the other runtime's model.
+    const restorePreviousSystem = () => {
+      panelChoices.setConversationSystem(previousSystem);
+      currentConversationSystem = previousSystem;
+      syncQueuedFollowUpRegistration();
+      updateRuntimeSwitchControls();
+      updateRuntimeModeButton();
+    };
+    /** Puts the previous runtime and chat back after a refused open. */
+    const restorePreviousConversation = async (
+      previousItem: Zotero.Item | null,
+      previousBasePaperItem: Zotero.Item | null,
+    ): Promise<false> => {
+      if (!isPanelOperationLeaseCurrent(ownershipLease)) return false;
+      restorePreviousSystem();
+      if (item !== previousItem && previousItem) {
+        item = previousItem;
+        basePaperItem = previousBasePaperItem;
+        syncConversationIdentity();
+        await ensureConversationLoaded(item as Zotero.Item, { body });
+        if (!isPanelOperationLeaseCurrent(ownershipLease)) return false;
       }
-      const nextConversationKey =
-        nextSystem === "claude_code"
-          ? resolveRememberedClaudeConversationKey({
-              libraryID,
-              kind: "global",
-            }) ||
-            getLastUsedClaudeGlobalConversationKey(libraryID) ||
-            0
-          : nextSystem === "codex"
-            ? activeCodexGlobalConversationByLibrary.get(
-                buildCodexLibraryStateKey(libraryID),
-              ) ||
-              getLastUsedCodexGlobalConversationKey(libraryID) ||
-              0
-            : (() => {
-                const lockedKey = getLockedGlobalConversationKey(libraryID);
-                if (lockedKey !== null) return lockedKey;
-                const activeKey = Number(
-                  activeGlobalConversationByLibrary.get(libraryID) || 0,
-                );
-                if (!isUpstreamGlobalConversationKey(activeKey)) return 0;
-                return activeKey === GLOBAL_CONVERSATION_KEY_BASE
-                  ? buildDefaultUpstreamGlobalConversationKey(libraryID)
-                  : Math.floor(activeKey);
-              })();
-      if (nextConversationKey > 0) {
-        await switchGlobalConversation(nextConversationKey);
-      } else {
-        await createAndSwitchGlobalConversation();
+      restoreDraftInputForCurrentConversation();
+      refreshChatPreservingScroll();
+      resetComposePreviewUI();
+      updateModelButton();
+      updateRuntimeSwitchControls();
+      void refreshGlobalHistoryHeader();
+      return false;
+    };
+    const previousItem = item;
+    const previousBasePaperItem = basePaperItem;
+    const target = options?.target;
+    if (target) {
+      if (target.kind === "global") {
+        const loaded = await switchGlobalConversation(target.conversationKey);
+        if (
+          !loaded &&
+          item &&
+          (resolveConversationSystemForItem(item) || "upstream") !== nextSystem
+        ) {
+          restorePreviousSystem();
+        }
+        return loaded;
       }
-      return;
+      // History saves the mounted draft before committing the destination.
+      // Binding the target here would save the old text under the new key.
+      const loaded = await switchPaperConversation(target.conversationKey, {
+        paperItem: target.paperItem,
+        allowedCatalogPaperItemID: target.allowedCatalogPaperItemID,
+      });
+      if (loaded) return true;
+      // The target could not open. Put the previous runtime and chat back; the
+      // caller restores the remembered keys, so they agree with the panel.
+      return restorePreviousConversation(previousItem, previousBasePaperItem);
     }
     if (forceFresh) {
-      const rawBaseItem = resolveCurrentPaperBaseItem();
-      if (!rawBaseItem) return;
-      const resolvedState = resolveInitialPanelItemState(rawBaseItem, {
-        conversationSystem: nextSystem,
-      });
-      const nextItem = resolvedState.item || item;
-      const nextBasePaperItem = resolvedState.basePaperItem || basePaperItem;
-      if (
-        !isPanelOperationLeaseCurrent(ownershipLease) ||
-        !canCommitPanelConversation(
-          body,
-          nextItem,
-          "switch-provider-system-commit",
-          ownershipLease,
-        ) ||
-        (nextBasePaperItem &&
-          !isPanelHostCompatibleWithPaper(body, nextBasePaperItem))
-      ) {
-        return;
-      }
-      item = nextItem;
-      basePaperItem = nextBasePaperItem;
-      syncConversationIdentity();
-      await createAndSwitchPaperConversation(true);
-      return;
+      const opened = isGlobalMode()
+        ? await createAndSwitchGlobalConversation(true)
+        : await createAndSwitchPaperConversation(true);
+      if (opened) return true;
+      return restorePreviousConversation(previousItem, previousBasePaperItem);
+    }
+    if (isGlobalMode()) {
+      const surface = selectionSurface();
+      const nextConversationKey = isRuntimeSystem(nextSystem)
+        ? recall({ system: nextSystem, libraryID, kind: "global", surface })
+        : (() => {
+            // The library lock is the sidebar's; the window has none.
+            const lockedKey =
+              surface !== "embedded"
+                ? null
+                : getLockedGlobalConversationKey(libraryID);
+            if (lockedKey !== null) return lockedKey;
+            // Upstream reads the active map only here, not the pref.
+            const activeKey = recallActive({
+              system: "upstream",
+              libraryID,
+              kind: "global",
+              surface,
+            });
+            if (!isUpstreamGlobalConversationKey(activeKey)) return 0;
+            return activeKey === GLOBAL_CONVERSATION_KEY_BASE
+              ? buildDefaultUpstreamGlobalConversationKey(libraryID)
+              : Math.floor(activeKey);
+          })();
+      const opened =
+        nextConversationKey > 0
+          ? await switchGlobalConversation(nextConversationKey)
+          : await createAndSwitchGlobalConversation();
+      if (opened) return true;
+      return restorePreviousConversation(previousItem, previousBasePaperItem);
     }
     const rawBaseItem = resolveCurrentPaperBaseItem();
-    if (!rawBaseItem) return;
+    if (!rawBaseItem) {
+      restorePreviousSystem();
+      return false;
+    }
     const resolvedState = resolveInitialPanelItemState(rawBaseItem, {
       conversationSystem: nextSystem,
+      surface: selectionSurface(),
     });
     const nextItem = resolvedState.item || item;
     const nextBasePaperItem = resolvedState.basePaperItem || basePaperItem;
@@ -1921,7 +1974,8 @@ export function setupHandlers(
       (nextBasePaperItem &&
         !isPanelHostCompatibleWithPaper(body, nextBasePaperItem))
     ) {
-      return;
+      restorePreviousSystem();
+      return false;
     }
     item = nextItem;
     basePaperItem = nextBasePaperItem;
@@ -1929,8 +1983,8 @@ export function setupHandlers(
     if (nextSystem === "claude_code") {
       warmClaudeModeCaches();
     }
-    await ensureConversationLoaded(item as Zotero.Item);
-    if (!isPanelOperationLeaseCurrent(ownershipLease)) return;
+    await ensureConversationLoaded(item as Zotero.Item, { body });
+    if (!isPanelOperationLeaseCurrent(ownershipLease)) return false;
     await renderShortcuts(
       body,
       item as Zotero.Item,
@@ -1940,29 +1994,9 @@ export function setupHandlers(
     refreshChatPreservingScroll();
     resetComposePreviewUI();
     updateModelButton();
-    updateReasoningButton();
-    updateRuntimeSystemToggles();
+    updateRuntimeSwitchControls();
     void refreshGlobalHistoryHeader();
-  };
-  const isClaudeConversationDraft = async (conversationKey: number) => {
-    const summary = await conversationRepository.getCatalogEntry({
-      system: "claude_code",
-      conversationKey,
-    });
-    return Boolean(summary && (summary.userTurnCount || 0) === 0);
-  };
-  const isCodexConversationDraft = async (conversationKey: number) => {
-    const summary = await conversationRepository.getCatalogEntry({
-      system: "codex",
-      conversationKey,
-    });
-    return Boolean(summary && (summary.userTurnCount || 0) === 0);
-  };
-  const resolveCurrentNoteParentItem = (): Zotero.Item | null => {
-    const noteSession = resolveCurrentNoteSession();
-    if (!noteSession?.parentItemId) return null;
-    const parentItem = Zotero.Items.get(noteSession.parentItemId) || null;
-    return parentItem?.isRegularItem?.() ? parentItem : null;
+    return true;
   };
   const resolvePaperChatBaseItem = (
     candidate: Zotero.Item | null | undefined,
@@ -1978,8 +2012,6 @@ export function setupHandlers(
     return resolvePaperChatSourceItem(resolvedFromContext);
   };
   const resolveCurrentPaperBaseItem = (): Zotero.Item | null => {
-    const noteSession = resolveCurrentNoteSession();
-    if (noteSession) return resolveConversationBaseItem(item);
     const resolvedBaseItem = chooseCurrentPaperBaseItemForMode({
       isGlobalMode: isGlobalMode(),
       liveRawBaseItem: resolvePaperChatBaseItem(resolveLiveRawPanelItem()),
@@ -2008,16 +2040,14 @@ export function setupHandlers(
   // chip shows its site there.
   let webChatModeTabTitle = "";
   let webChatModeChipLabel = "";
-  let lastSyncedModeTab: SidebarChatModeTab | null = null;
   // One sync for both mode controls, the Independent tabs and the Stacked
   // chip, so whichever the layout shows always matches the panel's mode.
   const syncChatModeTabs = () => {
     const state = resolveSidebarChatModeToggleState({
       isGlobalMode: Boolean(item) && isGlobalMode(),
-      isNoteSession: isNoteSession(),
       isWebChat: panelRoot.dataset.webchatMode === "true",
     });
-    const paperLabel = t(conversationScopeLabel(state.paperTabLabel));
+    const paperLabel = t(state.paperTabLabel);
     const libraryLabel = t("Library");
     const availability = body.querySelector<HTMLElement>(
       "#llm-scope-availability",
@@ -2025,10 +2055,12 @@ export function setupHandlers(
     if (availability) availability.hidden = !state.disabled;
     if (chatModeTabs && paperChatTabBtn && libraryChatTabBtn) {
       chatModeTabs.dataset.mode = state.activeTab;
-      const paperLabelEl = paperChatTabBtn.querySelector(
-        ".llm-header-mode-tab-label",
+      syncSegmentedChatModeTabs(
+        paperChatTabBtn,
+        libraryChatTabBtn,
+        state.activeTab === "paper",
+        state.showWebChatDot,
       );
-      if (paperLabelEl) paperLabelEl.textContent = paperLabel;
       const libraryLabelEl = libraryChatTabBtn.querySelector(
         ".llm-header-mode-tab-label",
       );
@@ -2041,9 +2073,6 @@ export function setupHandlers(
           ? webChatModeTabTitle
           : paperLabel;
       for (const tab of [paperChatTabBtn, libraryChatTabBtn]) {
-        const active = tab.dataset.tab === state.activeTab;
-        tab.classList.toggle("active", active);
-        tab.setAttribute("aria-pressed", active ? "true" : "false");
         tab.disabled = state.disabled;
         if (state.disabled) tab.setAttribute("aria-disabled", "true");
         else tab.removeAttribute("aria-disabled");
@@ -2059,12 +2088,7 @@ export function setupHandlers(
         paperTitle: webChatSite ? webChatModeTabTitle : "",
       });
     }
-    // The chat settles in on a mode change (CSS plays it in Stacked only).
-    if (chatBox && lastSyncedModeTab && lastSyncedModeTab !== state.activeTab) {
-      playSidebarModeChangeFade(chatBox);
-    }
-    lastSyncedModeTab = state.activeTab;
-    // The Task progress row follows the conversation and mode shown.
+    // Task progress follows the conversation and mode shown.
     syncTaskProgressPanel(body);
   };
   const syncConversationIdentity = () => {
@@ -2076,22 +2100,11 @@ export function setupHandlers(
     }
     const previousConversationKey = conversationKey;
     conversationKey = item ? getConversationKey(item) : null;
-    if (
-      resolveCurrentNoteSession() &&
-      previousConversationKey &&
-      conversationKey
-    ) {
-      copyNoteEditingSelectedTextContext({
-        fromConversationKey: previousConversationKey,
-        toConversationKey: conversationKey,
-      });
-    }
     activeContextPanels.set(body, () => item);
     void retainClaudeRuntimeForBody(body, item);
     if ((body as HTMLElement).dataset?.standalone === "true") {
       activeContextPanelRawItems.set(body, item || null);
     }
-    const noteSession = resolveCurrentNoteSession();
     panelRoot.dataset.itemId =
       Number.isFinite(conversationKey) && (conversationKey as number) > 0
         ? `${conversationKey}`
@@ -2101,101 +2114,107 @@ export function setupHandlers(
     const mode: "global" | "paper" | null = item
       ? resolveDisplayConversationKind(item)
       : null;
-    panelRoot.dataset.conversationKind =
-      noteSession?.conversationKind || mode || "";
+    panelRoot.dataset.conversationKind = mode || "";
     currentConversationSystem = resolvePreferredConversationSystem({
       item,
       preferredSystem: currentConversationSystem,
+      surface: selectionSurface(),
     });
     panelRoot.dataset.conversationSystem = currentConversationSystem;
     syncQueuedFollowUpRegistration();
-    const currentBasePaperItemID = noteSession
-      ? noteSession.parentItemId || 0
-      : mode === "paper"
-        ? Number(resolveCurrentPaperBaseItem()?.id || 0)
-        : 0;
+    const currentBasePaperItemID =
+      mode === "paper" ? Number(resolveCurrentPaperBaseItem()?.id || 0) : 0;
     panelRoot.dataset.basePaperItemId =
       Number.isFinite(currentBasePaperItemID) && currentBasePaperItemID > 0
         ? `${Math.floor(currentBasePaperItemID)}`
         : "";
-    panelRoot.dataset.noteKind = noteSession?.noteKind || "";
-    panelRoot.dataset.noteId = noteSession?.noteId
-      ? `${noteSession.noteId}`
-      : "";
-    panelRoot.dataset.noteTitle = noteSession?.title || "";
-    panelRoot.dataset.noteParentItemId = noteSession?.parentItemId
-      ? `${noteSession.parentItemId}`
-      : "";
     if (historyNewBtn) {
       historyNewBtn.style.display = "";
     }
     if (historyToggleBtn) {
       historyToggleBtn.style.display = "";
     }
-    if (item && libraryID > 0 && mode && !noteSession) {
-      if (isClaudeConversationSystem()) {
-        activeClaudeConversationModeByLibrary.set(
-          buildClaudeLibraryStateKey(libraryID),
-          mode,
-        );
-        setLastUsedClaudeConversationMode(libraryID, mode);
+    if (
+      item &&
+      libraryID > 0 &&
+      mode &&
+      // A side chat's ephemeral conversation is never remembered.
+      !isEphemeralConversationKey(Number(conversationKey))
+    ) {
+      // Each runtime writes a different set here: a runtime on the external
+      // turn host (Claude Code, Antigravity) only the mode; Codex and
+      // upstream also the library chat (map and pref) and the paper chat
+      // (map only). All of it goes to this panel's own surface: the
+      // standalone window's writes stay in its own slots.
+      const surface = selectionSurface();
+      const runtimeSystem = getRuntimeConversationSystem();
+      // A selection without a paper (a standalone note, a file the plugin
+      // cannot read, a sync item) opens Library chat by itself, not by the
+      // user's choice: the mode the next paper opens in stays as it was.
+      const modeIsChosen = !isPaperlessSelection(resolveLiveRawPanelItem());
+      const rememberChosenMode = (system: ConversationSystem) => {
+        if (modeIsChosen) rememberMode(system, libraryID, mode, { surface });
+      };
+      if (runtimeSystem && usesExternalTurnHost(runtimeSystem)) {
+        rememberChosenMode(runtimeSystem);
       } else if (isCodexConversationSystem()) {
-        activeCodexConversationModeByLibrary.set(
-          buildCodexLibraryStateKey(libraryID),
-          mode,
-        );
-        setLastUsedCodexConversationMode(libraryID, mode);
+        rememberChosenMode("codex");
         if (mode === "global") {
-          activeCodexGlobalConversationByLibrary.set(
-            buildCodexLibraryStateKey(libraryID),
+          remember(
+            { system: "codex", libraryID, kind: "global", surface },
             item.id,
           );
-          setLastUsedCodexGlobalConversationKey(libraryID, item.id);
         } else if (
           Number.isFinite(conversationKey) &&
           (conversationKey as number) > 0 &&
           Number.isFinite(currentBasePaperItemID) &&
           currentBasePaperItemID > 0
         ) {
-          const normalizedConversationKey = Math.floor(
-            conversationKey as number,
-          );
-          const paperStateKey = buildCodexPaperStateKey(
-            libraryID,
-            Math.floor(currentBasePaperItemID),
-          );
-          activeCodexPaperConversationByPaper.set(
-            paperStateKey,
-            normalizedConversationKey,
+          remember(
+            {
+              system: "codex",
+              libraryID,
+              kind: "paper",
+              paperItemID: Math.floor(currentBasePaperItemID),
+              surface,
+            },
+            Math.floor(conversationKey as number),
+            { persist: false },
           );
         }
       } else {
-        activeConversationModeByLibrary.set(libraryID, mode);
-        setLastUsedUpstreamConversationMode(libraryID, mode);
+        rememberChosenMode("upstream");
         if (mode === "global") {
-          activeGlobalConversationByLibrary.set(libraryID, item.id);
-          setLastUsedUpstreamGlobalConversationKey(libraryID, item.id);
+          remember(
+            { system: "upstream", libraryID, kind: "global", surface },
+            item.id,
+          );
         } else if (
           Number.isFinite(conversationKey) &&
           (conversationKey as number) > 0 &&
           Number.isFinite(currentBasePaperItemID) &&
           currentBasePaperItemID > 0
         ) {
-          const lockedGlobalKey = getLockedGlobalConversationKey(libraryID);
-          if (lockedGlobalKey !== null) {
-            setLockedGlobalConversationKey(libraryID, null);
-            removeAutoLockedGlobalConversationKey(lockedGlobalKey);
+          // A sidebar panel back in Paper chat releases the sidebar's library
+          // lock. The window (and its side chat) has no lock and must not
+          // release the sidebar's.
+          if (surface === "embedded") {
+            const lockedGlobalKey = getLockedGlobalConversationKey(libraryID);
+            if (lockedGlobalKey !== null) {
+              setLockedGlobalConversationKey(libraryID, null);
+              removeAutoLockedGlobalConversationKey(lockedGlobalKey);
+            }
           }
-          const normalizedConversationKey = Math.floor(
-            conversationKey as number,
-          );
-          const paperStateKey = buildPaperStateKey(
-            libraryID,
-            Math.floor(currentBasePaperItemID),
-          );
-          activePaperConversationByPaper.set(
-            paperStateKey,
-            normalizedConversationKey,
+          remember(
+            {
+              system: "upstream",
+              libraryID,
+              kind: "paper",
+              paperItemID: Math.floor(currentBasePaperItemID),
+              surface,
+            },
+            Math.floor(conversationKey as number),
+            { persist: false },
           );
         }
       }
@@ -2206,15 +2225,27 @@ export function setupHandlers(
       // Its label is static "Conversation history" — no text update needed.
     }
     syncChatModeTabs();
-    if (mode === "paper" && status) clearInactivePaperContextHint(status);
-    if (inputBox && !noteSession) {
+    if (inputBox) {
       inputBox.placeholder =
         mode === "global"
           ? t("Ask a research question…")
           : t("Ask about this paper…");
     }
     updateRuntimeModeButton();
-    updateRuntimeSystemToggles();
+    updateRuntimeSwitchControls();
+    if (
+      item &&
+      previousConversationKey &&
+      conversationKey &&
+      conversationKey !== previousConversationKey &&
+      !isEphemeralConversationKey(Number(conversationKey))
+    ) {
+      try {
+        hooks?.onConversationIdentityChanged?.(item, conversationKey);
+      } catch (err) {
+        ztoolkit.log("LLM: conversation identity hook failed", err);
+      }
+    }
   };
   syncConversationIdentity();
   if (getConversationSystem() === "claude_code") {
@@ -2225,7 +2256,9 @@ export function setupHandlers(
   // Preferences window (which runs in a separate window context).
   let cleanupPrefObservers: (() => void) | null = null;
   let cleanupMineruPaperSourceObservers: (() => void) | null = null;
+  let cleanupClaudeFastModeReports: (() => void) | null = null;
   let cleanupModelCapabilitySubscription: (() => void) | null = null;
+  let cleanupModelProviderSync: (() => void) | null = null;
   let codexDirectController: CodexDirectModelReasoningController | null = null;
   {
     const agentPrefKey = `${config.prefsPrefix}.enableAgentMode`;
@@ -2248,6 +2281,10 @@ export function setupHandlers(
         system: "claude_code",
       },
       {
+        key: `${config.prefsPrefix}.claudeCodeBridgeMode`,
+        system: "claude_code",
+      },
+      {
         key: `${config.prefsPrefix}.agentClaudeConfigSource`,
         system: "claude_code",
       },
@@ -2257,6 +2294,10 @@ export function setupHandlers(
       },
       {
         key: `${config.prefsPrefix}.codexAppServerPath`,
+        system: "codex",
+      },
+      {
+        key: `${config.prefsPrefix}.codexHome`,
         system: "codex",
       },
     ];
@@ -2286,6 +2327,12 @@ export function setupHandlers(
     const isPanelUnavailable = () =>
       !(body as Element).isConnected ||
       body.ownerDocument?.defaultView?.closed === true;
+    // A follower window's panel stays on its chat when that chat's runtime
+    // is turned off: the window closes (standaloneWindow.ts).
+    const leaveTurnedOffRuntime = () => {
+      if (isTornSurface(selectionSurface())) return;
+      void switchConversationSystem("upstream");
+    };
     const onAgentPrefChange = () => {
       if (isPanelUnavailable()) {
         cleanupPrefObservers?.();
@@ -2308,15 +2355,13 @@ export function setupHandlers(
               err,
             );
           });
-        if (getConversationSystemPref() === "claude_code") {
-          setConversationSystemPref("upstream");
-        }
+        demoteConversationSystemOnEverySurface("claude_code");
         if (isClaudeConversationSystem()) {
-          void switchConversationSystem("upstream");
+          leaveTurnedOffRuntime();
           return;
         }
       }
-      updateRuntimeSystemToggles();
+      updateRuntimeSwitchControls();
     };
     const onCodexModePrefChange = () => {
       if (isPanelUnavailable()) {
@@ -2324,15 +2369,13 @@ export function setupHandlers(
         return;
       }
       if (!isCodexAppServerModeEnabled()) {
-        if (getConversationSystemPref() === "codex") {
-          setConversationSystemPref("upstream");
-        }
+        demoteConversationSystemOnEverySurface("codex");
         if (isCodexConversationSystem()) {
-          void switchConversationSystem("upstream");
+          leaveTurnedOffRuntime();
           return;
         }
       }
-      updateRuntimeSystemToggles();
+      updateRuntimeSwitchControls();
       updateRuntimeModeButton();
     };
     try {
@@ -2408,10 +2451,6 @@ export function setupHandlers(
     persistChatScrollSnapshot(item, chatBox);
   };
 
-  const isChatViewportVisible = (box: HTMLDivElement): boolean => {
-    return box.clientHeight > 0 && box.getClientRects().length > 0;
-  };
-
   const cleanupChatScroll = chatBox
     ? bindChatScrollLifecycle(
         chatBox,
@@ -2419,6 +2458,21 @@ export function setupHandlers(
         noteQuoteValidationUserActivity,
       )
     : () => {};
+
+  // A reader within one viewport of the top of a long conversation gets the
+  // window of messages before it. Messages still waiting to be drawn come
+  // first: the top of the box is not yet the top of the loaded list.
+  if (chatBox) {
+    const loadEarlierNearTop = () => {
+      if (!item || chatBox.scrollTop > chatBox.clientHeight) return;
+      if (getPendingChatRender(chatBox)) return;
+      void loadEarlierConversationMessages(body, item);
+    };
+    chatBox.addEventListener("scroll", loadEarlierNearTop, { passive: true });
+    panelLifecycle.add(() =>
+      chatBox.removeEventListener("scroll", loadEarlierNearTop),
+    );
+  }
 
   const latestButton =
     body.querySelector<HTMLButtonElement>("#llm-chat-latest");
@@ -2435,6 +2489,37 @@ export function setupHandlers(
     );
   }
 
+  const floatingPanel = body.querySelector<HTMLElement>("#llm-main");
+  const floatingShortcuts = body.querySelector<HTMLElement>("#llm-shortcuts");
+  const floatingComposer = floatingPanel?.querySelector<HTMLElement>(
+    ":scope > .llm-input-section",
+  );
+  if (floatingPanel && floatingShortcuts && floatingComposer) {
+    const floating = bindFloatingComposer({
+      panel: floatingPanel,
+      shortcuts: floatingShortcuts,
+      composer: floatingComposer,
+      strip: floatingPanel.querySelector<HTMLElement>(
+        ":scope > .llm-task-strip",
+      ),
+    });
+    panelLifecycle.add(floating.dispose);
+    const shortcutEdge =
+      floatingComposer.querySelector<HTMLButtonElement>(".llm-shortcut-edge");
+    if (shortcutEdge && chatBox) {
+      panelLifecycle.add(
+        bindShortcutRow({
+          panel: floatingPanel,
+          row: floatingShortcuts,
+          edge: shortcutEdge,
+          composer: floatingComposer,
+          chatBox,
+          syncFloatingHeights: floating.sync,
+        }),
+      );
+    }
+  }
+
   // Capture scroll before click/focus interactions that may trigger a panel
   // re-render, so restore uses the most recent user position.
   body.addEventListener("pointerdown", persistCurrentChatScrollSnapshot, true);
@@ -2449,14 +2534,14 @@ export function setupHandlers(
   // handler on chatBox already keeps the snapshot up to date for programmatic
   // scroll changes.
 
-  let retryMenuAnchor: HTMLButtonElement | null = null;
+  const menus = createMenuRegistry();
   const closeResponseMenu = () => {
     if (responseMenu) responseMenu.style.display = "none";
-    setResponseMenuTarget(null);
+    setResponseMenuTarget(body, null);
   };
   const closePromptMenu = () => {
     if (promptMenu) promptMenu.style.display = "none";
-    setPromptMenuTarget(null);
+    setPromptMenuTarget(body, null);
   };
   const closeExportMenu = () => {
     if (exportMenu) exportMenu.style.display = "none";
@@ -2506,18 +2591,63 @@ export function setupHandlers(
     disposeFooterPermissionControl = controller.dispose;
     void syncFooterPermissionControl();
   }
-  let openReasoningMenu = () => {};
-  let closeReasoningMenu = () => {
-    setFloatingMenuOpen(reasoningMenu, REASONING_MENU_OPEN_CLASS, false);
-  };
   const isHistoryMenuOpen = () =>
     Boolean(historyMenu && historyMenu.style.display !== "none");
   const isHistoryNewMenuOpen = () =>
     Boolean(historyNewMenu && historyNewMenu.style.display !== "none");
   const closeRetryModelMenu = () => {
     setFloatingMenuOpen(retryModelMenu, RETRY_MODEL_MENU_OPEN_CLASS, false);
-    retryMenuAnchor = null;
   };
+  const isSlashMenuOpen = () => isFloatingMenuOpen(slashMenu);
+  const isModelMenuOpen = () => isFloatingMenuOpen(modelMenu);
+  const isShown = (menu: HTMLElement | null) =>
+    Boolean(menu && menu.style.display !== "none");
+  menus.register("response", closeResponseMenu, () => isShown(responseMenu));
+  menus.register("prompt", closePromptMenu, () => isShown(promptMenu));
+  menus.register("export", closeExportMenu, () => isShown(exportMenu));
+  menus.register("historyRow", closeHistoryRowMenu, () =>
+    isShown(historyRowMenu),
+  );
+  menus.register("historyNew", closeHistoryNewMenu, isHistoryNewMenuOpen);
+  menus.register("history", closeHistoryMenu, isHistoryMenuOpen);
+  menus.register("slash", closeSlashMenu, isSlashMenuOpen);
+  menus.register("model", closeModelMenu, isModelMenuOpen);
+  menus.register("retryModel", closeRetryModelMenu, () =>
+    isFloatingMenuOpen(retryModelMenu),
+  );
+  menus.register(
+    "taskPaperCard",
+    () => closeTaskPaperCard(body),
+    () => isTaskPaperCardOpen(body),
+  );
+
+  // The Stacked header's More menu; its items click the Task progress, Open
+  // in window, Settings, Export and Delete buttons, so their handlers stay
+  // the only ones.
+  const headerMoreMenuController = attachHeaderMoreMenuController({
+    body,
+    panelDoc: body.ownerDocument,
+    moreBtn: headerMoreBtn,
+    menu: headerMoreMenu,
+    taskProgressBtn: taskProgressToggleBtn,
+    popoutBtn,
+    settingsBtn,
+    exportBtn,
+    clearBtn,
+    closeOtherMenus: () => {
+      menus.closeMany([
+        "slash",
+        "retryModel",
+        "model",
+        "response",
+        "prompt",
+        "export",
+        "historyNew",
+        "history",
+      ]);
+    },
+  });
+  panelLifecycle.add(headerMoreMenuController.dispose);
 
   const handlerContext: SetupHandlersContext = {
     body,
@@ -2550,7 +2680,7 @@ export function setupHandlers(
     isElementNode,
   });
 
-  attachMenuActionController({
+  const { saveChatAsNoteFromKey } = attachMenuActionController({
     body,
     status,
     responseMenu,
@@ -2573,16 +2703,19 @@ export function setupHandlers(
     restoreLocalPaperHistory,
     preferencesPaneId: PREFERENCES_PANE_ID,
     getItem: () => item,
-    getResponseMenuTarget: () => responseMenuTarget,
-    getPromptMenuTarget: () => promptMenuTarget,
+    getResponseMenuTarget: () => getResponseMenuTarget(body),
+    getPromptMenuTarget: () => getPromptMenuTarget(body),
     getCurrentLibraryID,
     getConversationSystem,
     getCurrentRuntimeModeForItem: (targetItem) =>
       selectedRuntimeModeCache.get(getConversationKey(targetItem)) || null,
     isGlobalMode,
-    ensureConversationLoaded,
+    ensureConversationLoaded: (targetItem) =>
+      ensureConversationLoaded(targetItem, { body }),
     getConversationKey,
     getHistory: (conversationKey) => chatHistory.get(conversationKey) || [],
+    getWholeHistory: (conversationKey) =>
+      loadWholeConversationHistory(conversationKey, getConversationSystem()),
     captureOwnership: (operation, targetConversationKey) => {
       const ownedItem = item;
       if (
@@ -2599,7 +2732,6 @@ export function setupHandlers(
         isPanelOperationLeaseCurrent(lease) &&
         requireCurrentPanelOwnership(body, ownedItem, `${operation}-commit`);
     },
-    resolveActiveNoteSession,
     closeResponseMenu,
     closePromptMenu,
     closeExportMenu,
@@ -2637,13 +2769,12 @@ export function setupHandlers(
     actionsLeft,
     modelBtn,
     modelSlot,
-    reasoningBtn,
-    reasoningSlot,
     uploadBtn,
     selectTextBtn,
     screenshotBtn,
     sendBtn,
     cancelBtn,
+    textSizeBtn,
   });
   let lastUserContextAlignmentPanelWidth = -1;
   const getRoundedPanelWidth = () =>
@@ -2658,12 +2789,32 @@ export function setupHandlers(
       if (panelWidth <= 0) return;
       withScrollGuard(chatBox, conversationKey, () => {
         applyResponsiveActionButtonsLayout();
+        if (isFloatingMenuOpen(modelMenu) && modelBtn && modelMenu) {
+          if (panelWidth !== lastUserContextAlignmentPanelWidth)
+            refreshOpenModelMenu();
+          else positionModelPicker(modelMenu, modelBtn, { panel: body });
+        }
         // The runtime systems share the actions row (row 2) with the panel
-        // actions; that row's gap is the one they compress against.
-        updateHeaderSpacing(
+        // actions. Independent compresses their gap; Stacked picks a fit
+        // stage for the whole row, from arithmetic and not from a re-layout.
+        const headerRow =
           headerTop?.querySelector<HTMLElement>(".llm-header-nav-row") ||
-            headerTop,
-        );
+          headerTop;
+        // The button goes with the room that showed it (or with the layout
+        // that showed it): its menu goes too.
+        if (
+          headerMoreMenuController.isOpen() &&
+          !headerMoreBtn?.getBoundingClientRect().width
+        ) {
+          headerMoreMenuController.close();
+        }
+        if (
+          body.ownerDocument?.documentElement?.getAttribute(
+            "data-llm-sidebar-layout",
+          ) === "stacked"
+        ) {
+          updateHeaderFit(headerRow);
+        }
         if (panelWidth !== lastUserContextAlignmentPanelWidth) {
           syncUserContextAlignmentWidths(body);
           lastUserContextAlignmentPanelWidth = panelWidth;
@@ -2804,8 +2955,8 @@ export function setupHandlers(
 
   const isPaperContextMineru = (paperContext: PaperContextRef): boolean => {
     if (mineruAvailableIds.has(paperContext.contextItemId)) return true;
-    // Check in-memory pdfTextCache (populated after ensurePDFTextCached)
-    const cached = pdfTextCache.get(paperContext.contextItemId);
+    // Check the in-memory paper text (populated after ensurePDFTextCached)
+    const cached = paperTextStore.peek(paperContext.contextItemId);
     if (cached?.sourceType === "mineru") {
       mineruAvailableIds.add(paperContext.contextItemId);
       return true;
@@ -2919,16 +3070,16 @@ export function setupHandlers(
     currentItem: Zotero.Item,
     selectedPaperContexts?: PaperContextRef[],
   ): PaperContextRef[] => {
-    return getAllEffectivePaperContexts(currentItem, selectedPaperContexts)
-      .filter(
-        (paperContext) =>
-          resolvePaperContentSourceMode(currentItem.id, paperContext) !==
-            "pdf" &&
-          isPaperContextFullTextMode(
-            resolvePaperContextNextSendMode(currentItem.id, paperContext),
-          ),
-      )
-      .slice(0, MAX_FULL_TEXT_PAPER_CONTEXTS);
+    return getAllEffectivePaperContexts(
+      currentItem,
+      selectedPaperContexts,
+    ).filter(
+      (paperContext) =>
+        resolvePaperContentSourceMode(currentItem.id, paperContext) !== "pdf" &&
+        isPaperContextFullTextMode(
+          resolvePaperContextNextSendMode(currentItem.id, paperContext),
+        ),
+    );
   };
 
   const getEffectivePdfModePaperContexts = (
@@ -2992,25 +3143,34 @@ export function setupHandlers(
       cache.delete(normalizedKey);
     }
   };
-  const persistDraftInputForCurrentConversation = () => {
+  const persistDraftInputForCurrentConversation = (options?: {
+    resize?: boolean;
+  }) => {
     // Most programmatic composer updates already persist immediately. Keeping
     // sizing here makes those paths share the same behavior as typed input.
-    resizeTextareaToContent(inputBox);
-    // Don't persist the edit-mode text as a draft; the real draft was saved in
-    // inlineEditSavedDraft when edit mode was entered.
-    if (!item || !inputBox || inlineEditTarget) return;
+    // A conversation switch skips it: the next draft is restored and sized
+    // right after, and measuring here forces an extra layout of the window.
+    if (options?.resize !== false) resizeTextareaToContent(inputBox);
+    // Don't persist the edit-mode text as a draft; the real draft was saved
+    // with this panel's edit when edit mode was entered.
+    if (!item || !inputBox || getInlineEditTarget(body)) return;
     setDraftInputForConversation(getConversationKey(item), inputBox.value);
   };
   const restoreDraftInputForCurrentConversation = () => {
     if (!item || !inputBox) return;
     // Don't overwrite the user's in-progress edit text; the real draft was saved
-    // in inlineEditSavedDraft when edit mode was entered and will be restored by
-    // inlineEditCleanup when the edit session ends.
-    if (inlineEditTarget) return;
+    // with this panel's edit when edit mode was entered and is restored when
+    // the edit ends.
+    if (getInlineEditTarget(body)) return;
     const cache = isWebChatModeActive()
       ? webChatDraftInputCache
       : draftInputCache;
-    inputBox.value = cache.get(getConversationKey(item)) || "";
+    const draft = cache.get(getConversationKey(item)) || "";
+    // A switch restores the draft, then its panel refresh restores it again.
+    // Measuring the composer forces a layout of the whole panel; the same
+    // text keeps the height it has.
+    if (inputBox.value === draft) return;
+    inputBox.value = draft;
     resizeTextareaToContent(inputBox);
   };
   const clearDraftInputState = (itemId: number) => {
@@ -3081,7 +3241,7 @@ export function setupHandlers(
   );
   const getLatestEditablePair = async () => {
     if (!item) return null;
-    await ensureConversationLoaded(item as Zotero.Item);
+    await ensureConversationLoaded(item as Zotero.Item, { body });
     const key = getConversationKey(item);
     const history = chatHistory.get(key) || [];
     const pair = findLatestRetryPair(history);
@@ -3096,7 +3256,7 @@ export function setupHandlers(
   let autoLoadedContextPanelItemKey: string | null = null;
   let autoLoadedContextSourceSnapshotIsExplicit = false;
   let autoLoadedPaperContextGeneration = 0;
-  let autoLoadedPaperContextPromise: Promise<PaperContextRef | null> | null =
+  let autoLoadedContextSourcePromise: Promise<ResolvedContextSource | null> | null =
     null;
   let requestAutoLoadedPaperContextRefresh: (() => void) | null = null;
 
@@ -3161,7 +3321,7 @@ export function setupHandlers(
     autoLoadedPaperContextContentSourceMode = null;
     autoLoadedContextPanelItemKey = null;
     autoLoadedContextSourceSnapshotIsExplicit = false;
-    autoLoadedPaperContextPromise = null;
+    autoLoadedContextSourcePromise = null;
     panelRoot.dataset.contextItemId = "";
   };
 
@@ -3222,17 +3382,6 @@ export function setupHandlers(
     panelItemOverride?: Zotero.Item | null,
   ): ResolvedContextSource | null => {
     if (!item) return null;
-    const noteSession = resolveCurrentNoteSession();
-    if (noteSession?.noteKind === "standalone") return null;
-    if (noteSession?.noteKind === "item") {
-      const parentItem = resolveCurrentNoteParentItem();
-      if (!parentItem) return null;
-      const activeReaderAttachment = getActiveContextAttachmentFromTabs();
-      if (activeReaderAttachment?.parentID === parentItem.id) {
-        return resolveContextSourceItem(activeReaderAttachment);
-      }
-      return null;
-    }
     if (isGlobalMode()) return null;
     const sourceItem =
       panelItemOverride === undefined
@@ -3246,13 +3395,29 @@ export function setupHandlers(
     }
     const activeReaderAttachment = getActiveContextAttachmentFromTabs();
     if (activeReaderAttachment) {
+      const ownerPaperId = sourceItem?.isAttachment?.()
+        ? sourceItem.parentID
+        : sourceItem?.id;
+      if (
+        sourceItem &&
+        ownerPaperId &&
+        activeReaderAttachment.id !== sourceItem.id &&
+        activeReaderAttachment.parentID !== ownerPaperId
+      ) {
+        // The reader shows another paper; resolve the panel's own paper.
+        return resolveContextSourceItem(sourceItem);
+      }
       return resolveContextSourceItem(activeReaderAttachment);
     }
     return null;
   };
 
+  /** The user removed the paper chip beside an open child note. */
+  const isAutoLoadedPaperRemoved = () =>
+    isOpenNotePaperRemoved(Number(conversationKey || 0));
+
   const resolveAutoLoadedPaperContext = (): PaperContextRef | null => {
-    if (isGlobalMode()) {
+    if (isGlobalMode() || isAutoLoadedPaperRemoved()) {
       panelRoot.dataset.contextItemId = "";
       return null;
     }
@@ -3266,47 +3431,51 @@ export function setupHandlers(
     return resolveAutoLoadedContextSourceSync()?.paperContext || null;
   };
 
+  // Resolves to this call's own resolution. The shared snapshot can be
+  // cleared or replaced while it awaits (the panel moving to another paper),
+  // so a send must not read the snapshot back after the await.
   const resolveAutoLoadedContextSourceAsync =
     async (): Promise<ResolvedContextSource | null> => {
-      await resolveAutoLoadedPaperContextAsync();
-      return autoLoadedContextSourceSnapshot ?? null;
-    };
-
-  const resolveAutoLoadedPaperContextAsync =
-    async (): Promise<PaperContextRef | null> => {
       if (!item) return null;
-      if (isGlobalMode()) {
+      if (isGlobalMode() || isAutoLoadedPaperRemoved()) {
         panelRoot.dataset.contextItemId = "";
         return null;
       }
       if (autoLoadedContextSourceSnapshot !== undefined) {
         if (isAutoLoadedContextSnapshotCurrent()) {
           writeAutoLoadedContextItemId(autoLoadedContextSourceSnapshot);
-          return autoLoadedContextSourceSnapshot?.paperContext || null;
+          return autoLoadedContextSourceSnapshot;
         }
         clearAutoLoadedContextSnapshot();
       }
-      if (autoLoadedPaperContextPromise) return autoLoadedPaperContextPromise;
+      if (autoLoadedContextSourcePromise) return autoLoadedContextSourcePromise;
       const requestGeneration = autoLoadedPaperContextGeneration;
-      autoLoadedPaperContextPromise = (async () => {
+      const pending = (async () => {
         const panelItem = resolveAutoLoadedContextPanelItem();
         if (!panelItem) return null;
         const contextSource = await resolveContextSourceItemAsync(panelItem);
-        const paperContext = contextSource.paperContext || null;
         if (
           panelRoot.dataset.handlersAttached === thisGen &&
           requestGeneration === autoLoadedPaperContextGeneration
         ) {
           setAutoLoadedContextSnapshot(contextSource, panelItem);
         }
-        return paperContext;
+        return contextSource;
       })();
+      autoLoadedContextSourcePromise = pending;
       try {
-        return await autoLoadedPaperContextPromise;
+        return await pending;
       } finally {
-        autoLoadedPaperContextPromise = null;
+        // A newer resolution may own the slot by now; leave it in place.
+        if (autoLoadedContextSourcePromise === pending) {
+          autoLoadedContextSourcePromise = null;
+        }
       }
     };
+
+  const resolveAutoLoadedPaperContextAsync =
+    async (): Promise<PaperContextRef | null> =>
+      (await resolveAutoLoadedContextSourceAsync())?.paperContext || null;
 
   const refreshAutoLoadedPaperContextForCurrentItem = () => {
     clearAutoLoadedContextSnapshot();
@@ -3358,6 +3527,10 @@ export function setupHandlers(
     paperChipMenuTarget = null;
     paperChipMenuSticky = false;
   };
+  menus.register("paperChipCache", closePaperChipMineruCacheMenu, () =>
+    isShown(paperChipMineruCacheMenu),
+  );
+  menus.register("paperChip", closePaperChipMenu, () => isShown(paperChipMenu));
   const buildPaperMetaText = (paper: {
     firstCreator?: string;
     year?: string;
@@ -3786,24 +3959,6 @@ export function setupHandlers(
     });
     menu.appendChild(showCacheButton);
 
-    ownerDoc.addEventListener(
-      "keydown",
-      (event: Event) => {
-        const keyboardEvent = event as KeyboardEvent;
-        if (
-          keyboardEvent.key !== "Escape" ||
-          !paperChipMineruCacheMenu ||
-          paperChipMineruCacheMenu.style.display === "none"
-        ) {
-          return;
-        }
-        closePaperChipMineruCacheMenu();
-        event.preventDefault();
-        event.stopPropagation();
-      },
-      true,
-    );
-
     body.appendChild(menu);
     paperChipMineruCacheMenu = menu;
     return menu;
@@ -3887,9 +4042,7 @@ export function setupHandlers(
           : {
               contextItem: null,
               paperContext: selectedContext,
-              statusText: selectedContext.attachmentTitle
-                ? `using the selected ${selectedContext.attachmentTitle} as context`
-                : "using the selected attachment as context",
+              statusText: readingStatus(selectedContext.title),
               contentSourceMode: selectedContext.contentSourceMode,
             };
         setAutoLoadedContextSnapshot(
@@ -4089,18 +4242,6 @@ export function setupHandlers(
     openPaperChipMenu(paperChipMenuAnchor, paperChipMenuTarget, {
       sticky: paperChipMenuSticky,
     });
-  };
-  const schedulePaperChipMenuClose = () => {
-    if (paperChipMenuSticky) return;
-    const win = body.ownerDocument?.defaultView;
-    if (!win) {
-      closePaperChipMenu();
-      return;
-    }
-    clearPaperChipMenuHideTimer();
-    paperChipMenuHideTimer = win.setTimeout(() => {
-      closePaperChipMenu();
-    }, 100);
   };
   const resolvePaperContextFromChipElement = (
     chip: HTMLElement,
@@ -4584,6 +4725,61 @@ export function setupHandlers(
     list.appendChild(chip);
   };
 
+  const appendConversationChip = (
+    ownerDoc: Document,
+    list: HTMLDivElement,
+    ref: AttachedConversationRef,
+    removableIndex: number,
+  ) => {
+    const chip = createElement(
+      ownerDoc,
+      "div",
+      "llm-selected-context llm-conversation-context-chip",
+    );
+    chip.dataset.conversationIndex = `${removableIndex}`;
+    chip.classList.add("collapsed");
+
+    const chipHeader = createElement(
+      ownerDoc,
+      "div",
+      "llm-image-preview-header llm-selected-context-header llm-conversation-chip-header",
+    );
+    const labelText = formatAttachedConversationLabel(ref);
+    const chipLabel = createElement(
+      ownerDoc,
+      "span",
+      "llm-conversation-chip-label",
+      { title: labelText },
+    );
+    const chipIcon = createContextIcon(
+      ownerDoc,
+      "model",
+      "llm-conversation-chip-icon",
+    );
+    const chipTitle = createElement(
+      ownerDoc,
+      "span",
+      "llm-conversation-chip-title",
+      { textContent: labelText },
+    );
+    chipLabel.append(chipIcon, chipTitle);
+    const removeBtn = createElement(
+      ownerDoc,
+      "button",
+      "llm-remove-img-btn llm-conversation-clear",
+      {
+        type: "button",
+        textContent: "\u00D7",
+        title: `Remove ${ref.title}`,
+      },
+    ) as HTMLButtonElement;
+    removeBtn.dataset.conversationIndex = `${removableIndex}`;
+    removeBtn.setAttribute("aria-label", `Remove ${ref.title}`);
+    chipHeader.append(chipLabel, removeBtn);
+    chip.appendChild(chipHeader);
+    list.appendChild(chip);
+  };
+
   const updatePaperPreview = () => {
     renderPaperPreview();
     // Task progress lists what the context bar holds: follow every change.
@@ -4603,11 +4799,14 @@ export function setupHandlers(
     const selectedCollections =
       selectedCollectionContextCache.get(itemId) || [];
     const selectedTags = selectedTagContextCache.get(itemId) || [];
+    const selectedConversations =
+      composeContextStore.attachedConversations.list(itemId);
     const hasAnyContext =
       selectedPapers.length > 0 ||
       selectedOtherRefs.length > 0 ||
       selectedCollections.length > 0 ||
       selectedTags.length > 0 ||
+      selectedConversations.length > 0 ||
       !!autoLoadedPaperContext;
     const paperBar = body.querySelector<HTMLElement>("#llm-paper-bar");
     const sourceShortcut = body.querySelector<HTMLButtonElement>(
@@ -4766,6 +4965,8 @@ export function setupHandlers(
       if (autoLoadedPaperContext) {
         appendPaperChip(ownerDoc, paperPreviewList, autoLoadedPaperContext, {
           autoLoaded: true,
+          // Beside an open child note, the paper can be taken out of the chat.
+          removable: canRemoveOpenNotePaper(Number(conversationKey || 0)),
           fullText: isPaperContextFullTextMode(
             resolvePaperContextNextSendMode(itemId, autoLoadedPaperContext),
           ),
@@ -4797,6 +4998,9 @@ export function setupHandlers(
     });
     selectedTags.forEach((ref, index) => {
       appendTagChip(ownerDoc, paperPreviewList, ref, index);
+    });
+    selectedConversations.forEach((ref, index) => {
+      appendConversationChip(ownerDoc, paperPreviewList, ref, index);
     });
   };
 
@@ -5147,6 +5351,14 @@ export function setupHandlers(
   const disposeHistoryActivity = historyMenu
     ? observeHistoryActivity(historyMenu)
     : null;
+  // The menu is emptied on every redraw; the card lives in the panel root.
+  const disposeHistoryOriginCard = historyMenu
+    ? bindHistoryOriginCard(
+        body.ownerDocument as Document,
+        historyMenu,
+        panelRoot,
+      )
+    : null;
   const runPanelStateRefreshNow = () => {
     if (!panelRoot.isConnected) return;
     const previousHeight = measureContextPreviewHeight();
@@ -5180,26 +5392,270 @@ export function setupHandlers(
   };
   requestAutoLoadedPaperContextRefresh = updatePaperPreviewPreservingScroll;
 
+  // The body outlives a redraw of its panel, so what this setup listens for
+  // on it goes with this setup: left behind, one click would be handled once
+  // for every redraw, by handlers whose panel is gone.
+  const onPanelEvent = (type: string, handler: (event: Event) => void) => {
+    body.addEventListener(type, handler);
+    panelLifecycle.add(() => body.removeEventListener(type, handler));
+  };
   // Task progress lists the context bar's papers and can remove one. A paper
   // added on its own loses its chip; a paper that came with a folder or a tag
   // is excluded from that folder or tag (the chip stays and counts it), so
   // retrieval and the next question leave it out.
-  body.addEventListener(TASK_PROGRESS_REMOVE_PAPER_EVENT, (event: Event) => {
+  onPanelEvent(TASK_PROGRESS_REMOVE_PAPER_EVENT, (event: Event) => {
     void removeTaskProgressPaper(event);
   });
-  // "Source" on a passage the card lists: open its paper at the passage.
-  body.addEventListener(TASK_PROGRESS_OPEN_PASSAGE_EVENT, (event: Event) => {
+  onPanelEvent(TASK_PROGRESS_RESTORE_PAPER_EVENT, (event: Event) => {
+    const itemId = Number(
+      (event as CustomEvent<{ itemId?: number }>).detail?.itemId || 0,
+    );
+    if (!item || !restoreRemovedTaskPaper(item.id, itemId)) return;
+    initializedConversationComposeContextKeys.add(item.id);
+    updatePaperPreviewPreservingScroll();
+  });
+  // "Source" on a passage the card lists, or a citation under its paper:
+  // open the paper at the passage.
+  onPanelEvent(TASK_PROGRESS_OPEN_PASSAGE_EVENT, (event: Event) => {
     const target = (event as CustomEvent<TaskPaperPassageTarget>).detail;
     if (!target || !(Number(target.itemId) > 0)) return;
     const button =
       (event.target as Element | null)?.closest?.<HTMLButtonElement>(
-        "button.llm-task-paper-open",
+        "button.llm-task-paper-open, button.llm-task-paper-citation",
       ) || null;
     void navigateToTaskPaperPassage({ body, target, button }).catch(
       (error: unknown) => {
         appLogger.warn("LLM task progress passage open failed", error);
       },
     );
+  });
+  // "Open page" on a scholarly paper or web page: the side panel's page view
+  // when the window has one, otherwise the default browser.
+  onPanelEvent(TASK_PROGRESS_OPEN_SOURCE_EVENT, (event: Event) => {
+    const source = (event as CustomEvent<TaskProgressOpenSourceDetail>).detail
+      ?.source;
+    if (!source?.url) return;
+    openWebSourceLink(body.ownerDocument, {
+      url: source.url,
+      title: source.title,
+      organization: source.organization,
+      hostname: source.hostname,
+      faviconUrl: source.faviconUrl,
+      ...(source.kind === "paper" ? { kind: "paper" as const } : {}),
+      runId: (event as CustomEvent<TaskProgressOpenSourceDetail>).detail.runId,
+    });
+  });
+  let clearAnswerLight: ((event: Event) => void) | null = null;
+  /**
+   * Scroll the chat to `target`, pulse what was lit (and flash `mark`), and
+   * keep the light until the next click in the chat.
+   */
+  const showLitAnswer = (
+    chatBox: HTMLDivElement | null,
+    target: HTMLElement,
+    lit: HTMLElement[],
+    mark: HTMLElement | null,
+  ) => {
+    const win = body.ownerDocument?.defaultView;
+    // Its start at the top of what shows of the chat: a long sentence reads
+    // down from there, above the chips and composer. As a navigation, so a
+    // chat that was following its last answer stops pulling back down.
+    const navigated =
+      chatBox &&
+      navigateChatToMessage({
+        conversationKey: Number(panelRoot.dataset.itemId),
+        chatBox,
+        targetElement: target,
+        behavior: win?.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches
+          ? "auto"
+          : "smooth",
+        // Its first line below what covers the chat's top (the standalone
+        // window's title row runs over it), with the chat's own gap.
+        viewportOffsetTop:
+          (Number.parseFloat(
+            win?.getComputedStyle(chatBox)?.scrollPaddingTop || "0",
+          ) || 0) + getChatCoveredTop(chatBox),
+      });
+    if (!navigated) {
+      try {
+        target.scrollIntoView({ block: "start", behavior: "smooth" });
+      } catch {
+        target.scrollIntoView();
+      }
+    }
+    pulseAnswerQuote(lit);
+    if (mark) {
+      mark.classList.remove("llm-web-source-flash");
+      void mark.getBoundingClientRect();
+      mark.classList.add("llm-web-source-flash");
+      win?.setTimeout(
+        () => mark.classList.remove("llm-web-source-flash"),
+        1600,
+      );
+    }
+    if (lit.length) {
+      // The light stays until the next click in the chat, not on the
+      // scrollbar or the lit words (to select and copy them).
+      const chat = body.querySelector("#llm-chat-box") || body;
+      if (clearAnswerLight)
+        chat.removeEventListener("mousedown", clearAnswerLight);
+      const clear = (event: Event) => {
+        const hit = event.target as Element | null;
+        if (hit === chat || lit.some((node) => hit && node.contains(hit)))
+          return;
+        chat.removeEventListener("mousedown", clear);
+        clearAnswerLight = null;
+        clearAnswerQuoteHighlights(body);
+      };
+      clearAnswerLight = clear;
+      win?.setTimeout(() => {
+        if (clearAnswerLight === clear)
+          chat.addEventListener("mousedown", clear);
+      }, 0);
+    }
+  };
+  // "Show in answer": scroll the chat to the sentence that uses the source,
+  // light it, and flash its marker (or a library paper's quote chip).
+  onPanelEvent(TASK_PROGRESS_SHOW_IN_ANSWER_EVENT, (event: Event) => {
+    const detail = (event as CustomEvent<TaskProgressShowInAnswerDetail>)
+      .detail;
+    if (!detail?.key) return;
+    const chatBox = body.querySelector(
+      "#llm-chat-box",
+    ) as HTMLDivElement | null;
+    // Older turns of a long conversation may still be waiting to be drawn.
+    flushPendingChatRender(chatBox);
+    clearAnswerQuoteHighlights(body);
+    const roots = findAnswerRoots(body, detail.runId);
+    // A cited passage: every sentence that cites it, by its marks.
+    const passage = detail.citationId
+      ? lightCitedPassage(roots, detail.citationId, detail.texts || [])
+      : null;
+    const mark = passage ? passage.mark : findAnswerSourceMark(detail);
+    const lit = passage
+      ? passage.lit
+      : detail.text
+        ? highlightAnswerQuote(roots, detail.text, mark)
+        : [];
+    // Never a click that does nothing: without the sentence or its marker,
+    // the run's answer itself, and a line that says so.
+    const own = detail.runId ? roots[0] : undefined;
+    const target = lit[0] || mark || own;
+    if (!lit.length && !mark && status && (detail.text || detail.citationId))
+      setStatus(
+        status,
+        target
+          ? t("Couldn't find that sentence in the answer; showing the answer")
+          : t("Couldn't find that sentence in the chat"),
+        "warning",
+      );
+    if (!target) return;
+    showLitAnswer(chatBox, target, lit, mark);
+  });
+  // A chip quoting a model response: show the quoted words in the answer.
+  onPanelEvent(SHOW_QUOTED_ANSWER_TEXT_EVENT, (event: Event) => {
+    const detail = (event as CustomEvent<ShowQuotedAnswerTextDetail>).detail;
+    if (!detail?.text) return;
+    const chatBox = body.querySelector(
+      "#llm-chat-box",
+    ) as HTMLDivElement | null;
+    // Older turns of a long conversation may still be waiting to be drawn.
+    flushPendingChatRender(chatBox);
+    clearAnswerQuoteHighlights(body);
+    const lit = highlightQuotedAnswerText(
+      body,
+      detail.text,
+      detail.answerWords,
+    );
+    if (!lit[0]) return;
+    showLitAnswer(chatBox, lit[0], lit, null);
+  });
+  /**
+   * Light each sentence that cites a passage near the answer's marks that
+   * hold its id (the nth sentence by the mark that closes it); a sentence
+   * whose words are not found lights as its mark's own sentence. A passage the answer
+   * only quotes lights its card. In reading order, with its first mark.
+   */
+  const lightCitedPassage = (
+    roots: readonly HTMLElement[],
+    citationId: string,
+    texts: readonly string[],
+  ): { mark: HTMLElement | null; lit: HTMLElement[] } => {
+    const marks = roots.flatMap(
+      (root) =>
+        Array.from(
+          root.querySelectorAll(".llm-paper-cite-mark[data-citation-ids]"),
+        ) as HTMLElement[],
+    );
+    const own = marks.filter((node) =>
+      (node.dataset.citationIds || "").split(" ").includes(citationId),
+    );
+    const lit: HTMLElement[] = [];
+    const add = (nodes: readonly HTMLElement[]) => {
+      for (const node of nodes) if (!lit.includes(node)) lit.push(node);
+    };
+    // One mark per sentence, as `texts` has one entry per sentence.
+    const closing = sentenceClosingMarks(own);
+    texts.forEach((text, index) => {
+      const near = closing[index] || own[0] || null;
+      const found = text ? highlightAnswerQuote(roots, text, near) : [];
+      if (found.length) add(found);
+      else if (closing[index]) add(highlightSentenceBeforeMark(closing[index]));
+    });
+    if (!lit.length)
+      for (const node of own) add(highlightSentenceBeforeMark(node));
+    if (!lit.length) add(highlightAnswerQuoteCard(roots, citationId));
+    lit.sort((left, right) =>
+      left.compareDocumentPosition(right) & 4 ? -1 : 1,
+    );
+    return { mark: own[0] || null, lit };
+  };
+  const findAnswerSourceMark = (
+    detail: TaskProgressShowInAnswerDetail,
+  ): HTMLElement | null => {
+    const indicators = Array.from(
+      body.querySelectorAll(".llm-web-source-indicator"),
+    ) as HTMLElement[];
+    const ofRun = (node: HTMLElement, runId?: string) =>
+      !runId || node.dataset.runId === runId;
+    // The quote's own marker first.
+    if (detail.anchor !== undefined) {
+      const own =
+        indicators.find(
+          (node) =>
+            ofRun(node, detail.runId) &&
+            node.dataset.anchorIndex === String(detail.anchor),
+        ) || null;
+      if (own) return own;
+    }
+    const marks = (runId?: string) =>
+      indicators.find(
+        (node) =>
+          ofRun(node, runId) &&
+          node.dataset.placement !== "end" &&
+          (node.dataset.sourceKeys || "").split(" ").includes(detail.key),
+      ) || null;
+    const itemId = Number(detail.itemId);
+    const chip = (runId?: string) =>
+      itemId > 0 ? findCitationChipForItem(body, itemId, runId) : null;
+    // Only the run's own: another answer's chip would lead to that answer.
+    return marks(detail.runId) || chip(detail.runId);
+  };
+  // "Search scholarly sources too" / "Search the web too": ask it as a
+  // follow-up.
+  onPanelEvent(TASK_PROGRESS_OFFER_EVENT, (event: Event) => {
+    const what = (event as CustomEvent<TaskProgressOfferDetail>).detail?.what;
+    if (what !== "scholarly" && what !== "web") return;
+    if (!item || isRequestPending(getConversationKey(item))) return;
+    void doSend({
+      overrideText:
+        what === "web"
+          ? t("Yes, search the web too.")
+          : t("Yes, search scholarly sources too."),
+      // The composer's own draft stays; nothing to put back if it fails.
+      preserveInputDraft: true,
+      restoreQueuedInput: () => undefined,
+    });
   });
   const removeTaskProgressPaper = async (event: Event) => {
     if (!item) return;
@@ -5214,8 +5670,9 @@ export function setupHandlers(
     const removed = papers.filter((paper) => paper.itemId === itemId);
     let changed = false;
     if (removed.length) {
+      noteRemovedTaskPaper(item.id, itemId, papers);
       for (const paper of removed) {
-        paperContextModeOverrides.delete(`${item.id}:${buildPaperKey(paper)}`);
+        paperContextModeOverrides.delete(ownerScopedPaperKey(item.id, paper));
       }
       const next = papers.filter((paper) => paper.itemId !== itemId);
       if (next.length) selectedPaperContextCache.set(item.id, next);
@@ -5244,11 +5701,13 @@ export function setupHandlers(
         }) as T;
       let excluded = false;
       const nextCollections = collections.map((ref) => {
+        if (ref.excludedItemIds?.includes(itemId)) return ref;
         if (!holds({ collections: [ref] })) return ref;
         excluded = true;
         return exclude(ref);
       });
       const nextTags = tags.map((ref) => {
+        if (ref.excludedItemIds?.includes(itemId)) return ref;
         if (!holds({ tags: [ref] })) return ref;
         excluded = true;
         return exclude(ref);
@@ -5273,6 +5732,12 @@ export function setupHandlers(
   const updateSelectedTextPreviewPreservingScroll = () => {
     schedulePanelStateRefresh();
   };
+  // A Claude Code turn reported whether it really ran in fast mode.
+  cleanupClaudeFastModeReports = onClaudeFastModeReport(() => {
+    if (setupHandlersCleaned) return;
+    updateModelButton();
+    if (isFloatingMenuOpen(modelMenu)) refreshOpenModelMenu();
+  });
   cleanupMineruPaperSourceObservers = (() => {
     const unsubscribeProcessing = onProcessingStatusChange(() => {
       syncMineruPaperSourceState();
@@ -5287,7 +5752,11 @@ export function setupHandlers(
       unsubscribeBatch();
     };
   })();
+  // Counts chat draws, so an in-place paper switch can tell that another
+  // conversation was drawn while it was loading.
+  let chatDrawCount = 0;
   const refreshChatPreservingScroll = () => {
+    chatDrawCount += 1;
     if (!item) {
       runWithChatScrollGuard(() => {
         refreshChat(body, item);
@@ -5295,6 +5764,14 @@ export function setupHandlers(
       return;
     }
     refreshConversationPanels(body, item);
+  };
+  const refreshOwnChatPreservingScroll = () => {
+    if (!item) {
+      refreshChatPreservingScroll();
+      return;
+    }
+    chatDrawCount += 1;
+    refreshChat(body, item);
   };
 
   resetComposePreviewUI = () => {
@@ -5353,7 +5830,6 @@ export function setupHandlers(
     isClaudeConversationSystem,
     isCodexConversationSystem,
     isRuntimeConversationSystem,
-    isNoteSession,
     isGlobalMode,
     isPaperMode,
     isWebChatMode,
@@ -5368,9 +5844,9 @@ export function setupHandlers(
     syncQueuedFollowUpRegistration,
     updateRuntimeModeButton,
     refreshChatPreservingScroll,
+    refreshOwnChatPreservingScroll,
     resetComposePreviewUI,
     updateModelButton: () => updateModelButton(),
-    updateReasoningButton: () => updateReasoningButton(),
     updatePaperPreviewPreservingScroll,
     clearForcedSkill: () => clearForcedSkill(),
     closePaperPicker: () => closePaperPicker(),
@@ -5393,13 +5869,31 @@ export function setupHandlers(
     notifyConversationHistoryChanged,
     renderWebChatHistoryMenu: () => renderWebChatHistoryMenu(),
     closeModelMenu: () => closeModelMenu(),
-    closeReasoningMenu: () => closeReasoningMenu(),
     closeSlashMenu: () => closeSlashMenu(),
     getSelectedModelInfo: () => getSelectedModelInfo(),
     markNextWebChatSendAsNewChat: () => markNextWebChatSendAsNewChat(),
     primeFreshWebChatPaperChipState: () => primeFreshWebChatPaperChipState(),
+    moveToOwnWebChatSession: () => moveToOwnWebChatSession(),
     updateImagePreviewPreservingScroll,
     switchConversationSystem,
+    getHistorySystems: () =>
+      resolveUnifiedHistorySystems({
+        activeSystem: getConversationSystem(),
+        runtimeEnabled: mapRuntimeConversationSystems(isRuntimeModeAvailable),
+        singleSystem: isSidePanel,
+      }),
+    isRuntimeSystemSwitchInFlight: () => runtimeSystemSwitchInFlight,
+    openHistoryEntryInSystem: (system, target) =>
+      openHistoryEntryInSystem(system, target),
+    setSurfaceConversationSystem: (system) => {
+      const previous = panelChoices.getConversationSystem();
+      panelChoices.setConversationSystem(system);
+      return () => {
+        if (panelChoices.getConversationSystem() === system) {
+          panelChoices.setConversationSystem(previous);
+        }
+      };
+    },
     setActiveEditSession: (value) => {
       activeEditSession = value;
     },
@@ -5459,77 +5953,72 @@ export function setupHandlers(
     syncConversationIdentity();
   };
 
+  /** Switches this panel's runtime to `targetSystem` (the runtime menu). */
   const switchRuntimeSystemFromControl = async (
-    clickedSystem: RuntimeConversationSystem,
+    targetSystem: ConversationSystem,
   ) => {
     if (
       runtimeSystemSwitchInFlight ||
       !item ||
-      (clickedSystem === "codex"
-        ? !isCodexModeAvailable()
-        : !isClaudeModeAvailable())
+      (isRuntimeSystem(targetSystem) && !isRuntimeModeAvailable(targetSystem))
     ) {
       return;
     }
     recoverDriftedPanelScopeForRuntimeToggle();
     runtimeSystemSwitchInFlight = true;
-    updateRuntimeSystemToggles();
+    updateRuntimeSwitchControls();
     try {
-      const nextSystem = resolveRuntimeSystemToggleTarget(
-        getConversationSystem(),
-        clickedSystem,
-      );
-      await switchConversationSystem(nextSystem, { forceFresh: true });
+      await switchConversationSystem(targetSystem, { forceFresh: true });
     } catch (err) {
       appLogger.warn("LLM: Failed to switch conversation runtime", err);
     } finally {
       runtimeSystemSwitchInFlight = false;
-      updateRuntimeSystemToggles();
+      updateRuntimeSwitchControls();
     }
   };
-  for (const system of RUNTIME_CONVERSATION_SYSTEMS) {
-    const button = panelRuntimeSystemControls.buttons[system];
-    if (!button) continue;
-    button.addEventListener("click", (event: Event) => {
-      event.preventDefault();
-      event.stopPropagation();
-      void switchRuntimeSystemFromControl(system);
-    });
-  }
-
-  const modelRouteHint = (entry: RuntimeModelEntry) => {
-    if (entry.providerLabel !== "Magpie") return "";
-    return entry.providerProtocol === "responses_api"
-      ? "，Responses API"
-      : "，Chat Completions";
+  /**
+   * Opens a history row of another runtime: switches this panel to `system`
+   * and opens the row's conversation directly. Runs inside the same in-flight
+   * guard as the runtime menu, so the badge shows busy and a second row click
+   * is refused until this one ends.
+   */
+  const openHistoryEntryInSystem = async (
+    system: ConversationSystem,
+    target: RuntimeHistoryTarget,
+  ): Promise<boolean> => {
+    if (
+      runtimeSystemSwitchInFlight ||
+      !item ||
+      (isRuntimeSystem(system) && !isRuntimeModeAvailable(system))
+    ) {
+      return false;
+    }
+    recoverDriftedPanelScopeForRuntimeToggle();
+    runtimeSystemSwitchInFlight = true;
+    updateRuntimeSwitchControls();
+    try {
+      return await switchConversationSystem(system, { target });
+    } catch (err) {
+      appLogger.warn("LLM: Failed to open a history row in its runtime", err);
+      return false;
+    } finally {
+      runtimeSystemSwitchInFlight = false;
+      updateRuntimeSwitchControls();
+      updateRuntimeModeButton();
+    }
   };
   const getModelChoices = () => {
     const choices = isClaudeConversationSystem()
       ? getClaudeRuntimeModelEntries()
       : isCodexConversationSystem()
         ? getCodexRuntimeModelEntries()
-        : getAvailableModelEntries();
-    const groupedChoices: Array<{
-      providerLabel: string;
-      entries: RuntimeModelEntry[];
-    }> = [];
-    const groupedByProvider = new Map<string, RuntimeModelEntry[]>();
-
-    for (const entry of choices) {
-      const existing = groupedByProvider.get(entry.providerLabel);
-      if (existing) {
-        existing.push(entry);
-        continue;
-      }
-      const entries = [entry];
-      groupedByProvider.set(entry.providerLabel, entries);
-      groupedChoices.push({
-        providerLabel: entry.providerLabel,
-        entries,
-      });
-    }
-
-    return { choices, groupedChoices };
+        : isAntigravityConversationSystem()
+          ? getAntigravityRuntimeModelEntries()
+          : getAvailableModelEntries().filter(
+              // Neither a side chat nor a torn-off window runs on WebChat.
+              (entry) => offersWebChatModels() || entry.authMode !== "webchat",
+            );
+    return { choices, groupedChoices: groupModelChoices(choices) };
   };
 
   getSelectedModelInfo = () => {
@@ -5538,9 +6027,11 @@ export function setupHandlers(
       ? getSelectedClaudeRuntimeEntry()
       : isCodexConversationSystem()
         ? getSelectedCodexRuntimeEntry()
-        : item
-          ? getSelectedModelEntry()
-          : null;
+        : isAntigravityConversationSystem()
+          ? getSelectedAntigravityRuntimeEntry()
+          : item
+            ? panelChoices.getSelectedModelEntry()
+            : null;
     const currentModel =
       selectedEntry?.model ||
       choices[0]?.model ||
@@ -5586,15 +6077,52 @@ export function setupHandlers(
   updateModelButton = (onlyIfChanged = false) => {
     void quotaControl?.sync();
     if (!item || !modelBtn) return;
-    // A model change can add or remove the remote-history button.
-    syncRemoteHistoryButton();
-    const { choices, currentModel, currentModelDisplay, currentModelHint } =
+    const { currentModel, currentModelDisplay, selectedEntry } =
       getSelectedModelInfo();
-    const modelLabel = `${currentModelDisplay || currentModel || "default"}`;
-    const modelHint =
-      choices.length > 1
-        ? currentModelHint
-        : currentModelHint || "Only one model is configured";
+    const modelLabel = selectedEntry
+      ? shortModelName(selectedEntry)
+      : `${currentModelDisplay || currentModel || "default"}`;
+    // One button shows the model and its effort; the action row's layout
+    // draws them (actionLayoutController.ts).
+    const control = getEffortControl();
+    syncPaperEffort(body, selectedEntry?.apiBase, control, () => syncModelFromPrefs());
+    const effort = control ? effortLabel(control) : "";
+    const effortLevel =
+      control && effort && !isEffortAuto(control)
+        ? effortGaugeLevel(control.current, control.levels)
+        : "auto";
+    // The speed beyond standard this chat runs at, shown as a bolt.
+    const fastSpeedName = getActiveFastSpeedName();
+    const readerRuntime = readerRuntimeKeyForSystem(getConversationSystem());
+    // Only the tooltip names the reader; the button shows the main model.
+    const readerLine = formatReaderTooltipLine(
+      describeReaderSelection({
+        runtime: readerRuntime,
+        selection: panelChoices.getReaderSelection(readerRuntime),
+        lookupEntry: getModelEntryById,
+        runtimeEntries: isClaudeConversationSystem()
+          ? getClaudeRuntimeModelEntries()
+          : isCodexConversationSystem()
+            ? getCodexRuntimeModelEntries()
+            : [],
+      }),
+    );
+    // "<Runtime> · <model> · <effort>", e.g. "Codex · gpt-6.2-sol · Medium".
+    const summary = [
+      selectedEntry?.providerLabel || t("Agent"),
+      modelLabel,
+      effort,
+      fastSpeedName,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    const modelHint = [
+      summary,
+      readerLine,
+      effort && reasoningAdjustmentNote ? t(reasoningAdjustmentNote) : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
     // A model can keep its name while its image-input capability changes in
     // settings. Keep that real change eligible for the preview refresh too.
     const { screenshotUnsupported } = getSelectedScreenshotSupport();
@@ -5604,59 +6132,32 @@ export function setupHandlers(
       (screenshotBtn.disabled !==
         (screenshotUnsupported || imageCount >= MAX_SELECTED_IMAGES) ||
         (screenshotUnsupported && imageCount > 0));
-    if (
-      onlyIfChanged &&
-      !screenshotStateChanged &&
-      modelBtn.dataset.modelLabel === modelLabel &&
-      modelBtn.dataset.modelHint === modelHint &&
-      modelBtn.disabled === !item
-    )
-      return;
+    const fast = fastSpeedName ? "true" : "";
+    const modelChanged = modelBtn.dataset.modelLabel !== modelLabel;
+    const buttonChanged =
+      modelChanged ||
+      modelBtn.dataset.modelHint !== modelHint ||
+      modelBtn.dataset.effortLabel !== effort ||
+      modelBtn.dataset.effortLevel !== effortLevel ||
+      (modelBtn.dataset.fast || "") !== fast ||
+      modelBtn.disabled !== !item;
+    if (onlyIfChanged && !screenshotStateChanged && !buttonChanged) return;
     withScrollGuard(chatBox, conversationKey, () => {
       modelBtn.dataset.modelLabel = modelLabel;
       modelBtn.dataset.modelHint = modelHint;
+      modelBtn.dataset.effortLabel = effort;
+      modelBtn.dataset.effortLevel = effortLevel;
+      modelBtn.dataset.fast = fast;
       modelBtn.disabled = !item;
       scheduleResponsiveLayoutSync();
-      updateImagePreviewPreservingScroll();
+      // The image preview shows the model's screenshot support and names the
+      // model in its disabled hint. Rebuilding every preview (paper chips,
+      // files, task progress) when neither changed made each model-menu open
+      // pay for a full panel-state refresh.
+      if (modelChanged || screenshotStateChanged) {
+        updateImagePreviewPreservingScroll();
+      }
     });
-  };
-
-  const isPrimaryPointerEvent = (e: Event): boolean => {
-    const me = e as MouseEvent;
-    return typeof me.button !== "number" || me.button === 0;
-  };
-
-  const appendDropdownInstruction = (
-    menu: HTMLDivElement,
-    text: string,
-    className: string,
-  ) => {
-    const hint = createElement(
-      body.ownerDocument as Document,
-      "div",
-      className,
-      {
-        textContent: text,
-      },
-    );
-    hint.setAttribute("aria-hidden", "true");
-    menu.appendChild(hint);
-  };
-
-  const appendModelProviderSection = (
-    menu: HTMLDivElement,
-    providerLabel: string,
-  ) => {
-    const section = createElement(
-      body.ownerDocument as Document,
-      "div",
-      "llm-model-menu-section",
-      {
-        textContent: providerLabel,
-      },
-    );
-    section.setAttribute("aria-hidden", "true");
-    menu.appendChild(section);
   };
 
   const appendModelMenuEmptyState = (
@@ -5671,28 +6172,9 @@ export function setupHandlers(
         textContent: text,
       },
     );
-    empty.setAttribute("aria-hidden", "true");
+    empty.setAttribute("role", "status");
     menu.appendChild(empty);
     return empty;
-  };
-
-  const appendModelMenuAction = (
-    menu: HTMLDivElement,
-    text: string,
-    onActivate: (event: Event) => void,
-  ) => {
-    const action = createElement(
-      body.ownerDocument as Document,
-      "button",
-      "llm-response-menu-item llm-model-option",
-      {
-        type: "button",
-        textContent: text,
-      },
-    );
-    action.addEventListener("pointerdown", onActivate);
-    action.addEventListener("click", onActivate);
-    menu.appendChild(action);
   };
 
   const appendModelCatalogStatus = (params: {
@@ -5704,10 +6186,17 @@ export function setupHandlers(
     errorTitle?: string;
     emptyMessage: string;
     retryLabel: string;
-    onRetry: (event: Event) => void;
+    onRetry: () => void;
   }): boolean => {
     if (params.status === "loading") {
-      appendModelMenuEmptyState(params.menu, params.loadingMessage);
+      // A refresh of a list the menu already shows stays quiet: the menu
+      // updates in place when the new list lands. A status row here made the
+      // menu open with one size and jump to another a moment later.
+      if (params.modelCount > 0) return false;
+      appendModelMenuEmptyState(
+        params.menu,
+        params.loadingMessage,
+      ).classList.add("llm-model-menu-loading");
       return true;
     }
     if (params.status === "error") {
@@ -5716,7 +6205,24 @@ export function setupHandlers(
         params.errorMessage,
       );
       if (params.errorTitle) message.title = params.errorTitle;
-      appendModelMenuAction(params.menu, params.retryLabel, params.onRetry);
+      message.setAttribute("role", "alert");
+      const action = createElement(
+        params.menu.ownerDocument,
+        "button",
+        "llm-model-picker-clear",
+        {
+          type: "button",
+          textContent: t("Retry"),
+          title: params.retryLabel,
+        },
+      );
+      action.dataset.modelMenuAction = "retry";
+      action.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        params.onRetry();
+      });
+      message.append(action);
       return true;
     }
     if (params.status === "ready" && params.modelCount === 0) {
@@ -5732,20 +6238,41 @@ export function setupHandlers(
       menu,
       status: codexModelCatalogStatus,
       modelCount: codexModelCatalogModels.length,
-      loadingMessage: t("Loading Codex models…"),
-      errorMessage: t(
-        "Could not load Codex models. Showing current model only.",
-      ),
+      loadingMessage: codexModelCatalogModels.length
+        ? t("Refreshing Codex models…")
+        : t("Loading Codex models…"),
+      errorMessage: codexModelCatalogModels.length
+        ? t("Could not refresh Codex models. Showing the last known list.")
+        : t("Could not load Codex models. Showing current model only."),
       errorTitle: codexModelCatalogError,
       emptyMessage: t("Codex did not return any available models."),
       retryLabel: t("Retry loading Codex models"),
-      onRetry: (event) => {
-        if (!isPrimaryPointerEvent(event)) return;
-        event.preventDefault();
-        event.stopPropagation();
-        codexModelCatalogStatus = "idle";
-        codexModelCatalogError = "";
-        void ensureCodexModelCatalogLoaded();
+      onRetry: () => {
+        void ensureCodexModelCatalogLoaded(true);
+      },
+    });
+  };
+
+  const appendAntigravityModelCatalogStatus = (menu: HTMLDivElement) => {
+    if (!isAntigravityConversationSystem()) return;
+    const modelCount = antigravityModelCatalog?.models.length || 0;
+    appendModelCatalogStatus({
+      menu,
+      status: antigravityModelCatalogStatus,
+      modelCount,
+      loadingMessage: modelCount
+        ? t("Refreshing Antigravity models…")
+        : t("Loading Antigravity models…"),
+      errorMessage: modelCount
+        ? t(
+            "Could not refresh Antigravity models. Showing the last known list.",
+          )
+        : t("Could not load Antigravity models. Showing the default only."),
+      errorTitle: antigravityModelCatalogError,
+      emptyMessage: t("Antigravity did not return any available models."),
+      retryLabel: t("Retry loading Antigravity models"),
+      onRetry: () => {
+        void ensureAntigravityModelCatalogLoaded(true);
       },
     });
   };
@@ -5765,10 +6292,7 @@ export function setupHandlers(
       errorTitle: claudeModelCatalogError,
       emptyMessage: t("Claude Code did not return any available models."),
       retryLabel: t("Retry loading Claude models"),
-      onRetry: (event) => {
-        if (!isPrimaryPointerEvent(event)) return;
-        event.preventDefault();
-        event.stopPropagation();
+      onRetry: () => {
         void ensureClaudeModelCatalogLoaded(true);
       },
     });
@@ -5803,252 +6327,428 @@ export function setupHandlers(
       .join("\n");
   };
 
-  const rebuildModelMenu = () => {
-    if (!item || !modelMenu) return;
-    // Refresh cached provider catalogs when the picker is opened.  The current
-    // snapshot renders synchronously; a subsequent open reflects new models.
-    void refreshModelCapabilityRegistry();
-    void refreshConfiguredProviderModelCatalogs();
-    const { groupedChoices, selectedEntryId } = getSelectedModelInfo();
-
-    modelMenu.innerHTML = "";
-    appendDropdownInstruction(
-      modelMenu,
-      t("Select model"),
-      "llm-model-menu-hint",
-    );
-    appendClaudeModelCatalogStatus(modelMenu);
-    appendCodexModelCatalogStatus(modelMenu);
-    codexDirectController?.appendCatalogStatus({
-      menu: modelMenu,
-      renderStatus: appendModelCatalogStatus,
-      appendEmptyState: appendModelMenuEmptyState,
-      isPrimaryPointerEvent,
+  /**
+   * The levels a subagent can think at, as its route picks them
+   * (`resolveReaderCompletion`): an API model's registry levels (and its
+   * provider default, if it has one); the levels Codex's catalog lists for a
+   * Codex model, with Auto; Claude Code's efforts, with Auto; agy's levels
+   * for the chat's model, with Default. Null is Same as main agent.
+   */
+  const getReaderLevelChoices = (
+    runtime: ReaderRuntimeKey,
+    selection: ReaderSelection | null,
+  ): ReaderLevelChoices => {
+    const autoChoice = (label: string) => ({
+      value: AUTO_READER_LEVEL,
+      label,
     });
-    if (!groupedChoices.length) {
-      appendModelMenuEmptyState(modelMenu, t("No models configured yet."));
+    const fromEntry = (
+      entry: RuntimeModelEntry | null | undefined,
+    ): ReaderLevelChoices => {
+      if (!entry) return { auto: null, levels: [] };
+      const choices = readerLevelChoices({
+        model: entry.model,
+        apiBase: entry.apiBase,
+        authMode: entry.authMode,
+        providerProtocol: entry.providerProtocol,
+        profileOverride: entry.advanced?.profileOverride,
+      });
+      return {
+        auto: choices.auto ? autoChoice(choices.auto.label) : null,
+        levels: choices.levels.map((option) => ({
+          value: option.id,
+          label: option.label,
+        })),
+      };
+    };
+    if (selection?.kind === "entry")
+      return fromEntry(getModelEntryById(selection.entryId));
+    if (runtime === "claude")
+      return {
+        auto: autoChoice(t("Auto")),
+        levels: CLAUDE_EFFORT_CHOICES.filter(
+          (choice) => choice.value !== "auto",
+        ),
+      };
+    if (runtime === "codex") {
+      const model = (
+        selection?.kind === "model"
+          ? selection.model
+          : panelChoices.getCodexRuntimeModel()
+      ).toLowerCase();
+      const efforts =
+        codexModelCatalogModels.find(
+          (entry) => entry.model.toLowerCase() === model,
+        )?.supportedReasoningEfforts || [];
+      return {
+        auto: autoChoice(t("Auto")),
+        levels: sortReaderLevels(efforts, (effort) => effort).map((effort) => ({
+          value: effort,
+          label: formatCodexAppServerReasoningLabel(effort),
+        })),
+      };
+    }
+    if (runtime === "antigravity") {
+      const choices = getAntigravityThoughtLevelChoices();
+      const fallback = choices.find((choice) => !choice.value);
+      return {
+        auto: fallback ? autoChoice(fallback.label) : null,
+        levels: choices.filter((choice) => choice.value),
+      };
+    }
+    return fromEntry(getSelectedModelInfo().selectedEntry);
+  };
+
+  const openModelSettings = () => {
+    closeModelMenu();
+    closeRetryModelMenu();
+    openPluginPreferencesTab(PREFERENCES_PANE_ID, "models", "add-provider");
+  };
+
+  /** What the list has to say about itself: loading, failed, or empty. */
+  const appendCatalogStatuses = (list: HTMLDivElement) => {
+    if (isRuntimeConversationSystem()) {
+      appendClaudeModelCatalogStatus(list);
+      appendCodexModelCatalogStatus(list);
+      appendAntigravityModelCatalogStatus(list);
       return;
     }
+    codexDirectController?.appendCatalogStatus({
+      menu: list,
+      renderStatus: appendModelCatalogStatus,
+      appendEmptyState: appendModelMenuEmptyState,
+    });
+    if (list.childElementCount || getModelChoices().choices.length) return;
+    const reason = explainMissingModels();
+    const empty = appendModelMenuEmptyState(
+      list,
+      reason === "loading"
+        ? t("Loading models…")
+        : reason === "failed"
+          ? t("No models loaded. Check your providers in Settings.")
+          : t("Add an API key to see its models here."),
+    );
+    empty.classList.toggle("llm-model-menu-loading", reason === "loading");
+    if (reason === "loading") return;
+    const open = createElement(
+      list.ownerDocument,
+      "button",
+      "llm-model-picker-clear",
+      { type: "button", textContent: t("Open Settings") },
+    );
+    open.addEventListener("click", (event) => {
+      event.stopPropagation();
+      openModelSettings();
+    });
+    empty.append(open);
+  };
 
-    for (const group of groupedChoices) {
-      appendModelProviderSection(modelMenu, group.providerLabel);
-      for (const entry of group.entries) {
-        const isSelected = entry.entryId === selectedEntryId;
-        const option = createElement(
-          body.ownerDocument as Document,
-          "button",
-          "llm-response-menu-item llm-model-option",
-          {
-            type: "button",
-            textContent: isSelected
-              ? `\u2713 ${entry.displayModelLabel || "default"}`
-              : entry.displayModelLabel || "default",
-            title: getModelOptionTitle(entry),
-          },
+  /** The subagent row and page of the model menu. */
+  const readerMenu = createReaderMenuController({
+    doc: body.ownerDocument as Document,
+    getRuntime: () => readerRuntimeKeyForSystem(getConversationSystem()),
+    getSelection: (runtime) => panelChoices.getReaderSelection(runtime),
+    setSelection: (runtime, selection) =>
+      panelChoices.setReaderSelection(runtime, selection),
+    getApiEntries: () => getAvailableModelEntries().filter(isReaderApiEntry),
+    getRuntimeEntries: () =>
+      isClaudeConversationSystem()
+        ? getClaudeRuntimeModelEntries()
+        : isCodexConversationSystem()
+          ? getCodexRuntimeModelEntries()
+          : [],
+    lookupEntry: getModelEntryById,
+    appendCatalogStatus: (list) => appendCatalogStatuses(list),
+    addProvider: openModelSettings,
+    optionTitle: (entry, own) =>
+      own
+        ? getModelOptionTitle(entry)
+        : `${entry.providerLabel} · ${entry.model}`,
+    onChange: () => refreshOpenRuntimeModelMenus(),
+    getLevel: (runtime) => panelChoices.getReaderLevel(runtime),
+    setLevel: (runtime, level) => panelChoices.setReaderLevel(runtime, level),
+    getLevelChoices: (runtime, selection) =>
+      getReaderLevelChoices(runtime, selection),
+  });
+
+  const selectMainModel = (entry: RuntimeModelEntry) => {
+    if (!item) return;
+    if (isClaudeConversationSystem()) {
+      clearClaudeReasoningDisplayOverride();
+      panelChoices.setClaudeRuntimeModel(entry.model);
+      refreshOpenRuntimeModelMenus();
+      return;
+    }
+    if (isCodexConversationSystem()) {
+      panelChoices.setCodexRuntimeModel(entry.model);
+      reconcileSelectedCodexReasoningMode();
+      refreshOpenRuntimeModelMenus();
+      return;
+    }
+    if (isAntigravityConversationSystem()) {
+      panelChoices.setAntigravityRuntimeModel(
+        entry.entryId === ANTIGRAVITY_DEFAULT_ENTRY_ID ? "" : entry.model,
+      );
+      reconcileSelectedAntigravityThoughtLevel();
+      refreshOpenRuntimeModelMenus();
+      return;
+    }
+    const wasWebChat = isWebChatMode();
+    // [webchat] Picking an API model from inside webchat is a mode exit:
+    // the shared owner restores the entry, drops the hidden session
+    // row, and returns to the paper's remembered conversation.
+    if (wasWebChat && entry.authMode !== "webchat") {
+      closeModelMenu();
+      void leaveWebChatMode({ targetEntryId: entry.entryId });
+      return;
+    }
+    // [webchat] Remember current model before switching to webchat
+    if (!wasWebChat && entry.authMode === "webchat") {
+      webChatModeController.rememberModelBeforeEnteringWebChat();
+    }
+
+    noteRecentModelEntry(
+      entry.entryId,
+      panelChoices.getSelectedModelEntry()?.entryId,
+    );
+    panelChoices.setSelectedModelEntry(entry.entryId);
+
+    // Keep the relay target synchronized when switching between webchat
+    // providers as well as when entering webchat from a local/API model.
+    // Otherwise the model button can show DeepSeek while the extension
+    // continues sending to the previous ChatGPT tab.
+    if (entry.authMode === "webchat") {
+      try {
+        const { getWebChatTargetByModelName } =
+          require("../../webchat/types") as typeof import("../../webchat/types");
+        const { relaySetActiveTarget } =
+          require("../../webchat/relayServer") as typeof import("../../webchat/relayServer");
+        const selectedWebChatTarget = getWebChatTargetByModelName(
+          entry.model || "",
         );
-        option.dataset.entryId = entry.entryId;
-        if (entry.catalogAvailability === "saved-unavailable") {
-          option.disabled = true;
-          option.classList.add("llm-model-option-disabled");
-          option.title = t(
-            "This saved model is not present in the current Codex Direct catalog.",
+        if (selectedWebChatTarget?.id) {
+          relaySetActiveTarget(selectedWebChatTarget.id);
+        }
+      } catch {
+        /* async preload path will retry when entering webchat */
+      }
+    }
+
+    // Auto-correct PDF mode for models that don't support native full-PDF
+    // input. Downgrade to text/mineru so the user doesn't end up with a
+    // broken send.
+    const shouldDowngrade = shouldDowngradePdfSourceForConversation({
+      basePdfSupport: getModelPdfSupport(
+        entry.model,
+        entry.providerProtocol,
+        entry.authMode,
+        entry.apiBase,
+        entry.advanced?.inputMode,
+      ),
+      runtimeSystem: getRuntimeConversationSystem(), paperRegistry:entry.paperRegistry,
+    });
+    if (shouldDowngrade) {
+      const papers = getManualPaperContextsForItem(
+        item.id,
+        resolveAutoLoadedPaperContext(),
+      );
+      let didDowngrade = false;
+      for (const pc of papers) {
+        if (resolvePaperContentSourceMode(item.id, pc) === "pdf") {
+          const mineruAvailable = isPaperContextMineru(pc);
+          setPaperContentSourceOverride(
+            item.id,
+            pc,
+            mineruAvailable ? "mineru" : "text",
+          );
+          didDowngrade = true;
+        }
+      }
+      if (didDowngrade) {
+        updatePaperPreviewPreservingScroll();
+        if (status) {
+          setStatus(
+            status,
+            t("Your current model provider doesn't support direct PDF upload."),
+            "warning",
           );
         }
-        const applyModelSelection = (e: Event) => {
-          if (!isPrimaryPointerEvent(e)) return;
-          if (entry.catalogAvailability === "saved-unavailable") return;
-          e.preventDefault();
-          e.stopPropagation();
-          if (!item) return;
-          if (isClaudeConversationSystem()) {
-            clearClaudeReasoningDisplayOverride();
-            setClaudeRuntimeModelPref(entry.model);
-            setFloatingMenuOpen(modelMenu, MODEL_MENU_OPEN_CLASS, false);
-            setFloatingMenuOpen(
-              reasoningMenu,
-              REASONING_MENU_OPEN_CLASS,
-              false,
-            );
-            updateModelButton();
-            updateReasoningButton();
-            return;
-          }
-          if (isCodexConversationSystem()) {
-            setCodexRuntimeModelPref(entry.model);
-            reconcileSelectedCodexReasoningMode();
-            setFloatingMenuOpen(modelMenu, MODEL_MENU_OPEN_CLASS, false);
-            setFloatingMenuOpen(
-              reasoningMenu,
-              REASONING_MENU_OPEN_CLASS,
-              false,
-            );
-            updateModelButton();
-            updateReasoningButton();
-            return;
-          }
-          const wasWebChat = isWebChatMode();
-          setFloatingMenuOpen(modelMenu, MODEL_MENU_OPEN_CLASS, false);
-          setFloatingMenuOpen(reasoningMenu, REASONING_MENU_OPEN_CLASS, false);
-          // [webchat] Picking an API model from inside webchat is a mode exit:
-          // the shared owner restores the entry, drops the hidden session
-          // row, and returns to the paper's remembered conversation.
-          if (wasWebChat && entry.authMode !== "webchat") {
-            void leaveWebChatMode({ targetEntryId: entry.entryId });
-            return;
-          }
-          // [webchat] Remember current model before switching to webchat
-          if (!wasWebChat && entry.authMode === "webchat") {
-            webChatModeController.rememberModelBeforeEnteringWebChat();
-          }
-
-          setSelectedModelEntry(entry.entryId);
-
-          // Keep the relay target synchronized when switching between webchat
-          // providers as well as when entering webchat from a local/API model.
-          // Otherwise the model button can show DeepSeek while the extension
-          // continues sending to the previous ChatGPT tab.
-          if (entry.authMode === "webchat") {
-            try {
-              const { getWebChatTargetByModelName } =
-                require("../../webchat/types") as typeof import("../../webchat/types");
-              const { relaySetActiveTarget } =
-                require("../../webchat/relayServer") as typeof import("../../webchat/relayServer");
-              const selectedWebChatTarget = getWebChatTargetByModelName(
-                entry.model || "",
-              );
-              if (selectedWebChatTarget?.id) {
-                relaySetActiveTarget(selectedWebChatTarget.id);
-              }
-            } catch {
-              /* async preload path will retry when entering webchat */
-            }
-          }
-
-          // Auto-correct PDF mode for models that don't support native full-PDF
-          // input. Downgrade to text/mineru so the user doesn't end up with a
-          // broken send.
-          const shouldDowngrade = shouldDowngradePdfSourceForConversation({
-            basePdfSupport: getModelPdfSupport(
-              entry.model,
-              entry.providerProtocol,
-              entry.authMode,
-              entry.apiBase,
-              entry.advanced?.inputMode,
-            ),
-            isClaudeCode: isClaudeConversationSystem(),
-            isCodex: isCodexConversationSystem(),
-            modelName: entry.model,
-            paperRegistry: entry.paperRegistry,
-          });
-          if (shouldDowngrade) {
-            const papers = getAllEffectivePaperContexts(item);
-            let didDowngrade = false;
-            for (const pc of papers) {
-              if (resolvePaperContentSourceMode(item.id, pc) === "pdf") {
-                const mineruAvailable = isPaperContextMineru(pc);
-                setPaperContentSourceOverride(
-                  item.id,
-                  pc,
-                  mineruAvailable ? "mineru" : "text",
-                );
-                didDowngrade = true;
-              }
-            }
-            if (didDowngrade) {
-              if (status) {
-                setStatus(
-                  status,
-                  t(
-                    "Your current model provider doesn't support direct PDF upload.",
-                  ),
-                  "warning",
-                );
-              }
-            }
-          }
-
-          updatePaperPreviewPreservingScroll();
-
-          // [webchat] Entering webchat mode → fresh session, then apply webchat UI AFTER re-render
-          if (entry.authMode === "webchat" && !wasWebChat) {
-            // Clear cached images so stale screenshots don't auto-attach to ChatGPT
-            if (item) {
-              selectedImageCache.delete(item.id);
-              updateImagePreviewPreservingScroll();
-            }
-            // Apply webchat UI immediately so model button is disabled during preload
-            applyWebChatModeUI();
-            void (async () => {
-              // Anchor on the paper's dedicated webchat session row (hidden
-              // from history, swept at startup) — never a normal draft.
-              const anchored = await ensureWebChatSessionPaperConversation();
-              if (!isWebChatMode()) return;
-              if (!anchored) {
-                // Fail closed: webchat must never bind to the paper's real
-                // conversation. Leave webchat (restores the remembered
-                // non-webchat entry) and keep the conversation on screen.
-                await leaveWebChatMode({ restoreConversation: false });
-                if (status) {
-                  setStatus(status, t("Failed to create paper chat"), "error");
-                }
-                return;
-              }
-              resetCurrentWebChatConversation();
-              refreshChatPreservingScroll();
-
-              // Show preloading screen to verify connectivity before enabling webchat
-              const chatShellEl = body.querySelector(
-                ".llm-chat-shell",
-              ) as HTMLElement | null;
-              if (chatShellEl) {
-                try {
-                  const token = webChatFeature.beginPreload();
-                  const { showWebChatPreloadScreen } =
-                    await import("../../webchat/preloadScreen");
-                  const { getWebChatTargetByModelName } =
-                    await import("../../webchat/types");
-                  const { relaySetActiveTarget } =
-                    await import("../../webchat/relayServer");
-                  const webchatProfile = getSelectedProfile();
-                  const webchatTargetEntry = getWebChatTargetByModelName(
-                    webchatProfile?.model || "",
-                  );
-                  // Tell the relay (and thereby the extension) which site to use
-                  if (webchatTargetEntry?.id)
-                    relaySetActiveTarget(webchatTargetEntry.id);
-                  await showWebChatPreloadScreen(
-                    chatShellEl,
-                    token,
-                    webchatTargetEntry?.label,
-                    webchatTargetEntry?.modelName,
-                  );
-                } catch {
-                  // Preload failed or was aborted — still apply UI (dot will show status)
-                } finally {
-                  webChatFeature.clearPreload();
-                }
-              }
-
-              // If user exited webchat during preload, don't re-apply webchat UI
-              if (!isWebChatMode()) return;
-              // Re-apply after conversation switch re-renders (refreshes connection dot etc.)
-              applyWebChatModeUI();
-            })();
-          } else {
-            applyWebChatModeUI();
-          }
-
-          updateModelButton();
-          updateReasoningButton();
-        };
-        option.addEventListener("pointerdown", applyModelSelection);
-        option.addEventListener("click", applyModelSelection);
-        modelMenu.appendChild(option);
       }
+    }
+
+    // [webchat] Entering webchat mode → fresh session, then apply webchat UI AFTER re-render
+    if (entry.authMode === "webchat" && !wasWebChat) {
+      // Clear cached images so stale screenshots don't auto-attach to ChatGPT
+      if (item) {
+        selectedImageCache.delete(item.id);
+        updateImagePreviewPreservingScroll();
+      }
+      // Apply webchat UI immediately so model button is disabled during preload
+      applyWebChatModeUI();
+      void (async () => {
+        // Anchor on the paper's dedicated webchat session row (hidden
+        // from history, swept at startup) — never a normal draft.
+        const anchored = await ensureWebChatSessionPaperConversation();
+        if (!isWebChatMode()) return;
+        if (!anchored) {
+          // Fail closed: webchat must never bind to the paper's real
+          // conversation. Leave webchat (restores the remembered
+          // non-webchat entry) and keep the conversation on screen.
+          await leaveWebChatMode({ restoreConversation: false });
+          if (status) {
+            setStatus(status, t("Failed to create paper chat"), "error");
+          }
+          return;
+        }
+        resetCurrentWebChatConversation();
+        refreshChatPreservingScroll();
+
+        // Show preloading screen to verify connectivity before enabling webchat
+        const chatShellEl = body.querySelector(
+          ".llm-chat-shell",
+        ) as HTMLElement | null;
+        if (chatShellEl) {
+          try {
+            const token = webChatFeature.beginPreload();
+            const { showWebChatPreloadScreen } =
+              await import("../../webchat/preloadScreen");
+            const { getWebChatTargetByModelName } =
+              await import("../../webchat/types");
+            const { relaySetActiveTarget } =
+              await import("../../webchat/relayServer");
+            const webchatProfile = getSelectedProfile();
+            const webchatTargetEntry = getWebChatTargetByModelName(
+              webchatProfile?.model || "",
+            );
+            // Tell the relay (and thereby the extension) which site to use
+            if (webchatTargetEntry?.id)
+              relaySetActiveTarget(webchatTargetEntry.id);
+            await showWebChatPreloadScreen(
+              chatShellEl,
+              token,
+              webchatTargetEntry?.label,
+              webchatTargetEntry?.modelName,
+            );
+          } catch {
+            // Preload failed or was aborted — still apply UI (dot will show status)
+          } finally {
+            webChatFeature.clearPreload();
+          }
+        }
+
+        // If user exited webchat during preload, don't re-apply webchat UI
+        if (!isWebChatMode()) return;
+        // Re-apply after conversation switch re-renders (refreshes connection dot etc.)
+        applyWebChatModeUI();
+      })();
+    } else {
+      applyWebChatModeUI();
+    }
+
+    // WebChat changes the whole panel. Other picks keep the menu open.
+    if (entry.authMode === "webchat") {
+      closeModelMenu();
+      updateModelButton();
+    } else {
+      refreshOpenRuntimeModelMenus();
     }
   };
 
-  const rebuildRetryModelMenu = () => {
+  /** The models used last, read once per opening so the rows stay put. */
+  let recentModelIds: string[] = [];
+
+  /** Catalog changes and selections update the open page in place. */
+  const refreshOpenModelMenu = () => {
+    if (!item || !modelMenu || !modelBtn) return;
+    const page = readerMenu.getPage();
+    openCardSignature = currentCardSignature();
+    const position = () =>
+      positionModelPicker(modelMenu, modelBtn, { panel: body });
+    const picker = {
+      menu: modelMenu,
+      trigger: modelBtn,
+      page,
+      position,
+      escape: () => {
+        if (page === "subagent") {
+          readerMenu.setPage("main");
+          return;
+        }
+        closeModelMenu();
+        modelBtn.focus({ preventScroll: true });
+      },
+    };
+    // Catalog refreshes start on open, never from their own notifications.
+    const { groupedChoices, selectedEntryId, currentModel } =
+      getSelectedModelInfo();
+    if (page === "subagent") {
+      renderModelPicker({
+        ...picker,
+        content: readerMenu.getSubagentContent({
+          entryId: selectedEntryId,
+          model: currentModel,
+        }),
+      });
+      return;
+    }
+    const runtime = readerRuntimeKeyForSystem(getConversationSystem());
+    const control = getEffortControl();
+    const footer = createElement(
+      modelMenu.ownerDocument,
+      "div",
+      "llm-model-picker-footer",
+    );
+    footer.append(readerMenu.createSubagentRow());
+    renderModelPicker({
+      ...picker,
+      content: {
+        providers: pickerProviders(
+          groupedChoices,
+          (entry) => {
+            const selected = entry.entryId === selectedEntryId;
+            const disabled = entry.catalogAvailability === "saved-unavailable";
+            return {
+              title: disabled
+                ? t(
+                    "This saved model is not present in the current Codex Direct catalog.",
+                  )
+                : getModelOptionTitle(entry),
+              selected,
+              disabled,
+              data: { entryId: entry.entryId },
+              pick: () => {
+                if (!selected) selectMainModel(entry);
+              },
+            };
+          },
+          runtime,
+        ),
+        runtimeOnly: runtime !== "agent",
+        recent: runtime === "agent" ? recentModelIds : [],
+        appendStatus: appendCatalogStatuses,
+        addProvider: openModelSettings,
+        // WebChat uses the website's own settings, and has no subagent.
+        ...(control
+          ? {
+              effort: {
+                control,
+                model: currentModel,
+                runtime,
+                modelKey: runtime + ":" + selectedEntryId,
+                onChange: () => {
+                  updateModelButton();
+                  openCardSignature = currentCardSignature();
+                  position();
+                },
+              },
+              footer,
+            }
+          : {}),
+      },
+    });
+  };
+
+  const rebuildRetryModelMenu = (anchor: HTMLButtonElement) => {
     if (!item || !retryModelMenu) return;
     const { groupedChoices } = getModelChoices();
     // Show checkmark on the model that generated the current response, not the currently selected model
@@ -6068,82 +6768,77 @@ export function setupHandlers(
           ),
         )
       : [];
-    retryModelMenu.innerHTML = "";
-    if (!groupedChoices.length) {
-      appendModelMenuEmptyState(retryModelMenu, t("No models configured yet."));
-      return;
-    }
-    for (const group of groupedChoices) {
-      // [webchat] Retries never route through the browser-relay pipeline, so
-      // webchat entries must not be offered as retry targets.
-      const retryEntries = group.entries.filter(
-        (entry) => entry.authMode !== "webchat",
+    const runRetry = async (entry: RuntimeModelEntry) => {
+      if (!item) return;
+      closeRetryModelMenu();
+      const retryReasoning =
+        entry.authMode === "codex_auth"
+          ? codexDirectController?.getRetryReasoning(entry)
+          : getSelectedReasoningForItem(
+              item.id,
+              entry.model,
+              entry.apiBase,
+              entry.providerProtocol,
+              entry.advanced?.profileOverride,
+              selectionSurface(),
+            );
+      const retryAdvanced = getAdvancedModelParams(entry.entryId);
+      await retryLatestAssistantResponse(
+        body,
+        item,
+        entry.model,
+        entry.apiBase,
+        entry.apiKey,
+        entry.authMode,
+        entry.providerProtocol,
+        entry.entryId,
+        entry.providerLabel,
+        retryReasoning,
+        retryAdvanced,
       );
-      if (!retryEntries.length) continue;
-      appendModelProviderSection(retryModelMenu, group.providerLabel);
-      for (const entry of retryEntries) {
-        const isSelected = latestAssistantModelEntryId
-          ? entry.entryId === latestAssistantModelEntryId
-          : latestAssistantModelName
-            ? entry.model === latestAssistantModelName &&
-              (latestAssistantProviderLabel
-                ? entry.providerLabel === latestAssistantProviderLabel
-                : matchingLegacyEntries.length === 1)
-            : false;
-        const option = createElement(
-          body.ownerDocument as Document,
-          "button",
-          "llm-response-menu-item llm-model-option",
-          {
-            type: "button",
-            textContent: isSelected
-              ? `\u2713 ${entry.displayModelLabel || "default"}`
-              : entry.displayModelLabel || "default",
+    };
+    const runtime = readerRuntimeKeyForSystem(getConversationSystem());
+    renderModelPicker({
+      menu: retryModelMenu,
+      trigger: anchor,
+      page: "retry",
+      position: () => positionFloatingMenu(body, retryModelMenu, anchor),
+      escape: () => {
+        closeRetryModelMenu();
+        restoreRetryFocus(body, anchor);
+      },
+      content: {
+        providers: pickerProviders(
+          // [webchat] Retries never route through the browser-relay pipeline,
+          // so webchat entries must not be offered as retry targets.
+          groupedChoices.filter(
+            (group) => group.entries[0].authMode !== "webchat",
+          ),
+          (entry) => ({
             title: getModelOptionTitle(entry),
-          },
-        );
-        if (entry.catalogAvailability === "saved-unavailable") {
-          option.disabled = true;
-          option.classList.add("llm-model-option-disabled");
-        }
-        const runRetry = async (e: Event) => {
-          if (!isPrimaryPointerEvent(e)) return;
-          if (entry.catalogAvailability === "saved-unavailable") return;
-          e.preventDefault();
-          e.stopPropagation();
-          if (!item) return;
-          closeRetryModelMenu();
-          const retryReasoning =
-            entry.authMode === "codex_auth"
-              ? codexDirectController?.getRetryReasoning(entry)
-              : getSelectedReasoningForItem(
-                  item.id,
-                  entry.model,
-                  entry.apiBase,
-                  entry.providerProtocol,
-                  entry.advanced?.profileOverride,
-                );
-          const retryAdvanced = getAdvancedModelParams(entry.entryId);
-          await retryLatestAssistantResponse(
-            body,
-            item,
-            entry.model,
-            entry.apiBase,
-            entry.apiKey,
-            entry.authMode,
-            entry.providerProtocol,
-            entry.entryId,
-            entry.providerLabel,
-            retryReasoning,
-            retryAdvanced,
-          );
-        };
-        option.addEventListener("click", (e: Event) => {
-          void runRetry(e);
-        });
-        retryModelMenu.appendChild(option);
-      }
-    }
+            data: { entryId: entry.entryId },
+            selected: latestAssistantModelEntryId
+              ? entry.entryId === latestAssistantModelEntryId
+              : latestAssistantModelName
+                ? entry.model === latestAssistantModelName &&
+                  (latestAssistantProviderLabel
+                    ? entry.providerLabel === latestAssistantProviderLabel
+                    : matchingLegacyEntries.length === 1)
+                : false,
+            disabled: entry.catalogAvailability === "saved-unavailable",
+            pick: () => void runRetry(entry),
+          }),
+          runtime,
+        ),
+        runtimeOnly: runtime !== "agent",
+        recent:
+          runtime === "agent"
+            ? getRecentModelEntryIds(latestAssistantModelEntryId)
+            : [],
+        appendStatus: appendCatalogStatuses,
+        addProvider: openModelSettings,
+      },
+    });
   };
 
   type ClaudeReasoningDisplayMode =
@@ -6193,17 +6888,7 @@ export function setupHandlers(
       }
       claudeReasoningDisplayOverride = null;
     }
-    return getClaudeReasoningModePref();
-  };
-
-  const getClaudeReasoningDisplayLabel = (mode: ClaudeReasoningDisplayMode) => {
-    if (mode === "auto") return "Auto";
-    if (mode === "xhigh") return "XHigh";
-    if (mode === "max") return "Max";
-    if (mode === "high") return "High";
-    if (mode === "medium") return "Medium";
-    if (mode === "low") return "Low";
-    return "Auto";
+    return panelChoices.getClaudeReasoningMode();
   };
 
   const buildClaudeReasoningConfigForDisplayMode = (
@@ -6224,7 +6909,7 @@ export function setupHandlers(
     if (!isClaudeConversationSystem()) return;
     const mode = normalizeClaudeReasoningDisplayMode(effort);
     if (!mode) return;
-    if (mode === getClaudeReasoningModePref()) {
+    if (mode === panelChoices.getClaudeReasoningMode()) {
       claudeReasoningDisplayOverride = null;
     } else {
       claudeReasoningDisplayOverride = {
@@ -6232,11 +6917,12 @@ export function setupHandlers(
         modelKey: getClaudeReasoningDisplayScopeKey(),
       };
     }
-    updateReasoningButton();
-    if (isFloatingMenuOpen(reasoningMenu)) {
-      rebuildReasoningMenu();
-    }
+    updateModelButton();
+    if (isFloatingMenuOpen(modelMenu)) refreshOpenModelMenu();
   };
+
+  /** Why the effort fell back to Auto, for the button's tooltip; or "". */
+  let reasoningAdjustmentNote = "";
 
   const getReasoningState = () => {
     if (!item) {
@@ -6277,7 +6963,7 @@ export function setupHandlers(
       };
     }
     if (isCodexConversationSystem()) {
-      const selectedMode = getCodexReasoningModePref();
+      const selectedMode = panelChoices.getCodexReasoningMode();
       const options: ReasoningOption[] = getCodexReasoningChoices()
         .filter((choice) => choice.value !== "auto")
         .map((choice) => ({
@@ -6294,6 +6980,23 @@ export function setupHandlers(
           selectedMode === "auto"
             ? "none"
             : (selectedMode as ReasoningLevelSelection),
+      };
+    }
+    if (isAntigravityConversationSystem()) {
+      const selectedLevel = panelChoices.getAntigravityThoughtLevel();
+      const options: ReasoningOption[] = getAntigravityThoughtLevelChoices()
+        .filter((choice) => choice.value !== "")
+        .map((choice) => ({
+          level: choice.value as LLMReasoningLevel,
+          enabled: true,
+          label: choice.label,
+        }));
+      return {
+        provider: "unsupported" as const,
+        currentModel,
+        options,
+        enabledLevels: options.map((option) => option.level),
+        selectedLevel: (selectedLevel || "none") as ReasoningLevelSelection,
       };
     }
     const directSelection =
@@ -6318,10 +7021,9 @@ export function setupHandlers(
           directSelection.mode === "auto"
             ? "none"
             : (directSelection.mode as ReasoningLevelSelection),
-        activeThinking: directSelection.mode !== "none",
       };
     }
-    const selectedProfile = getSelectedModelEntry();
+    const selectedProfile = panelChoices.getSelectedModelEntry();
     const provider = detectReasoningProvider(
       currentModel,
       selectedProfile?.apiBase,
@@ -6337,25 +7039,27 @@ export function setupHandlers(
       .filter((option) => option.enabled)
       .map((option) => option.level);
     const previousLevel =
-      selectedReasoningCache.get(item.id) ||
-      getLastUsedReasoningLevelForProvider(provider) ||
-      getLastUsedReasoningLevel();
+      selectedReasoningCache.get(
+        reasoningCacheKey(selectionSurface(), item.id),
+      ) ||
+      panelChoices.getLastUsedReasoningLevelForProvider(provider) ||
+      panelChoices.getLastUsedReasoningLevel();
     const resolved = getSelectedReasoningForItem(
       item.id,
       currentModel,
       selectedProfile?.apiBase,
       selectedProfile?.providerProtocol,
       selectedProfile?.advanced?.profileOverride,
+      selectionSurface(),
     );
     const selectedLevel = resolved?.level || "auto";
     if (
-      reasoningBtn &&
       previousLevel &&
       previousLevel !== "auto" &&
       previousLevel !== "default" &&
       selectedLevel === "auto"
     ) {
-      reasoningBtn.dataset.reasoningAdjustment =
+      reasoningAdjustmentNote =
         "The previous reasoning level is unavailable for this model. Using Auto.";
     }
     return {
@@ -6364,40 +7068,8 @@ export function setupHandlers(
       options,
       enabledLevels,
       selectedLevel,
-      // Judged by the request the level sends, not by what it is called.
-      activeThinking:
-        selectedLevel === "auto" ||
-        isReasoningLevelActive(
-          getModelCapabilities({
-            provider,
-            model: currentModel,
-            apiBase: selectedProfile?.apiBase,
-            protocol: selectedProfile?.providerProtocol,
-            profileOverride: selectedProfile?.advanced?.profileOverride,
-          }),
-          selectedLevel,
-        ),
     };
   };
-
-  // [webchat] ChatGPT mode options: maps reasoning levels to ChatGPT modes
-  const WEBCHAT_MODES: Array<{
-    level: string;
-    label: string;
-    chatgptMode: string | undefined;
-  }> = [
-    { level: "none", label: "Instant", chatgptMode: "instant" },
-    {
-      level: "medium",
-      label: "Standard Thinking",
-      chatgptMode: "thinking_standard",
-    },
-    {
-      level: "high",
-      label: "Extended Thinking",
-      chatgptMode: "thinking_extended",
-    },
-  ];
 
   isWebChatMode = () => {
     const { selectedEntry } = getSelectedModelInfo();
@@ -6461,17 +7133,55 @@ export function setupHandlers(
     loadedConversationKeys.add(key);
     markNextWebChatSendAsNewChat();
     primeFreshWebChatPaperChipState();
-    if (inputBox && !inlineEditTarget) {
+    if (inputBox && !getInlineEditTarget(body)) {
       inputBox.value = "";
       resizeTextareaToContent(inputBox);
     }
   };
+
+  // In WebChat a paper chat panel is only ever on the paper's WebChat session,
+  // never on its ordinary chat: WebChat empties the chat it is on, and the
+  // other surface (on an API model) may show that chat. A panel that opens in
+  // WebChat on an ordinary chat moves to the WebChat session, as picking a
+  // WebChat model does.
+  let movingToOwnWebChatSession = false;
+  async function moveToOwnWebChatSession(): Promise<void> {
+    // The move itself switches the panel; it never starts a second move.
+    if (movingToOwnWebChatSession) return;
+    movingToOwnWebChatSession = true;
+    let anchored = false;
+    try {
+      anchored = (await ensureWebChatSessionPaperConversation()) === true;
+    } finally {
+      movingToOwnWebChatSession = false;
+    }
+    if (!isWebChatMode()) return;
+    if (!anchored) {
+      await leaveWebChatMode({ restoreConversation: false });
+      if (status) setStatus(status, t("Failed to create paper chat"), "error");
+      return;
+    }
+    resetCurrentWebChatConversation();
+    refreshChatPreservingScroll();
+  }
 
   const initializeWebChatConversationForCurrentItem = () => {
     if (!item) return;
     const key = getConversationKey(item);
     const hadWebChatSession =
       webChatIsolatedConversationKeys.has(key) && chatHistory.has(key);
+    if (
+      shouldMoveToOwnWebChatSession({
+        conversationKey: key,
+        paperMode: isPaperMode(),
+        body,
+      })
+    ) {
+      void moveToOwnWebChatSession().catch((err) => {
+        appLogger.warn("LLM: Failed to open the WebChat session", err);
+      });
+      return;
+    }
     webChatIsolatedConversationKeys.add(key);
     if (!hadWebChatSession) {
       chatHistory.set(key, []);
@@ -6481,7 +7191,7 @@ export function setupHandlers(
       webChatDraftInputCache.delete(key);
       markNextWebChatSendAsNewChat();
       primeFreshWebChatPaperChipState();
-      if (inputBox && !inlineEditTarget) {
+      if (inputBox && !getInlineEditTarget(body)) {
         inputBox.value = "";
         resizeTextareaToContent(inputBox);
       }
@@ -6500,10 +7210,9 @@ export function setupHandlers(
     getItem: () => item,
     isWebChatMode: () => isWebChatMode(),
     getConversationKey,
-    getAvailableModelEntries,
     getSelectedModelEntryId: () =>
       getSelectedModelInfo().selectedEntryId || null,
-    setSelectedModelEntry,
+    setSelectedModelEntry: panelChoices.setSelectedModelEntry,
     abortPreload: () => webChatFeature.abortPreload(),
     removePreloadOverlay: () => {
       body.querySelector(".llm-webchat-preload")?.remove();
@@ -6512,7 +7221,6 @@ export function setupHandlers(
     clearNewChatIntent: clearNextWebChatNewChatIntent,
     applyWebChatModeUI: () => applyWebChatModeUI(),
     updateModelButton: () => updateModelButton(),
-    updateReasoningButton: () => updateReasoningButton(),
     readComposerText: () => inputBox?.value || "",
     writeComposerText: (text) => {
       if (!inputBox) return;
@@ -6536,354 +7244,564 @@ export function setupHandlers(
       leaveWebChatMode({ restoreConversation: false });
   }
 
-  updateReasoningButton = (onlyIfChanged = false) => {
-    if (!item || !reasoningBtn) return;
-    // [webchat] Hide reasoning dropdown — users control thinking mode on chatgpt.com
-    if (isWebChatMode()) {
-      if (onlyIfChanged && reasoningBtn.style.display === "none") return;
-      withScrollGuard(chatBox, conversationKey, () => {
-        reasoningBtn.style.display = "none";
-        scheduleResponsiveLayoutSync();
-      });
-      return;
-    }
+  // Claude Code's effort levels, least first; Auto lets Claude Code decide.
+  const CLAUDE_EFFORT_CHOICES: EffortChoice[] = [
+    { value: "auto", label: "Auto" },
+    { value: "low", label: "Low" },
+    { value: "medium", label: "Medium" },
+    { value: "high", label: "High" },
+    { value: "xhigh", label: "XHigh" },
+    { value: "max", label: "Max" },
+  ];
 
-    const {
-      provider,
-      currentModel,
-      options,
-      enabledLevels,
-      selectedLevel,
-      activeThinking,
-    } = getReasoningState();
-    const directSelection =
-      codexDirectController?.resolveReasoningSelection() || {
-        mode: "auto",
-        choices: [] as CodexReasoningChoice[],
+  /**
+   * The selected model's effort, described the same way for every runtime:
+   * the button and the picker card read only this.
+   */
+  getEffortControl = (): EffortControl | null => {
+    // WebChat uses the website's own thinking settings.
+    if (!item || isWebChatMode()) return null;
+    const autoHint = t("The model decides how hard to think");
+    /** A runtime's list, whose Auto (or Default) choice is `autoValue`. */
+    const fromChoices = (params: {
+      choices: EffortChoice[];
+      autoValue: string;
+      current: string;
+      select: (value: string) => void;
+      speeds?: EffortControl["speeds"];
+      autoHint?: string;
+    }): EffortControl => {
+      const auto =
+        params.choices.find((choice) =>
+          sameEffortValue(choice.value, params.autoValue),
+        ) || null;
+      return {
+        auto,
+        autoHint: params.autoHint || autoHint,
+        levels: params.choices.filter((choice) => choice !== auto),
+        current: params.current,
+        select: params.select,
+        speeds: params.speeds || null,
       };
-    const available =
-      directSelection.choices.length > 0 || enabledLevels.length > 0;
-    const resolvedReasoningLabel = isClaudeConversationSystem()
-      ? (() => {
-          return getClaudeReasoningDisplayLabel(
-            getClaudeReasoningDisplayMode(),
+    };
+    if (isClaudeConversationSystem()) {
+      return fromChoices({
+        choices: CLAUDE_EFFORT_CHOICES,
+        autoValue: "auto",
+        current: getClaudeReasoningDisplayMode(),
+        select: (value) => {
+          clearClaudeReasoningDisplayOverride();
+          panelChoices.setClaudeReasoningMode(
+            value as ClaudeReasoningDisplayMode,
           );
-        })()
-      : isCodexConversationSystem()
-        ? (() => {
-            const mode = getCodexReasoningModePref();
-            return (
-              getCodexReasoningChoices().find(
-                (choice) => choice.value.toLowerCase() === mode.toLowerCase(),
-              )?.label || "Auto"
-            );
-          })()
-        : directSelection.choices.length
-          ? directSelection.choices.find(
-              (choice) =>
-                choice.value.toLowerCase() ===
-                directSelection.mode.toLowerCase(),
-            )?.label || "Auto"
-          : available
-            ? getReasoningLevelDisplayLabel(
-                selectedLevel as LLMReasoningLevel,
-                provider,
-                currentModel,
-                options,
-              )
-            : "Not supported";
-    const active = Boolean(available && activeThinking);
-    const reasoningLabel = t(resolvedReasoningLabel);
-    const reasoningHint =
-      reasoningBtn.dataset.reasoningAdjustment || t("Reasoning");
-    if (
-      onlyIfChanged &&
-      reasoningBtn.style.display === "" &&
-      reasoningBtn.disabled === !item &&
-      reasoningBtn.classList.contains("llm-reasoning-btn-unavailable") ===
-        !available &&
-      reasoningBtn.classList.contains("llm-reasoning-btn-active") === active &&
-      reasoningBtn.dataset.reasoningLabel === reasoningLabel &&
-      reasoningBtn.dataset.reasoningHint === reasoningHint
-    )
-      return;
-    withScrollGuard(chatBox, conversationKey, () => {
-      reasoningBtn.style.display = "";
-      reasoningBtn.disabled = !item;
-      reasoningBtn.classList.toggle(
-        "llm-reasoning-btn-unavailable",
-        !available,
-      );
-      reasoningBtn.classList.toggle("llm-reasoning-btn-active", active);
-      reasoningBtn.style.background = "";
-      reasoningBtn.style.borderColor = "";
-      reasoningBtn.style.color = "";
-      reasoningBtn.dataset.reasoningLabel = reasoningLabel;
-      reasoningBtn.dataset.reasoningHint = reasoningHint;
-      scheduleResponsiveLayoutSync();
+        },
+        speeds: {
+          tiers: getClaudeFastModeTiers(),
+          unavailable: claudeModelCatalogModels.some((m) => m.supportsFastMode)
+            ? t(CLAUDE_FAST_MODE_TIER.name)
+            : undefined,
+          getActive: () =>
+            panelChoices.getClaudeFastMode() ? CLAUDE_FAST_MODE_TIER.id : "",
+          setActive: (id) => panelChoices.setClaudeFastMode(Boolean(id)),
+        },
+      });
+    }
+    if (isCodexConversationSystem()) {
+      return fromChoices({
+        choices: getCodexReasoningChoices(),
+        autoValue: "auto",
+        current: panelChoices.getCodexReasoningMode(),
+        select: (value) => panelChoices.setCodexReasoningMode(value),
+        speeds: {
+          tiers: getCodexServiceTiers(),
+          unavailable: codexModelCatalogModels.find(
+            (m) => m.serviceTiers?.length,
+          )?.serviceTiers?.[0]?.name,
+          getActive: getActiveCodexServiceTier,
+          setActive: (id) =>
+            panelChoices.setCodexServiceTier(id || CODEX_STANDARD_SERVICE_TIER),
+        },
+      });
+    }
+    if (isAntigravityConversationSystem()) {
+      return fromChoices({
+        choices: getAntigravityThoughtLevelChoices(),
+        autoValue: "",
+        current: panelChoices.getAntigravityThoughtLevel(),
+        select: (value) => panelChoices.setAntigravityThoughtLevel(value),
+        autoHint: t("Uses the model's own default"),
+      });
+    }
+    const direct = codexDirectController;
+    if (direct?.getSelectedEntry()) {
+      const selection = direct.resolveReasoningSelection();
+      return fromChoices({
+        choices: selection.choices,
+        autoValue: "auto",
+        current: selection.mode,
+        select: direct.selectReasoning,
+        speeds: {
+          tiers: direct.getServiceTiers(),
+          unavailable: direct.getCatalogSpeedName(),
+          getActive: direct.getActiveServiceTier,
+          setActive: direct.setServiceTier,
+        },
+      });
+    }
+    // The plugin's own agent: the levels the model registry lists.
+    const { provider, currentModel, options, selectedLevel } =
+      getReasoningState();
+    return fromChoices({
+      choices: options
+        .filter((option) => option.enabled)
+        .map((option) => ({
+          value: option.level,
+          label: getReasoningLevelDisplayLabel(
+            option.level,
+            provider,
+            currentModel,
+            options,
+          ),
+        })),
+      autoValue: "auto",
+      current: selectedLevel,
+      select: (value) => {
+        if (!item) return;
+        const level = value as LLMReasoningLevel;
+        reasoningAdjustmentNote = "";
+        const reasoningKey = reasoningCacheKey(selectionSurface(), item.id);
+        clearSelectedReasoningForSurface(selectionSurface());
+        selectedReasoningCache.set(reasoningKey, level);
+        selectedReasoningProviderCache.set(
+          reasoningKey,
+          provider === "unsupported" ? "customized" : provider,
+        );
+        panelChoices.setLastUsedReasoningLevelForProvider(provider, level);
+        if (provider !== "anthropic") {
+          panelChoices.setLastUsedReasoningLevel(level);
+        }
+      },
     });
   };
 
-  const appendReasoningChoiceButtons = (params: {
-    menu: HTMLDivElement;
-    choices: CodexReasoningChoice[];
-    currentValue: string;
-    onSelect: (value: string) => void;
-    disabled?: boolean;
-  }) => {
-    for (const choice of params.choices) {
-      const option = createElement(
-        body.ownerDocument as Document,
-        "button",
-        "llm-response-menu-item llm-reasoning-option",
-        {
-          type: "button",
-          textContent:
-            params.currentValue.toLowerCase() === choice.value.toLowerCase()
-              ? `\u2713 ${t(choice.label)}`
-              : t(choice.label),
-        },
-      );
-      const applySelection = (event: Event) => {
-        if (!isPrimaryPointerEvent(event) || params.disabled) return;
-        event.preventDefault();
-        event.stopPropagation();
-        params.onSelect(choice.value);
-      };
-      if (params.disabled) {
-        option.disabled = true;
-        option.classList.add("llm-reasoning-option-disabled");
-      } else {
-        option.addEventListener("pointerdown", applySelection);
-        option.addEventListener("click", applySelection);
-      }
-      params.menu.appendChild(option);
-    }
-  };
-
-  const rebuildReasoningMenu = () => {
-    if (!item || !reasoningMenu) return;
-    const { provider, currentModel, options, selectedLevel, enabledLevels } =
-      getReasoningState();
-    reasoningMenu.innerHTML = "";
-
-    // [webchat] Show dedicated ChatGPT mode options
-    if (isWebChatMode()) {
-      reasoningMenu.innerHTML = "";
-      appendDropdownInstruction(
-        reasoningMenu,
-        "Webchat mode",
-        "llm-reasoning-menu-section",
-      );
-      const currentSel = selectedReasoningCache.get(item.id) || "none";
-      for (const mode of WEBCHAT_MODES) {
-        const isSelected = currentSel === mode.level;
-        const option = createElement(
-          body.ownerDocument as Document,
-          "button",
-          "llm-response-menu-item llm-reasoning-option",
-          {
-            type: "button",
-            textContent: isSelected ? `\u2713 ${mode.label}` : mode.label,
-          },
-        );
-        const applyMode = (e: Event) => {
-          if (!isPrimaryPointerEvent(e)) return;
-          e.preventDefault();
-          e.stopPropagation();
-          if (!item) return;
-          if (isClaudeConversationSystem()) {
-            clearClaudeReasoningDisplayOverride();
-            setClaudeReasoningModePref(
-              mode.level === "none" ? "auto" : (mode.level as any),
-            );
-          } else {
-            selectedReasoningCache.clear();
-            selectedReasoningCache.set(item.id, mode.level as any);
-            selectedReasoningProviderCache.set(item.id, "unsupported");
-            setLastUsedReasoningLevel(mode.level as any);
-          }
-          setFloatingMenuOpen(reasoningMenu, REASONING_MENU_OPEN_CLASS, false);
-          updateReasoningButton();
-        };
-        option.addEventListener("pointerdown", applyMode);
-        option.addEventListener("click", applyMode);
-        reasoningMenu.appendChild(option);
-      }
-      return;
-    }
-
-    appendDropdownInstruction(
-      reasoningMenu,
-      t("Reasoning level"),
-      "llm-reasoning-menu-section",
-    );
-    if (isClaudeConversationSystem()) {
-      const claudeModes: Array<{
-        value: "auto" | "low" | "medium" | "high" | "xhigh" | "max";
-        label: string;
-      }> = [
-        { value: "auto", label: "Auto" },
-        { value: "low", label: "Low" },
-        { value: "medium", label: "Medium" },
-        { value: "high", label: "High" },
-        { value: "xhigh", label: "XHigh" },
-        { value: "max", label: "Max" },
-      ];
-      const currentMode = getClaudeReasoningDisplayMode();
-      for (const mode of claudeModes) {
-        const option = createElement(
-          body.ownerDocument as Document,
-          "button",
-          "llm-response-menu-item llm-reasoning-option",
-          {
-            type: "button",
-            textContent:
-              currentMode === mode.value ? `\u2713 ${mode.label}` : mode.label,
-          },
-        );
-        const applyClaudeSelection = (e: Event) => {
-          if (!isPrimaryPointerEvent(e)) return;
-          e.preventDefault();
-          e.stopPropagation();
-          if (!item) return;
-          clearClaudeReasoningDisplayOverride();
-          setClaudeReasoningModePref(mode.value as any);
-          setFloatingMenuOpen(reasoningMenu, REASONING_MENU_OPEN_CLASS, false);
-          updateReasoningButton();
-        };
-        option.addEventListener("pointerdown", applyClaudeSelection);
-        option.addEventListener("click", applyClaudeSelection);
-        reasoningMenu.appendChild(option);
-      }
-      return;
-    }
-    if (isCodexConversationSystem()) {
-      const codexModes = getCodexReasoningChoices();
-      const currentMode = getCodexReasoningModePref();
-      appendReasoningChoiceButtons({
-        menu: reasoningMenu,
-        choices: codexModes,
-        currentValue: currentMode,
-        onSelect: (value) => {
-          setCodexReasoningModePref(value);
-          setFloatingMenuOpen(reasoningMenu, REASONING_MENU_OPEN_CLASS, false);
-          updateReasoningButton();
-        },
-      });
-      return;
-    }
-    if (
-      codexDirectController?.appendReasoningChoices({
-        menu: reasoningMenu,
-        renderChoices: appendReasoningChoiceButtons,
-        closeMenu: () => {
-          setFloatingMenuOpen(reasoningMenu, REASONING_MENU_OPEN_CLASS, false);
-        },
-      })
-    ) {
-      return;
-    }
-    if (!enabledLevels.length) {
-      const unavailable = createElement(
-        body.ownerDocument as Document,
-        "button",
-        "llm-response-menu-item llm-reasoning-option",
-        {
-          type: "button",
-          textContent: "Not supported",
-        },
-      );
-      unavailable.disabled = true;
-      reasoningMenu.appendChild(unavailable);
-      return;
-    }
-    for (const optionState of options) {
-      const level = optionState.level;
-      const label = t(
-        getReasoningLevelDisplayLabel(level, provider, currentModel, options),
-      );
-      const option = createElement(
-        body.ownerDocument as Document,
-        "button",
-        "llm-response-menu-item llm-reasoning-option",
-        {
-          type: "button",
-          textContent: selectedLevel === level ? `\u2713 ${label}` : label,
-        },
-      );
-      if (optionState.enabled) {
-        const applyReasoningSelection = (e: Event) => {
-          if (!isPrimaryPointerEvent(e)) return;
-          e.preventDefault();
-          e.stopPropagation();
-          if (!item) return;
-          if (isClaudeConversationSystem()) {
-            const nextMode = optionState.label === "Max" ? "max" : level;
-            clearClaudeReasoningDisplayOverride();
-            setClaudeReasoningModePref(nextMode as any);
-          } else {
-            if (reasoningBtn) delete reasoningBtn.dataset.reasoningAdjustment;
-            selectedReasoningCache.clear();
-            selectedReasoningCache.set(item.id, level);
-            selectedReasoningProviderCache.set(
-              item.id,
-              provider === "unsupported" ? "customized" : provider,
-            );
-            setLastUsedReasoningLevelForProvider(provider, level);
-            if (provider !== "anthropic") {
-              setLastUsedReasoningLevel(level);
-            }
-          }
-          setFloatingMenuOpen(reasoningMenu, REASONING_MENU_OPEN_CLASS, false);
-          updateReasoningButton();
-        };
-        option.addEventListener("pointerdown", applyReasoningSelection);
-        option.addEventListener("click", applyReasoningSelection);
-      } else {
-        option.disabled = true;
-        option.classList.add("llm-reasoning-option-disabled");
-      }
-      reasoningMenu.appendChild(option);
-    }
-  };
-
-  (body as any).__llmApplyResolvedClaudeEffort =
-    applyClaudeResolvedReasoningDisplay;
+  /** What the open card shows; a sync that changes none of it skips the rebuild. */
+  let openCardSignature = "";
+  const currentCardSignature = () =>
+    [
+      modelBtn?.dataset.modelLabel || "",
+      modelBtn?.dataset.effortLabel || "",
+      modelBtn?.dataset.fast || "",
+      readerMenu.getPage(),
+    ].join("\u0001");
 
   const syncModelFromPrefs = (onlyIfChanged = false) => {
     updateModelButton(onlyIfChanged);
-    updateReasoningButton(onlyIfChanged);
-    if (isFloatingMenuOpen(modelMenu)) {
-      rebuildModelMenu();
-    }
-    if (isFloatingMenuOpen(reasoningMenu)) {
-      rebuildReasoningMenu();
-    }
+    if (!isFloatingMenuOpen(modelMenu)) return;
+    // Settings sync and pointer re-entry pass onlyIfChanged; the card's own
+    // choices already updated it in place (a rebuild would end a drag).
+    if (onlyIfChanged && openCardSignature === currentCardSignature()) return;
+    refreshOpenModelMenu();
   };
 
   cleanupModelCapabilitySubscription = subscribeModelCapabilities(() => {
     if (setupHandlersCleaned) return;
     syncModelFromPrefs();
   });
+  // Settings edits to the saved providers: update the model and reasoning
+  // controls in place (chat.ts rebuilds the chat only when needed).
+  cleanupModelProviderSync = registerContextPanelModelSync(body, () => {
+    if (setupHandlersCleaned) return;
+    syncModelFromPrefs(true);
+  });
   codexDirectController = createCodexDirectModelReasoningController({
-    getSelectedEntry: () => (item ? getSelectedModelEntry() : null),
+    getSelectedEntry: () =>
+      item ? panelChoices.getSelectedModelEntry() : null,
     isRuntimeConversationSystem,
     onStateChange: syncModelFromPrefs,
+    getReasoningSelection: panelChoices.getCodexDirectReasoningSelection,
+    setReasoningSelection: panelChoices.setCodexDirectReasoningSelection,
+    getServiceTierChoice: panelChoices.getCodexDirectServiceTier,
+    setServiceTierChoice: panelChoices.setCodexDirectServiceTier,
   });
 
-  (body as any).__llmRefreshContextSourceForCurrentItem = () => {
-    withScrollGuard(chatBox, conversationKey, () => {
-      refreshAutoLoadedPaperContextForCurrentItem();
-      updatePaperPreviewPreservingScroll();
-      syncModelFromPrefs();
-      flushResponsiveLayoutSyncNow();
-      flushPanelStateRefreshNow();
-      if (item && chatBox && !chatBox.childElementCount) {
-        refreshChat(body, item);
-      }
+  let setupHandlersCleaned = false;
+  // Set once the panel's context actions are wired, further below.
+  let addItemsAsDefaultContextForHandle: (
+    zoteroItems: Zotero.Item[],
+  ) => Promise<void> = async () => undefined;
+  // Latest in-place paper switch; only it may re-enable the chat box.
+  let paperItemSwitchToken = 0;
+  let conversationInPlaceSwitchToken = 0;
+  const conversationSwitchInputLock = chatBox
+    ? createChatInputLock(chatBox)
+    : null;
+  /** See standaloneConversationSwitch.ts. */
+  const resolveConversationSwitchForPanel = (
+    nextItem: Zotero.Item,
+  ): StandaloneConversationSwitchDecision => {
+    const currentKind = item ? resolveDisplayConversationKind(item) : null;
+    const nextKind = resolveDisplayConversationKind(nextItem);
+    const panelAlive =
+      !setupHandlersCleaned && Boolean(item) && panelRoot.isConnected;
+    if (panelAlive && (!currentKind || !nextKind)) {
+      return { inPlace: false, reason: "mode-changed" };
+    }
+    const kindOrGlobal = (kind: "global" | "paper" | null) =>
+      kind === "paper" ? "paper" : "global";
+    const nextBasePaper =
+      nextKind === "paper" ? resolveConversationBaseItem(nextItem) : null;
+    const currentBasePaper =
+      currentKind === "paper" ? resolveCurrentPaperBaseItem() : null;
+    return resolveStandaloneConversationSwitch({
+      panelAlive,
+      standalonePanel: isStandalonePanel,
+      sidePanel: isSidePanel,
+      ownershipBlocked: Boolean(panelRoot.dataset.ownershipBlocked),
+      webChat: isWebChatModeActive(),
+      runtimeSwitchInFlight: runtimeSystemSwitchInFlight,
+      inlineEditOpen: Boolean(getInlineEditTarget(body)),
+      current: {
+        system: currentConversationSystem,
+        kind: kindOrGlobal(currentKind),
+        libraryID: getCurrentLibraryID(),
+        basePaperItemID: Number(currentBasePaper?.id || 0),
+      },
+      next: {
+        system: resolveConversationSystemForItem(nextItem) || "upstream",
+        kind: kindOrGlobal(nextKind),
+        libraryID: Number(nextItem.libraryID || 0),
+        basePaperItemID: Number(nextBasePaper?.id || 0),
+      },
     });
   };
+  /**
+   * Adds another panel's handed-over composer context to this composer.
+   * False for a panel with no conversation.
+   */
+  const takeComposerContextHandoff = async (
+    context: ComposerContextHandoff | null | undefined,
+  ): Promise<boolean> => {
+    if (setupHandlersCleaned || !item) return false;
+    const currentItem = item;
+    // Load first: a first load restores the composer's chips and must not
+    // run over the handed-over ones.
+    await ensureConversationLoaded(currentItem, { body });
+    if (setupHandlersCleaned || item !== currentItem) return false;
+    const textKey = getTextContextConversationKey();
+    if (context && textKey) {
+      withScrollGuard(chatBox, conversationKey, () => {
+        addComposerContextHandoff({ itemId: currentItem.id, textKey }, context);
+        updateImagePreviewPreservingScroll();
+        updateFilePreviewPreservingScroll();
+        updatePaperPreviewPreservingScroll();
+        updateSelectedTextPreviewPreservingScroll();
+      });
+    }
+    return true;
+  };
+  /**
+   * "/btw" from this composer: a new side chat takes the composer's context
+   * and, with a `question`, asks it; without one it waits for typing.
+   */
+  const openSideChatFromComposer = (question: string): void => {
+    const takeContext = () => panelHandle.takeComposerContext();
+    const opened = question
+      ? askSideQuestionFromSlashItem(body, question, takeContext)
+      : openSideChatFromSlashItem(body, takeContext);
+    if (!opened) {
+      if (status)
+        setStatus(status, t("Side chats are not available here"), "error");
+      return;
+    }
+    inputBox.value = "";
+    const EvtCtor =
+      (inputBox.ownerDocument?.defaultView as any)?.Event ?? Event;
+    inputBox.dispatchEvent(new EvtCtor("input", { bubbles: true }));
+    persistDraftInputForCurrentConversation();
+  };
+
+  const panelHandle: PanelHandle = {
+    addItemsAsDefaultContext: (zoteroItems) =>
+      addItemsAsDefaultContextForHandle(zoteroItems),
+    addTextContext: (text, options) => {
+      const textContextKey = getTextContextConversationKey();
+      if (setupHandlersCleaned || !item || !textContextKey) return false;
+      let outcome = "empty" as ReturnType<typeof addSelectedTextContext>;
+      withScrollGuard(chatBox, conversationKey, () => {
+        outcome = addSelectedTextContext(body, textContextKey, text, {
+          source: options.source,
+          focusInput: options.focusInput,
+          answerWords: options.answerWords,
+        });
+      });
+      const question = String(options.question || "").trim();
+      const questionSet =
+        Boolean(question) &&
+        (outcome === "added" || outcome === "duplicate") &&
+        updateSelectedTextContextQueryForItem(
+          textContextKey,
+          text,
+          options.source,
+          null,
+          question,
+        );
+      if (outcome !== "added" && !questionSet) return false;
+      updateSelectedTextPreviewPreservingScroll();
+      return outcome === "added";
+    },
+    refreshContextSourceForCurrentItem: () => {
+      withScrollGuard(chatBox, conversationKey, () => {
+        refreshAutoLoadedPaperContextForCurrentItem();
+        updatePaperPreviewPreservingScroll();
+        syncModelFromPrefs();
+        flushResponsiveLayoutSyncNow();
+        flushPanelStateRefreshNow();
+        if (item && chatBox && !chatBox.childElementCount) {
+          refreshChat(body, item);
+        }
+      });
+    },
+    applyResolvedClaudeEffort: applyClaudeResolvedReasoningDisplay,
+    switchToPaperItem: (nextItem, nextBasePaperItem, rebuild) => {
+      // Only the plain paper-chat case moves in place. WebChat, the
+      // standalone window, an open inline edit, a runtime switch in flight,
+      // or a change of mode or runtime all keep the full remount.
+      if (
+        setupHandlersCleaned ||
+        isStandalonePanel ||
+        isSidePanel ||
+        !item ||
+        !panelRoot.isConnected ||
+        panelRoot.dataset.ownershipBlocked ||
+        !isPaperMode() ||
+        isWebChatModeActive() ||
+        runtimeSystemSwitchInFlight ||
+        getInlineEditTarget(body) ||
+        resolveDisplayConversationKind(nextItem) !== "paper" ||
+        (resolveConversationSystemForItem(nextItem) || "upstream") !==
+          currentConversationSystem
+      ) {
+        return false;
+      }
+      const lease = capturePanelOperationLease(body);
+      if (!lease) return false;
+      persistDraftInputForCurrentConversation({ resize: false });
+      // The host is already bound to the next paper, so the mounted scope is
+      // written before syncConversationIdentity runs its ownership check.
+      item = nextItem;
+      basePaperItem =
+        nextBasePaperItem || resolveConversationBaseItem(nextItem);
+      const nextKey = getConversationKey(nextItem);
+      panelRoot.dataset.itemId = nextKey > 0 ? `${nextKey}` : "";
+      panelRoot.dataset.libraryId = nextItem.libraryID
+        ? `${nextItem.libraryID}`
+        : "";
+      panelRoot.dataset.conversationKind = "paper";
+      panelRoot.dataset.conversationSystem = currentConversationSystem;
+      const nextBaseId = Number(basePaperItem?.id || 0);
+      panelRoot.dataset.basePaperItemId = nextBaseId > 0 ? `${nextBaseId}` : "";
+      clearAutoLoadedContextSnapshot();
+      syncConversationIdentity();
+      // Before switchPaperConversation persists the composer as this paper's
+      // draft, the composer must hold this paper's draft, not the last one's.
+      restoreDraftInputForCurrentConversation();
+      // The composer's chips are per paper: show this paper's at once, so
+      // send and chip removal never act on chips the last paper left behind.
+      resetComposePreviewUI();
+      flushPanelStateRefreshNow();
+      syncRequestUiForCurrentConversation();
+      if (status) setStatus(status, t("Ready"), "ready");
+      // The previous paper's messages stay on screen until the next paper's
+      // chat is drawn; they must not take input meanwhile.
+      const switchToken = ++paperItemSwitchToken;
+      const chatDrawsAtSwitch = chatDrawCount;
+      chatBox?.setAttribute("inert", "");
+      void runInPlacePaperSwitch({
+        isLatest: () =>
+          switchToken === paperItemSwitchToken &&
+          !setupHandlersCleaned &&
+          body.querySelector("#llm-main") === panelRoot,
+        switchConversation: async () =>
+          (await switchPaperConversation()) === true,
+        canDrawFallback: () =>
+          item === nextItem && isPanelOperationLeaseCurrent(lease),
+        drawFallback: async () => {
+          await ensureConversationLoaded(nextItem, { body });
+          if (item !== nextItem || !isPanelOperationLeaseCurrent(lease)) {
+            return false;
+          }
+          restoreDraftInputForCurrentConversation();
+          refreshChatPreservingScroll();
+          resetComposePreviewUI();
+          return true;
+        },
+        // The user opened another conversation (history, Library chat) and
+        // it was drawn; leave it alone.
+        movedToOtherConversation: () =>
+          item !== nextItem && chatDrawCount !== chatDrawsAtSwitch,
+        // Nothing drew this paper's chat, so the last paper's messages must
+        // not stay under this paper's identity. Show the same restoring state
+        // a full rebuild starts from, then rebuild: Zotero already rendered
+        // this paper and sends no further render that would.
+        clearUndrawn: () => {
+          renderPanelOwnershipBlocked(
+            body,
+            "paper-switch-in-place",
+            "unresolved",
+          );
+          clearCompletedPanelLifecycleSignature(body);
+        },
+        rebuild,
+        release: () => {
+          chatBox?.removeAttribute("inert");
+        },
+        onError: (err) => {
+          appLogger.warn("LLM: in-place paper switch failed", err);
+        },
+      });
+      return true;
+    },
+    resolveConversationSwitch: (nextItem) =>
+      resolveConversationSwitchForPanel(nextItem),
+    switchConversationInPlace: async (nextItem) => {
+      if (!resolveConversationSwitchForPanel(nextItem).inPlace) return false;
+      const nextKey = getConversationKey(nextItem);
+      if (!Number.isFinite(nextKey) || nextKey <= 0) return false;
+      const isGlobal = resolveDisplayConversationKind(nextItem) === "global";
+      // The last conversation's messages stay on screen until the next one is
+      // drawn; they must not take input meanwhile (retry/edit would act on
+      // the next conversation's history). Only the latest switch clears it.
+      // (Not `inert`: that restyles every message of a long chat.)
+      const switchToken = ++conversationInPlaceSwitchToken;
+      conversationSwitchInputLock?.lock();
+      try {
+        const switched = isGlobal
+          ? await switchGlobalConversation(nextKey, { quietHistory: true })
+          : (await switchPaperConversation(nextKey, {
+              paperItem:
+                resolveConversationBaseItem(nextItem) ||
+                resolveCurrentPaperBaseItem(),
+              quietHistory: true,
+            })) === true;
+        if (
+          switched &&
+          status &&
+          switchToken === conversationInPlaceSwitchToken
+        ) {
+          // Status writes reach only panels showing the request's
+          // conversation, so the last conversation's status would linger.
+          // Start from the text a fresh mount shows, then let this
+          // conversation's own request state (if any) take over.
+          setStatus(
+            status,
+            isGlobal
+              ? t("No active paper context. Type / to add papers.")
+              : t("Ready"),
+            "ready",
+          );
+          syncRequestUiForCurrentConversation();
+        }
+        return switched;
+      } finally {
+        if (switchToken === conversationInPlaceSwitchToken) {
+          conversationSwitchInputLock?.unlock();
+        }
+      }
+    },
+    takeComposerContext: () => {
+      const textKey = getTextContextConversationKey();
+      if (setupHandlersCleaned || !item || !textKey) return null;
+      const itemId = item.id;
+      const handoff = readComposerContextHandoff({ itemId, textKey });
+      withScrollGuard(chatBox, conversationKey, () => {
+        retainPinnedImageState(itemId);
+        retainPinnedFileState(itemId);
+        composeContextStore.attachedConversations.delete(itemId);
+        retainPinnedTextState(textKey);
+        updateImagePreviewPreservingScroll();
+        updateFilePreviewPreservingScroll();
+        updatePaperPreviewPreservingScroll();
+        updateSelectedTextPreviewPreservingScroll();
+      });
+      return handoff;
+    },
+    focusComposer: async (context) => {
+      if (!(await takeComposerContextHandoff(context))) return false;
+      inputBox.focus();
+      return true;
+    },
+    sendQuestion: async (text, context) => {
+      const question = String(text || "").trim();
+      if (!question || !(await takeComposerContextHandoff(context)))
+        return false;
+      inputBox.value = question;
+      const EventCtor =
+        (body.ownerDocument?.defaultView as any)?.Event ?? Event;
+      inputBox.dispatchEvent(new EventCtor("input", { bubbles: true }));
+      await executeSend();
+      return true;
+    },
+    deleteCurrentConversation: async () => {
+      if (setupHandlersCleaned || !item) return false;
+      return historyLifecycleController.queueCurrentConversationDeletion();
+    },
+    startConversationWithTurns: async (input) => {
+      const refusal = seedConversationRefusal({
+        panelAlive: !setupHandlersCleaned && Boolean(item),
+        runtimeSwitchInFlight: runtimeSystemSwitchInFlight,
+        webChat: isWebChatModeActive(),
+        answering: item ? isRequestPending(getConversationKey(item)) : false,
+      });
+      if (refusal) return { ok: false, reason: refusal };
+      const turns = normalizeSeededTurns(input.turns);
+      if (!turns.length) return { ok: false, reason: "failed" };
+      const created = await historyLifecycleController.createSeededConversation(
+        {
+          kind: input.kind,
+          paperItemID: input.paperItemId,
+          messages: buildSeededConversationMessages(
+            { ...input, turns },
+            Date.now(),
+          ),
+          forkSourceConversationKey: input.forkSourceConversationKey,
+        },
+      );
+      if (!created.ok) return created;
+      const shown =
+        !setupHandlersCleaned &&
+        Boolean(item) &&
+        getConversationKey(item as Zotero.Item) === created.conversationKey;
+      let handover = false;
+      if (shown && seededConversationNeedsHandover(created.system)) {
+        // A fresh provider session gets no stored history: the turns go
+        // with the next message as a transcript chip.
+        const chip = buildSeededConversationHandover({ ...input, turns });
+        handover = panelHandle.addTextContext(chip.text, {
+          source: chip.source,
+          focusInput: true,
+        });
+      } else if (shown) {
+        inputBox.focus({ preventScroll: true });
+      }
+      if (shown && item && input.images?.length) {
+        // The next message sends the picture again: no runtime replays an
+        // earlier message's images.
+        const itemId = item.id;
+        const nextImages = [
+          ...composeContextStore.images.list(itemId),
+          ...input.images,
+        ].slice(0, MAX_SELECTED_IMAGES);
+        composeContextStore.images.set(itemId, nextImages);
+        composeContextStore.imagePreviewActiveIndex.set(
+          itemId,
+          nextImages.length - 1,
+        );
+        updateImagePreviewPreservingScroll();
+      }
+      return { ok: true, conversationKey: created.conversationKey, handover };
+    },
+  };
+  publishPanelHandle(body, panelHandle);
 
   const webChatHistoryController = createWebChatHistoryController({
     body,
@@ -6901,12 +7819,18 @@ export function setupHandlers(
     isWebChatMode,
     clearNextWebChatNewChatIntent,
     setSelectedReasoningLevel: (itemId, level) => {
-      selectedReasoningCache.set(itemId, level);
+      selectedReasoningCache.set(
+        reasoningCacheKey(selectionSurface(), itemId),
+        level,
+      );
     },
     setSelectedReasoningProvider: (itemId, provider) => {
-      selectedReasoningProviderCache.set(itemId, provider);
+      selectedReasoningProviderCache.set(
+        reasoningCacheKey(selectionSurface(), itemId),
+        provider,
+      );
     },
-    updateReasoningButton,
+    updateModelButton: () => updateModelButton(),
     setStatusMessage: status
       ? (message, level) => {
           setStatus(status, message, level);
@@ -6930,7 +7854,7 @@ export function setupHandlers(
       // getSelectedModelInfo may not be ready during initial render —
       // fall back to checking the last-used model entry directly.
       try {
-        const lastId = getLastUsedModelEntryId();
+        const lastId = panelChoices.getModelEntryId();
         const entry = lastId ? getModelEntryById(lastId) : null;
         isWebChat = entry?.authMode === "webchat";
       } catch {
@@ -6940,6 +7864,8 @@ export function setupHandlers(
 
     panelRoot.dataset.webchatMode = isWebChat ? "true" : "false";
     syncQueuedFollowUpRegistration();
+    // WebChat keeps the Stacked header out of the "full" stage.
+    scheduleResponsiveLayoutSync();
 
     // Mode controls: WebChat takes the paper slot, with its connection dot,
     // in the Independent tab and the Stacked chip (which names the site), and
@@ -7023,7 +7949,7 @@ export function setupHandlers(
     }
 
     updateRuntimeModeButton();
-    updateRuntimeSystemToggles();
+    updateRuntimeSwitchControls();
 
     // Notify standalone window (or other listeners) of webchat mode change
     hooks?.onWebChatModeChanged?.(isWebChat);
@@ -7051,7 +7977,8 @@ export function setupHandlers(
     // conversation loading.  The parameter-less auto-fire would race with it
     // and resolve to a different (default) conversation, overwriting the
     // explicitly targeted one.
-    if (!isStandalonePanel) {
+    // A side chat's mount controller owns its ephemeral conversation too.
+    if (!isStandalonePanel && !isSidePanel) {
       void switchPaperConversation().catch((err) => {
         appLogger.warn(
           "LLM: Failed to restore paper conversation session",
@@ -7072,7 +7999,7 @@ export function setupHandlers(
     syncModelFromPrefs(true);
     // Another view of this conversation can edit the shared draft. Restore
     // that change without remeasuring an unchanged composer on every visit.
-    if (item && inputBox && !inlineEditTarget) {
+    if (item && inputBox && !getInlineEditTarget(body)) {
       const cache = isWebChatModeActive()
         ? webChatDraftInputCache
         : draftInputCache;
@@ -7095,7 +8022,7 @@ export function setupHandlers(
     if (headerTop) ro.observe(headerTop);
     for (const element of Array.from(
       headerTop?.querySelectorAll(
-        ".llm-header-nav-row, .llm-runtime-system-controls",
+        ".llm-header-nav-row, .llm-header-runtime-controls, .llm-header-actions",
       ) || [],
     ))
       ro.observe(element as Element);
@@ -7107,7 +8034,9 @@ export function setupHandlers(
       ? getSelectedClaudeRuntimeEntry()
       : isCodexConversationSystem()
         ? getSelectedCodexRuntimeEntry()
-        : getSelectedModelEntry();
+        : isAntigravityConversationSystem()
+          ? getSelectedAntigravityRuntimeEntry()
+          : panelChoices.getSelectedModelEntry();
     if (!selected) return null;
     return {
       ...selected,
@@ -7127,6 +8056,9 @@ export function setupHandlers(
     if (isCodexConversationSystem()) {
       return getSelectedCodexRuntimeEntry().advanced;
     }
+    if (isAntigravityConversationSystem()) {
+      return getSelectedAntigravityRuntimeEntry().advanced;
+    }
     return getAdvancedModelParamsForEntry(entryId);
   };
 
@@ -7141,8 +8073,14 @@ export function setupHandlers(
       const mode =
         codexModelCatalogStatus === "ready"
           ? reconcileSelectedCodexReasoningMode()
-          : getCodexReasoningModePref();
+          : panelChoices.getCodexReasoningMode();
       return buildCodexAppServerReasoningConfig(mode);
+    }
+    // The turn carries this surface's level; the runtime applies it to the
+    // agy session. No level means agy's own.
+    if (isAntigravityConversationSystem()) {
+      const level = reconcileSelectedAntigravityThoughtLevel();
+      return level ? { provider: "customized", level } : undefined;
     }
     const directEntry = codexDirectController?.getSelectedEntry();
     if (directEntry) {
@@ -7206,8 +8144,8 @@ export function setupHandlers(
     },
     optimizeImageDataUrl,
     persistAttachmentBlob,
-    selectedImageCache,
-    selectedFileAttachmentCache,
+    selectedImageCache: composeContextStore.images,
+    selectedFileAttachmentCache: composeContextStore.files,
     updateImagePreview,
     updateFilePreview,
     scheduleAttachmentGc,
@@ -7264,6 +8202,7 @@ export function setupHandlers(
     addZoteroItemsAsPaperContext,
   } = paperPickerController;
   closePaperPicker = closePaperPickerFromController;
+  menus.register("paperPicker", closePaperPicker, isPaperPickerOpen);
   const getActiveActionToken = (): ActiveActionToken | null => {
     const caretEnd =
       typeof inputBox.selectionStart === "number"
@@ -7297,10 +8236,8 @@ export function setupHandlers(
     persistDraftInputForCurrentConversation,
     shouldRenderDynamicSlashMenu:
       shouldRenderDynamicSlashMenuForCurrentConversation,
-    shouldRenderSkillSlashMenu:
-      shouldRenderSkillSlashMenuForCurrentConversation,
     isWebChatMode,
-    isClaudeConversationSystem,
+    getRuntimeConversationSystem,
     getCurrentRuntimeMode,
     setCurrentRuntimeMode,
     getCurrentLibraryID,
@@ -7315,7 +8252,6 @@ export function setupHandlers(
     getDoSend: () => doSend,
     closeRetryModelMenu,
     closeModelMenu,
-    closeReasoningMenu,
     closeHistoryNewMenu,
     closeHistoryMenu,
     closeResponseMenu,
@@ -7351,6 +8287,8 @@ export function setupHandlers(
     consumeActiveActionToken,
   } = actionCommandController;
   closeSlashMenu = closeActionSlashMenu;
+  menus.register("slash", closeSlashMenu, isSlashMenuOpen);
+  menus.register("actionPicker", closeActionPicker, isActionPickerOpen);
   clearForcedSkill = clearForcedSkillFromActionController;
 
   if (inputSection && inputBox) {
@@ -7475,7 +8413,6 @@ export function setupHandlers(
   }
 
   const resetComposerInputHeight = (): void => {
-    clearManualTextareaHeight(inputBox);
     resizeTextareaToContent(inputBox);
   };
 
@@ -7483,6 +8420,48 @@ export function setupHandlers(
 
   const getQueuedFollowUpInputs = () =>
     getQueuedFollowUps(getQueuedFollowUpThreadKey());
+
+  const getActiveConversationKey = (): number | null => {
+    const key = item ? getConversationKey(item) : null;
+    return key !== null && Number.isFinite(key) ? key : null;
+  };
+
+  /**
+   * Steers a queued message into the running turn. Delivered, the turn shows
+   * it and it leaves the queue; otherwise it stays queued and is sent when
+   * the turn ends, which the status line says.
+   */
+  const steerQueuedFollowUpInput = async (id: number): Promise<void> => {
+    const result = await steerQueuedFollowUp(getQueuedFollowUpThreadKey(), id);
+    renderQueuedFollowUpInputs();
+    if (!status) return;
+    if (result.status === "delivered") {
+      setStatus(status, t("Steered into the running turn"), "sending");
+    } else if (result.reason === "failed") {
+      setStatus(
+        status,
+        result.message
+          ? `${t("Could not steer; it stays queued")}: ${result.message}`
+          : t("Could not steer; it stays queued"),
+        "warning",
+      );
+    } else {
+      setStatus(status, t("The turn ended first; it will send next"), "ready");
+    }
+  };
+
+  /** Puts a queued message back in the composer to change it. */
+  const editQueuedFollowUpInput = (entry: QueuedFollowUpInput): void => {
+    removeQueuedFollowUp(getQueuedFollowUpThreadKey(), entry.id);
+    const draft = inputBox.value.trim();
+    inputBox.value = draft ? `${entry.text}\n\n${draft}` : entry.text;
+    const EvtCtor =
+      (inputBox.ownerDocument?.defaultView as any)?.Event ?? Event;
+    inputBox.dispatchEvent(new EvtCtor("input", { bubbles: true }));
+    persistDraftInputForCurrentConversation();
+    renderQueuedFollowUpInputs();
+    inputBox.focus();
+  };
 
   renderQueuedFollowUpInputs = () => {
     if (!queueBar) return;
@@ -7496,27 +8475,64 @@ export function setupHandlers(
     const ownerDoc = body.ownerDocument!;
     queueBar.textContent = "";
     queueBar.style.display = "flex";
-
-    const rail = ownerDoc.createElement("div") as HTMLDivElement;
-    rail.className = "llm-queued-input-rail";
+    const steerable = canSteerTurn(getActiveConversationKey());
 
     const list = ownerDoc.createElement("div") as HTMLDivElement;
     list.className = "llm-queued-input-list";
     for (const entry of queuedFollowUpInputs) {
       const row = ownerDoc.createElement("div") as HTMLDivElement;
       row.className = "llm-queued-input-item";
+      row.classList.toggle("llm-queued-input-item-steering", !!entry.steering);
+
+      const tag = ownerDoc.createElement("span") as HTMLSpanElement;
+      tag.className = "llm-queued-input-tag";
+      tag.textContent = entry.steering ? t("Steering") : t("Queued");
 
       const text = ownerDoc.createElement("span") as HTMLSpanElement;
       text.className = "llm-queued-input-chip";
       text.textContent = entry.text;
       text.title = entry.text;
 
+      const steerBtn = ownerDoc.createElement("button") as HTMLButtonElement;
+      steerBtn.type = "button";
+      steerBtn.className = "llm-queued-input-steer";
+      steerBtn.textContent = t("Steer");
+      steerBtn.disabled = !steerable || !!entry.steering;
+      const steerKey = sendKeyLabels().steer;
+      steerBtn.title = !steerable
+        ? t("Sends when the current turn ends")
+        : steerKey
+          ? t("Send into the running turn now ({keys})").replace(
+              "{keys}",
+              steerKey,
+            )
+          : t("Send into the running turn now");
+      steerBtn.addEventListener("click", (event: Event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        void steerQueuedFollowUpInput(entry.id);
+      });
+
+      const editBtn = ownerDoc.createElement("button") as HTMLButtonElement;
+      editBtn.type = "button";
+      editBtn.className = "llm-queued-input-icon llm-queued-input-edit";
+      editBtn.textContent = "\u270e";
+      editBtn.title = t("Edit queued message");
+      editBtn.setAttribute("aria-label", t("Edit queued message"));
+      editBtn.disabled = !!entry.steering;
+      editBtn.addEventListener("click", (event: Event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        editQueuedFollowUpInput(entry);
+      });
+
       const removeBtn = ownerDoc.createElement("button") as HTMLButtonElement;
       removeBtn.type = "button";
-      removeBtn.className = "llm-queued-input-remove";
+      removeBtn.className = "llm-queued-input-icon llm-queued-input-remove";
       removeBtn.textContent = "×";
-      removeBtn.title = "Remove queued input";
-      removeBtn.setAttribute("aria-label", "Remove queued input");
+      removeBtn.title = t("Remove queued message");
+      removeBtn.setAttribute("aria-label", t("Remove queued message"));
+      removeBtn.disabled = !!entry.steering;
       removeBtn.addEventListener("click", (event: Event) => {
         event.preventDefault();
         event.stopPropagation();
@@ -7524,12 +8540,22 @@ export function setupHandlers(
         renderQueuedFollowUpInputs();
       });
 
-      row.append(text, removeBtn);
+      row.append(tag, text, steerBtn, editBtn, removeBtn);
       list.appendChild(row);
     }
 
-    rail.append(list);
-    queueBar.appendChild(rail);
+    const hint = ownerDoc.createElement("div") as HTMLDivElement;
+    hint.className = "llm-queued-input-hint";
+    const keys = sendKeyLabels();
+    hint.textContent = !steerable
+      ? t("Queued messages send when the turn ends")
+      : keys.steer
+        ? t("{send} queues · {steer} steers now")
+            .replace("{send}", keys.send)
+            .replace("{steer}", keys.steer)
+        : t("{send} queues").replace("{send}", keys.send);
+
+    queueBar.append(list, hint);
   };
 
   scheduleQueuedFollowUpDrain = () => {
@@ -7558,11 +8584,36 @@ export function setupHandlers(
     );
   };
 
-  queueFollowUpInput = (text: string) => {
+  /**
+   * The steer key while a turn runs: the draft is queued and steered into
+   * the turn at once, or with an empty draft the oldest queued message is.
+   * Returns false when no turn is running, so the key sends as usual.
+   */
+  steerComposerInput = () => {
+    if (!isQueuedFollowUpSendAvailable()) return false;
+    const draft = inputBox?.value?.trim() ?? "";
+    if (draft && getActiveCommandAction()) return false;
+    let id: number | undefined;
+    if (draft) {
+      if (!queueFollowUpInput(draft)) return false;
+      const queued = getQueuedFollowUpInputs();
+      id = queued[queued.length - 1]?.id;
+    } else {
+      id = getQueuedFollowUpInputs().find((entry) => !entry.steering)?.id;
+    }
+    if (id === undefined) return draft.length > 0;
+    void steerQueuedFollowUpInput(id);
+    return true;
+  };
+
+  queueFollowUpInput = (text, options) => {
     const nextQueue = enqueueQueuedFollowUp(getQueuedFollowUpThreadKey(), text);
-    if (!nextQueue.length) return;
-    inputBox.value = "";
-    persistDraftInputForCurrentConversation();
+    if (!nextQueue.length) return false;
+    // Text that did not come from the composer must not erase its draft.
+    if (!options?.preserveInputDraft) {
+      inputBox.value = "";
+      persistDraftInputForCurrentConversation();
+    }
     renderQueuedFollowUpInputs();
     if (status) {
       setStatus(
@@ -7573,6 +8624,7 @@ export function setupHandlers(
         "ready",
       );
     }
+    return true;
   };
 
   syncRequestUiForCurrentConversation();
@@ -7646,7 +8698,7 @@ export function setupHandlers(
     beginRequest: beginPanelRequest,
     isRequestOwner,
     finishRequest: finishPanelRequest,
-    queueFollowUpInput: (text) => queueFollowUpInput(text),
+    queueFollowUpInput: (text, options) => queueFollowUpInput(text, options),
     resolveContextSource: resolveAutoLoadedContextSourceAsync,
     closeSlashMenu,
     closePaperPicker,
@@ -7663,6 +8715,11 @@ export function setupHandlers(
       selectedCollectionContextCache.get(itemId) || [],
     getSelectedTagContexts: (itemId) =>
       selectedTagContextCache.get(itemId) || [],
+    getAttachedConversations: (itemId) =>
+      composeContextStore.attachedConversations.list(itemId),
+    clearAttachedConversations: (itemId) => {
+      composeContextStore.attachedConversations.delete(itemId);
+    },
     getFullTextPaperContexts: (currentItem, selectedPaperContexts) =>
       getEffectiveFullTextPaperContexts(currentItem, selectedPaperContexts),
     getPdfModePaperContexts: (currentItem, selectedPaperContexts) =>
@@ -7712,13 +8769,13 @@ export function setupHandlers(
     isGlobalMode,
     isClaudeConversationSystem,
     isCodexConversationSystem,
-    normalizeConversationTitleSeed,
+    getRuntimeConversationSystem,
+    finishPendingRuntimeSessionResets: (conversationKey, system) =>
+      finishPendingRuntimeSessionResets({
+        conversationKey,
+        storageSystem: system,
+      }),
     getConversationKey,
-    getConversationWriteGeneration,
-    touchClaudeConversationTitle,
-    touchCodexConversationTitle,
-    touchGlobalConversationTitle,
-    touchPaperConversationTitle,
     getSelectedProfile,
     getCurrentModelName: () => getSelectedModelInfo().currentModel,
     isScreenshotUnsupportedModel,
@@ -7730,6 +8787,19 @@ export function setupHandlers(
     },
     getLatestEditablePair,
     editLatestUserMessageAndRetry,
+    runAutoCompactCommand: ({ item: commandItem, text, profile, advanced }) =>
+      runAutoCompactCommandInChat({
+        body,
+        item: commandItem,
+        text,
+        model: profile?.model,
+        apiBase: profile?.apiBase,
+        authMode: profile?.authMode,
+        providerProtocol: profile?.providerProtocol,
+        modelEntryId: profile?.entryId,
+        modelProviderLabel: profile?.providerLabel,
+        advanced,
+      }),
     sendQuestion: async (opts) => {
       const workflowTestSendInterceptor = getWorkflowTestSendInterceptor();
       if (workflowTestSendInterceptor) {
@@ -7757,29 +8827,19 @@ export function setupHandlers(
       void refreshGlobalHistoryHeader();
     },
     persistDraftInput: persistDraftInputForCurrentConversation,
+    // The library lock keeps the sidebar panels on a Library chat while it
+    // answers. The standalone window does not follow the selection in Library
+    // chat, so its sends neither take nor release that lock.
     autoLockGlobalChat: () => {
       if (isRuntimeConversationSystem()) return;
-      if (!item || !isGlobalMode() || isNoteSession()) return;
-      const ck = conversationKey;
-      if (ck === null) return;
-      const libraryID = getCurrentLibraryID();
-      const existingLock = getLockedGlobalConversationKey(libraryID);
-      if (existingLock) return; // already manually locked — don't override
-      setLockedGlobalConversationKey(libraryID, ck);
-      addAutoLockedGlobalConversationKey(ck);
-      syncConversationIdentity();
+      if (isStandaloneSelectionSurface()) return;
+      if (!item || !isGlobalMode()) return;
+      if (conversationKey !== null)
+        lockLibraryChat({libraryID: getCurrentLibraryID(),conversationKey});
     },
     autoUnlockGlobalChat: () => {
-      if (isRuntimeConversationSystem()) return;
-      const ck = conversationKey;
-      if (ck === null || !isAutoLockedGlobalConversation(ck)) return;
-      removeAutoLockedGlobalConversationKey(ck);
-      const libraryID = getCurrentLibraryID();
-      const currentLock = getLockedGlobalConversationKey(libraryID);
-      if (currentLock === ck) {
-        setLockedGlobalConversationKey(libraryID, null);
-        syncConversationIdentity();
-      }
+      if (isStandaloneSelectionSurface() || conversationKey === null) return;
+      releaseLibraryChat({libraryID: getCurrentLibraryID(),conversationKey});
     },
     onSendSettled:
       __env__ === "test" ? notifyWorkflowTestSendSettled : undefined,
@@ -7799,13 +8859,24 @@ export function setupHandlers(
   const executeSend = async () => {
     // If the inline edit widget is active, route through editUserTurnAndRetry
     // instead of the normal send flow.
-    if (inlineEditTarget && item) {
+    const panelEditTarget = getInlineEditTarget(body);
+    if (panelEditTarget && item) {
       const currentItem = item;
-      const editTarget = inlineEditTarget;
-      const newText = inputBox?.value.trim() ?? "";
+      const editTarget = panelEditTarget;
+      const composerText = inputBox?.value.trim() ?? "";
+      // Read the chips now: endInlineEdit strips their questions below.
+      const textContextKey = getTextContextConversationKey();
+      const selectedContexts = textContextKey
+        ? getSelectedTextContextEntries(textContextKey)
+        : [];
+      // An empty composer still edits the turn when the chips carry questions.
+      const newText = resolveInlineEditSubmitText(
+        composerText,
+        selectedContexts,
+      );
       if (!newText && isRequestPending(getConversationKey(currentItem))) return;
       const inlineRequest = newText
-        ? beginPanelRequest(body, currentItem, "Preparing edited retry...")
+        ? beginPanelRequest(body, currentItem, preparingStatus())
         : null;
       if (newText && !inlineRequest) return;
       let providerDispatchStarted = false;
@@ -7839,15 +8910,17 @@ export function setupHandlers(
           );
         }
         if (!providerDispatchStarted) {
-          inputBox.value = newText;
+          inputBox.value = composerText;
           persistDraftInputForCurrentConversation();
           resetComposerInputHeight();
+          // A refused chip-question edit gets its questions back: endInlineEdit
+          // stripped them, and the composer holds nothing to retry with.
+          if (!composerText && textContextKey) {
+            setSelectedTextContextEntries(textContextKey, selectedContexts);
+            updateSelectedTextPreviewPreservingScroll();
+          }
         }
       };
-      const textContextKey = getTextContextConversationKey();
-      const selectedContexts = textContextKey
-        ? getSelectedTextContextEntries(textContextKey)
-        : [];
       const {
         selectedTexts,
         selectedTextSources,
@@ -7855,12 +8928,16 @@ export function setupHandlers(
         selectedTextNoteContexts,
         selectedCollectionContexts,
         selectedTagContexts,
+        attachedConversations,
       } = buildInlineEditRetryContextSnapshot({
         selectedContexts,
         selectedCollectionContexts: selectedCollectionContextCache.get(
           currentItem.id,
         ),
         selectedTagContexts: selectedTagContextCache.get(currentItem.id),
+        attachedConversations: composeContextStore.attachedConversations.list(
+          currentItem.id,
+        ),
       });
       const contextSource = await resolveAutoLoadedContextSourceAsync().catch(
         (error) => {
@@ -8003,11 +9080,7 @@ export function setupHandlers(
       ].slice(0, MAX_SELECTED_IMAGES);
       const selectedReasoning = getSelectedReasoning();
       const targetRuntimeMode = getCurrentRuntimeMode();
-      inlineEditCleanup?.();
-      setInlineEditCleanup(null);
-      setInlineEditInputSection(null, null, null);
-      setInlineEditSavedDraft("");
-      setInlineEditTarget(null);
+      endInlineEdit(body);
       if (newText) {
         const webchatGreyOut = isWebChatMode();
         let retrySucceeded = false;
@@ -8030,6 +9103,7 @@ export function setupHandlers(
             selectedTextNoteContexts,
             selectedCollectionContexts,
             selectedTagContexts,
+            attachedConversations,
             screenshotImages: images,
             paperContexts: selectedPaperContexts,
             pdfPaperContexts: pdfModePapers,
@@ -8060,6 +9134,18 @@ export function setupHandlers(
         // edit widget (the "Editing" header div) that cleanup left in chatBox.
         refreshConversationPanels(body, currentItem);
       }
+      return;
+    }
+    // "/btw": a new side chat opens with the composer's context, ready to
+    // type in; "/btw question" also asks the question there. The main chat
+    // sends nothing. Checked before the follow-up queue: a side question is
+    // for while the main chat works.
+    const typedSideQuestion = isSideQuestionAvailable(body)
+      ? parseSideQuestionCommand(inputBox?.value ?? "")
+      : null;
+    if (typedSideQuestion !== null) {
+      closeSlashMenu();
+      openSideChatFromComposer(typedSideQuestion);
       return;
     }
     if (isQueuedFollowUpSendAvailable()) {
@@ -8148,10 +9234,106 @@ export function setupHandlers(
     void executeSend();
   });
 
-  if (runtimeModeBtn) {
+  // The runtime badge opens a small menu above it; picking a runtime switches
+  // to it with a fresh draft, like the header buttons.
+  const pickRuntimeFromBadgeMenu = (system: ConversationSystem) => {
+    closeRuntimeMenu();
+    if (system === getConversationSystem()) return;
+    if (hooks?.requestConversationSystem) {
+      hooks.requestConversationSystem(system);
+      return;
+    }
+    void switchRuntimeSystemFromControl(system);
+  };
+  const renderRuntimeMenu = () => {
+    if (!runtimeMenu) return;
+    runtimeMenu.replaceChildren();
+    const state = getRuntimeBadgeState();
+    const currentSystem = getConversationSystem();
+    for (const entry of state.items) {
+      const selected = entry.system === currentSystem;
+      const row = runtimeMenu.ownerDocument.createElement("button");
+      row.type = "button";
+      row.className = "llm-permission-option";
+      row.dataset.runtimeSystem = entry.system;
+      row.setAttribute("role", "menuitemradio");
+      row.setAttribute("aria-checked", String(selected));
+      row.classList.toggle("llm-permission-option-selected", selected);
+      row.classList.add("llm-runtime-menu-row");
+      const icon = runtimeMenu.ownerDocument.createElement("span");
+      icon.className = "llm-runtime-icon";
+      icon.dataset.system = entry.system;
+      icon.setAttribute("aria-hidden", "true");
+      const text = runtimeMenu.ownerDocument.createElement("span");
+      text.textContent = entry.label;
+      row.append(icon, text);
+      row.addEventListener("click", (event: Event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        pickRuntimeFromBadgeMenu(entry.system);
+        runtimeModeBtn?.focus();
+      });
+      runtimeMenu.appendChild(row);
+    }
+    if (state.showAddRuntime) {
+      const separator = runtimeMenu.ownerDocument.createElement("div");
+      separator.className = "llm-runtime-menu-separator";
+      separator.setAttribute("role", "separator");
+      const add = runtimeMenu.ownerDocument.createElement("button");
+      add.type = "button";
+      add.className =
+        "llm-permission-option llm-runtime-menu-row llm-runtime-menu-add";
+      add.setAttribute("role", "menuitem");
+      add.dataset.runtimeAction = state.settingsRowKind;
+      add.textContent =
+        state.settingsRowKind === "configure"
+          ? t("Configure runtimes…")
+          : t("+ Add runtime…");
+      add.addEventListener("click", (event: Event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        closeRuntimeMenu();
+        openPluginPreferencesTab(PREFERENCES_PANE_ID, "agent");
+      });
+      runtimeMenu.append(separator, add);
+    }
+  };
+  const stopRuntimeMenuPointerEvent = (event: Event) => event.stopPropagation();
+  const onRuntimeMenuOutsidePointerDown = (event: Event) => {
+    if (!runtimeMenu || !isFloatingMenuOpen(runtimeMenu)) return;
+    const target = event.target as Node | null;
+    if (
+      target &&
+      (runtimeMenu.contains(target) || runtimeModeBtn?.contains(target))
+    ) {
+      return;
+    }
+    closeRuntimeMenu();
+  };
+  const onRuntimeMenuEscape = (event: Event) => {
+    const keyboardEvent = event as KeyboardEvent;
+    if (
+      keyboardEvent.key !== "Escape" ||
+      !runtimeMenu ||
+      !isFloatingMenuOpen(runtimeMenu)
+    ) {
+      return;
+    }
+    closeRuntimeMenu();
+    runtimeModeBtn?.focus();
+    keyboardEvent.preventDefault();
+    keyboardEvent.stopPropagation();
+  };
+  const runtimeMenuDoc = body.ownerDocument;
+  if (runtimeModeBtn && runtimeMenu) {
     runtimeModeBtn.addEventListener("click", (e: Event) => {
       e.preventDefault();
       e.stopPropagation();
+      if (runtimeModeBtn.disabled) return;
+      if (runtimeModeBtn.getAttribute("aria-expanded") === "true") {
+        closeRuntimeMenu();
+        return;
+      }
       // Same contract as the runtime-system toggles: the fence delivers this
       // click even on a drifted panel, so the handler repairs the drift instead
       // of refusing the only control that can end it.
@@ -8162,23 +9344,26 @@ export function setupHandlers(
       ) {
         return;
       }
-      const nextMode: ChatRuntimeMode =
-        getCurrentRuntimeMode() === "agent" ? "chat" : "agent";
-      setCurrentRuntimeMode(nextMode);
-      updatePaperPreviewPreservingScroll();
-      // Only an explicit toggle updates the sticky default, so implicit
-      // switches (/compact, skill selection) stay scoped to this conversation.
-      setLastUsedRuntimeMode(nextMode);
-      if (status) {
-        setStatus(
-          status,
-          nextMode === "agent"
-            ? t("Agent mode enabled")
-            : t("Chat mode enabled"),
-          "ready",
-        );
+      if (!getRuntimeBadgeState().clickable) return;
+      renderRuntimeMenu();
+      positionFloatingMenu(body, runtimeMenu, runtimeModeBtn, {
+        horizontalAlignment: "center",
+        verticalPlacement: "above",
+      });
+      if (runtimeMenu.scrollHeight <= runtimeMenu.clientHeight) {
+        runtimeMenu.style.overflowY = "hidden";
       }
+      setFloatingMenuOpen(runtimeMenu, FOOTER_PERMISSION_MENU_OPEN_CLASS, true);
+      runtimeModeBtn.setAttribute("aria-expanded", "true");
     });
+    runtimeMenu.addEventListener("pointerdown", stopRuntimeMenuPointerEvent);
+    runtimeMenu.addEventListener("mousedown", stopRuntimeMenuPointerEvent);
+    runtimeMenuDoc.addEventListener(
+      "pointerdown",
+      onRuntimeMenuOutsidePointerDown,
+      true,
+    );
+    runtimeMenuDoc.addEventListener("keydown", onRuntimeMenuEscape, true);
   }
 
   // Enter key (Shift+Enter for newline).
@@ -8200,12 +9385,6 @@ export function setupHandlers(
         moveSlashMenuSelection(-1);
         return;
       }
-      if (ke.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        closeSlashMenu();
-        return;
-      }
       if (ke.key === "Enter" || ke.key === "Tab") {
         e.preventDefault();
         e.stopPropagation();
@@ -8224,12 +9403,6 @@ export function setupHandlers(
         e.preventDefault();
         e.stopPropagation();
         moveActionPickerSelection(-1);
-        return;
-      }
-      if (ke.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        closeActionPicker();
         return;
       }
       if (ke.key === "Enter" || ke.key === "Tab") {
@@ -8262,12 +9435,6 @@ export function setupHandlers(
         e.preventDefault();
         e.stopPropagation();
         handlePaperPickerArrowLeft();
-        return;
-      }
-      if (ke.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        closePaperPicker();
         return;
       }
       if (ke.key === "Enter" || ke.key === "Tab") {
@@ -8317,25 +9484,89 @@ export function setupHandlers(
         }
       }
     }
-    if (ke.key === "Escape" && inlineEditTarget) {
+    if (ke.key === "Escape" && getInlineEditTarget(body)) {
       e.preventDefault();
       e.stopPropagation();
-      inlineEditCleanup?.();
-      setInlineEditCleanup(null);
-      setInlineEditInputSection(null, null, null);
-      setInlineEditSavedDraft("");
-      setInlineEditTarget(null);
+      endInlineEdit(body);
       refreshConversationPanels(body, item);
       return;
     }
-    if (ke.key === "Enter" && !ke.shiftKey) {
+    const sendKeyAction = classifySendBoxKey(ke);
+    if (sendKeyAction === "send" || sendKeyAction === "steer") {
       e.preventDefault();
       e.stopPropagation();
+      // A held Enter that started in an inline selection prompt lands here
+      // as auto-repeat after that box closes; it must not send the draft.
+      if (ke.repeat) return;
+      // While a turn runs, the steer key steers instead of queueing.
+      if (sendKeyAction === "steer" && steerComposerInput()) return;
       void executeSend();
     }
   });
 
-  attachFontScaleShortcutController(panelDoc);
+  const releaseFontScaleShortcut = attachFontScaleShortcutController(panelDoc);
+  attachComposerTextSizeController({
+    panelDoc,
+    button: textSizeBtn,
+    container: (textSizeBtn?.closest(".llm-compose-area") ??
+      null) as HTMLElement | null,
+    menus,
+    // The column the window's stretch handles widen; not its side chats.
+    chatWidth: Boolean(body.closest(".llm-standalone-content-wrapper")),
+  });
+
+  // "Add past conversation": the history popup, listing chats of every system
+  // for this library. Picking a row attaches a reference chip to the composer.
+  const pastConversationPicker = createHistorySearchPopupController({
+    parent: panelRoot,
+    searchPlaceholder: t("Search past chats"),
+    showRuntimeLabel: true,
+    loadEntries: async () =>
+      await listPastConversationEntries({
+        libraryID: getCurrentLibraryID(),
+        excludeConversationKey: item ? getConversationKey(item) : null,
+      }),
+    loadPage: async (limit) =>
+      await listPastConversationPage({
+        libraryID: getCurrentLibraryID(),
+        excludeConversationKey: item ? getConversationKey(item) : null,
+        limit,
+      }),
+    loadDocument: async (entry) => createHistorySearchDocument(entry, []),
+    searchEntries: async (query) =>
+      await searchPastConversationEntries({
+        libraryID: getCurrentLibraryID(),
+        query,
+        excludeConversationKey: item ? getConversationKey(item) : null,
+      }),
+    onSelect: (entry) => {
+      if (!item || !isPastConversationEntry(entry)) return false;
+      const ref = buildAttachedConversationRef(entry, getCurrentLibraryID());
+      if (!ref) return false;
+      const current = composeContextStore.attachedConversations.list(item.id);
+      if (current.length >= MAX_ATTACHED_CONVERSATIONS) {
+        if (status) {
+          setStatus(status, t("Up to 3 past chats per message"), "warning");
+        }
+        return true;
+      }
+      composeContextStore.attachedConversations.replace(
+        item.id,
+        normalizeAttachedConversationRefs([...current, ref]),
+      );
+      updatePaperPreview();
+      return true;
+    },
+    translate: t,
+    log: (...args) => appLogger.warn("LLM: past conversation picker", args),
+    // Rows read exactly like the history search: "(Creator, year)" or
+    // "Library chat", the title, the small "Codex"/"Claude" label, and the
+    // paper title underneath.
+    resolveLabel: (entry) =>
+      historyLifecycleController.resolveHistoryScopeChipLabel(entry),
+    resolveScopeLabel: (entry) =>
+      historyLifecycleController.resolveHistoryScopeLabel(entry),
+  });
 
   attachComposeCaptureController({
     body,
@@ -8346,10 +9577,19 @@ export function setupHandlers(
     slashMenu,
     slashUploadOption,
     slashReferenceOption,
+    slashPastConversationOption,
+    openPastConversationPicker: () => {
+      if (!item) return;
+      pastConversationPicker.open();
+    },
+    getAttachedConversationCount: () =>
+      item ? composeContextStore.attachedConversations.list(item.id).length : 0,
     slashPdfPageOption,
     slashPdfMultiplePagesOption,
+    slashSideChatOption,
+    slashSideQuestionOption,
+    openSideChatFromComposer: () => openSideChatFromComposer(""),
     modelMenu,
-    reasoningMenu,
     retryModelMenu,
     getItem: () => item,
     getConversationKey,
@@ -8394,85 +9634,49 @@ export function setupHandlers(
   openModelMenu = () => {
     if (!modelMenu || !modelBtn) return;
     if ((modelBtn as HTMLButtonElement).disabled) return;
-    closeSlashMenu();
-    closeRetryModelMenu();
-    closeReasoningMenu();
-    closePromptMenu();
-    closeHistoryNewMenu();
-    closeHistoryMenu();
+    menus.closeMany(MENUS_CLOSED_BY_MODEL_MENU);
+    // Refresh cached provider catalogs when the picker is opened.  The current
+    // snapshot renders synchronously; the menu updates when a changed list
+    // lands (failed refreshes back off inside the capability service).
+    void refreshModelCapabilityRegistry();
+    void refreshConfiguredProviderModelCatalogs();
     if (isCodexConversationSystem()) {
-      void ensureCodexModelCatalogLoaded();
+      // A loaded catalog can change while this chat stays mounted. Revalidate
+      // on each user opening and update the menu when model/list returns.
+      void ensureCodexModelCatalogLoaded(true);
     } else if (isClaudeConversationSystem()) {
       // Force: the catalog cache identity (bridge URL, prefs, profile-dir
       // hash, scope) cannot see in-place ~/.claude/settings.json profile
       // changes, so a user-initiated open must revalidate. Non-blocking — the
       // menu opens on the cached list and live-updates when the fetch lands.
       void ensureClaudeModelCatalogLoaded(true);
-    } else if (codexDirectController?.hasConfiguredProvider()) {
-      codexDirectController.ensureCatalog();
+    } else if (isAntigravityConversationSystem()) {
+      // Re-reads the catalog the runtime remembers from its latest session;
+      // agy starts only when it has none yet.
+      void ensureAntigravityModelCatalogLoaded(true);
     }
     updateModelButton();
     flushResponsiveLayoutSyncNow();
     flushPanelStateRefreshNow();
-    rebuildModelMenu();
-    if (!modelMenu.childElementCount) {
-      closeModelMenu();
-      return;
-    }
-    positionFloatingMenu(body, modelMenu, modelBtn);
+    readerMenu.resetPage();
+    recentModelIds = getRecentModelEntryIds(
+      getSelectedModelInfo().selectedEntryId,
+    );
+    refreshOpenModelMenu();
     setFloatingMenuOpen(modelMenu, MODEL_MENU_OPEN_CLASS, true);
   };
 
   closeModelMenu = () => {
     setFloatingMenuOpen(modelMenu, MODEL_MENU_OPEN_CLASS, false);
   };
-
-  openReasoningMenu = () => {
-    if (!reasoningMenu || !reasoningBtn) return;
-    closeSlashMenu();
-    closeRetryModelMenu();
-    closeModelMenu();
-    closePromptMenu();
-    closeHistoryNewMenu();
-    closeHistoryMenu();
-    if (isCodexConversationSystem()) {
-      void ensureCodexModelCatalogLoaded();
-    } else if (codexDirectController?.getSelectedEntry()) {
-      codexDirectController.ensureCatalog();
-    }
-    updateReasoningButton();
-    flushResponsiveLayoutSyncNow();
-    rebuildReasoningMenu();
-    if (!reasoningMenu.childElementCount) {
-      closeReasoningMenu();
-      return;
-    }
-    positionFloatingMenu(body, reasoningMenu, reasoningBtn);
-    setFloatingMenuOpen(reasoningMenu, REASONING_MENU_OPEN_CLASS, true);
-  };
-
-  closeReasoningMenu = () => {
-    setFloatingMenuOpen(reasoningMenu, REASONING_MENU_OPEN_CLASS, false);
-  };
+  menus.register("model", closeModelMenu, isModelMenuOpen);
 
   const openRetryModelMenu = (anchor: HTMLButtonElement) => {
     if (!item || !retryModelMenu) return;
-    closeSlashMenu();
-    closeResponseMenu();
-    closeExportMenu();
-    closePromptMenu();
-    closeHistoryNewMenu();
-    closeHistoryMenu();
-    closeModelMenu();
-    closeReasoningMenu();
-    rebuildRetryModelMenu();
-    if (!retryModelMenu.childElementCount) {
-      closeRetryModelMenu();
-      return;
-    }
-    retryMenuAnchor = anchor;
-    positionFloatingMenu(body, retryModelMenu, anchor);
+    menus.closeMany(MENUS_CLOSED_BY_RETRY_MODEL_MENU);
+    rebuildRetryModelMenu(anchor);
     setFloatingMenuOpen(retryModelMenu, RETRY_MODEL_MENU_OPEN_CLASS, true);
+    positionFloatingMenu(body, retryModelMenu, anchor);
     const focusTarget =
       retryModelMenu.querySelector<HTMLElement>("button:not(:disabled)") ||
       retryModelMenu;
@@ -8480,14 +9684,13 @@ export function setupHandlers(
     focusTarget.focus({ preventScroll: true });
   };
 
-  attachFloatingMenuInteractionController({
+  const releaseFloatingMenuDismiss = attachFloatingMenuInteractionController({
     body,
     panelDoc,
+    menus,
     chatBox,
     modelBtn,
-    reasoningBtn,
     modelMenu,
-    reasoningMenu,
     retryModelMenu,
     slashMenu,
     historyMenu,
@@ -8503,25 +9706,15 @@ export function setupHandlers(
     closePaperChipMineruCacheMenu,
     closePaperChipMenu,
     getItem: () => item,
-    getInlineEditTarget: () => inlineEditTarget,
-    getInlineEditCleanup: () => inlineEditCleanup,
-    clearInlineEdit: () => {
-      setInlineEditCleanup(null);
-      setInlineEditTarget(null);
-    },
+    getInlineEditTarget: () => getInlineEditTarget(body),
+    endInlineEdit: () => endInlineEdit(body),
     closePromptMenu,
     closeRetryModelMenu,
-    getRetryMenuAnchor: () => retryMenuAnchor,
     closePaperPicker,
     closeHistoryRowMenu,
     openRetryModelMenu,
     openModelMenu,
     closeModelMenu,
-    openReasoningMenu,
-    closeReasoningMenu,
-    clearRetryMenuAnchor: () => {
-      retryMenuAnchor = null;
-    },
     isElementNode,
   });
 
@@ -8540,6 +9733,11 @@ export function setupHandlers(
     getItem: () => item,
     getTextContextConversationKey,
     resolveAutoLoadedPaperContext,
+    removeAutoLoadedPaperContext: () => {
+      if (!removeOpenNotePaper(Number(conversationKey || 0))) return false;
+      clearAutoLoadedContextSnapshot();
+      return true;
+    },
     getManualPaperContextsForItem,
     resolvePaperContentSourceMode,
     resolvePaperContextNextSendMode,
@@ -8566,85 +9764,96 @@ export function setupHandlers(
     },
   });
 
-  const unregisterContextSurfaceActions = registerContextSurfaceActionTarget(
-    body,
-    {
-      surfaceKind: isStandalonePanel ? "standalone" : "embedded",
-      addItemsAsDefaultContext: async (zoteroItems) => {
-        const result = await addZoteroItemsAsDefaultContext(
-          {
-            item,
-            resolveAutoLoadedPaperContext,
-            getManualPaperContextsForItem,
-            isPaperContextMineru,
-            getTextContextConversationKey,
-            updatePaperPreviewPreservingScroll,
-            updateSelectedTextPreviewPreservingScroll,
-          },
-          zoteroItems,
-        );
-        if (result.statusMessage && status) {
-          setStatus(
-            status,
-            result.statusMessage,
-            result.statusLevel || "ready",
-          );
-        }
-        inputBox.focus({ preventScroll: true });
-        return result;
+  // Adds Zotero items as default context to this panel's current
+  // conversation (no new conversation). The Zotero "Add as context" action
+  // and the panel handle both use it.
+  const addItemsAsDefaultContextForPanel = async (
+    zoteroItems: Zotero.Item[],
+  ) => {
+    const result = await addZoteroItemsAsDefaultContext(
+      {
+        item,
+        resolveAutoLoadedPaperContext,
+        getManualPaperContextsForItem,
+        isPaperContextMineru,
+        getTextContextConversationKey,
+        updatePaperPreviewPreservingScroll,
+        updateSelectedTextPreviewPreservingScroll,
       },
-      afterItemsAsDefaultContextAdded: (result) => {
-        const prepared = pendingLibraryChatDrop;
-        pendingLibraryChatDrop = null;
-        if (prepared) {
-          if (
-            result.changed &&
-            panelRoot.isConnected &&
-            item &&
-            getConversationKey(item) === prepared.conversationKey
-          ) {
-            // Lock only after the context upsert succeeded, before the next
-            // deferred native render can rebind the panel to its paper.
-            lockLibraryChat(prepared);
-          } else {
-            releaseLibraryChat(prepared);
-          }
-        }
-        if (!result.changed) return;
-        flushPanelStateRefreshNow();
-        if (!isStandalonePanel) return;
-        hooks?.onDefaultContextRendered?.();
-      },
-      prepareItemsAsDefaultContextTarget: isStandalonePanel
-        ? hooks?.prepareItemsAsDefaultContextTarget
-        : async () => {
-            if (pendingLibraryChatDrop) {
-              releaseLibraryChat(pendingLibraryChatDrop);
-            }
+      zoteroItems,
+    );
+    if (result.statusMessage && status) {
+      setStatus(status, result.statusMessage, result.statusLevel || "ready");
+    }
+    inputBox.focus({ preventScroll: true });
+    return result;
+  };
+  addItemsAsDefaultContextForHandle = async (zoteroItems) => {
+    if (setupHandlersCleaned || !item) return;
+    const result = await addItemsAsDefaultContextForPanel(zoteroItems);
+    if (result.changed) flushPanelStateRefreshNow();
+  };
+
+  // The side chat and a torn-off window never capture Zotero's "Add as
+  // context": that action always goes to the one standalone window (or a
+  // sidebar panel).
+  const unregisterContextSurfaceActions =
+    isSidePanel || isTornSurface(selectionSurface())
+      ? () => undefined
+      : registerContextSurfaceActionTarget(body, {
+          surfaceKind: isStandalonePanel ? "standalone" : "embedded",
+          addItemsAsDefaultContext: addItemsAsDefaultContextForPanel,
+          afterItemsAsDefaultContextAdded: (result) => {
+            const prepared = pendingLibraryChatDrop;
             pendingLibraryChatDrop = null;
-            if (isNoteSession() || isWebChatMode()) return false;
-            const lease = capturePanelOperationLease(body);
-            const libraryID = getCurrentLibraryID();
-            if (!lease || !libraryID) return false;
-            const summary = await conversationRepository.createCatalogEntry({
-              system: getConversationSystem(),
-              kind: "global",
-              libraryID,
-            });
-            if (!summary || !isPanelOperationLeaseCurrent(lease)) return false;
-            const prepared = {
-              libraryID,
-              conversationKey: summary.conversationKey,
-            };
-            if (!(await switchGlobalConversation(summary.conversationKey))) {
-              releaseLibraryChat(prepared);
-              return false;
+            if (prepared) {
+              if (
+                result.changed &&
+                panelRoot.isConnected &&
+                item &&
+                getConversationKey(item) === prepared.conversationKey
+              ) {
+                // Lock only after the context upsert succeeded, before the next
+                // deferred native render can rebind the panel to its paper.
+                lockLibraryChat(prepared);
+              } else {
+                releaseLibraryChat(prepared);
+              }
             }
-            pendingLibraryChatDrop = prepared;
-            return true;
+            if (!result.changed) return;
+            flushPanelStateRefreshNow();
+            if (!isStandalonePanel) return;
+            hooks?.onDefaultContextRendered?.();
           },
-    },
-  );
+          prepareItemsAsDefaultContextTarget: isStandalonePanel
+            ? hooks?.prepareItemsAsDefaultContextTarget
+            : async () => {
+                if (pendingLibraryChatDrop) {
+                  releaseLibraryChat(pendingLibraryChatDrop);
+                }
+                pendingLibraryChatDrop = null;
+                if (isWebChatMode()) return false;
+                const lease = capturePanelOperationLease(body);
+                const libraryID = getCurrentLibraryID();
+                if (!lease || !libraryID) return false;
+                const summary = await conversationRepository.createCatalogEntry({
+                  system: getConversationSystem(),
+                  kind: "global",
+                  libraryID,
+                });
+                if (!summary || !isPanelOperationLeaseCurrent(lease)) return false;
+                const prepared = {
+                  libraryID,
+                  conversationKey: summary.conversationKey,
+                };
+                if (!(await switchGlobalConversation(summary.conversationKey))) {
+                  releaseLibraryChat(prepared);
+                  return false;
+                }
+                pendingLibraryChatDrop = prepared;
+                return true;
+              },
+        });
 
   const cancelActiveAgentAction = (options?: {
     requireVisibleReviewCard?: boolean;
@@ -8723,13 +9932,42 @@ export function setupHandlers(
     });
   }
 
-  body.addEventListener("keydown", (e: Event) => {
+  // Escape cancels the review card on screen. The key is heard on the
+  // document, after everything nearer to it has had its turn: in the chat
+  // window from wherever the keyboard is (a click on a history row or on
+  // nothing leaves it outside the panel), in a Zotero window only while the
+  // keyboard is in this panel, where Escape elsewhere belongs to Zotero.
+  const onReviewCardEscape = (e: Event) => {
     const ke = e as KeyboardEvent;
     if (ke.key !== "Escape" || ke.defaultPrevented) return;
+    if (!isStandalonePanel && !body.contains(e.target as Node | null)) return;
+    if (!isOnScreen(body)) return;
     if (!cancelActiveAgentAction({ requireVisibleReviewCard: true })) return;
     e.preventDefault();
     e.stopPropagation();
-  });
+  };
+  runtimeMenuDoc.addEventListener("keydown", onReviewCardEscape);
+
+  // The save key (Cmd/Ctrl+S by default) saves the chat the keyboard is in.
+  // With the keyboard in no chat, the chat window saves its main chat, not a
+  // side chat, and a Zotero window leaves the key alone.
+  const isMainWindowChat = Boolean(
+    body.closest(".llm-standalone-content-wrapper"),
+  );
+  const onSaveChatKey = (e: Event) => {
+    const ke = e as KeyboardEvent;
+    if (ke.defaultPrevented || !matchesShortcut("saveChatNote", ke)) return;
+    const target = e.target as Element | null;
+    const inThisChat = body.contains(target);
+    const inAnotherChat =
+      !inThisChat && Boolean(target?.closest?.("#llm-main"));
+    if (!inThisChat && (!isMainWindowChat || inAnotherChat)) return;
+    if (!isOnScreen(body)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (!ke.repeat) saveChatAsNoteFromKey();
+  };
+  runtimeMenuDoc.addEventListener("keydown", onSaveChatKey);
 
   // Delete conversation button
   if (clearBtn) {
@@ -8756,10 +9994,11 @@ export function setupHandlers(
   }
 
   let disconnectObserverCleanup: (() => void) | null = null;
-  let setupHandlersCleaned = false;
   const cleanupSetupHandlers = () => {
     if (setupHandlersCleaned) return;
     setupHandlersCleaned = true;
+    releaseFontScaleShortcut();
+    releaseFloatingMenuDismiss();
     // WebChat first, exactly where its undo used to sit: the connection-check
     // interval and preload token outlive the detached body otherwise.
     disposeWebChatFeature();
@@ -8770,10 +10009,26 @@ export function setupHandlers(
     quotaControl = null;
     disposeFooterPermissionControl?.();
     disposeFooterPermissionControl = null;
+    runtimeMenuDoc.removeEventListener(
+      "pointerdown",
+      onRuntimeMenuOutsidePointerDown,
+      true,
+    );
+    runtimeMenuDoc.removeEventListener("keydown", onRuntimeMenuEscape, true);
+    runtimeMenuDoc.removeEventListener("keydown", onReviewCardEscape);
+    runtimeMenuDoc.removeEventListener("keydown", onSaveChatKey);
     cleanupMineruPaperSourceObservers?.();
+    cleanupClaudeFastModeReports?.();
+    cleanupClaudeFastModeReports = null;
     cleanupModelCapabilitySubscription?.();
     cleanupModelCapabilitySubscription = null;
+    cleanupModelProviderSync?.();
+    cleanupModelProviderSync = null;
     disposeHistoryActivity?.();
+    disposeHistoryOriginCard?.();
+    // Before the panel's teardown, which would repaint the button.
+    unbindTaskProgressToggle?.();
+    uninstallChatShellResize?.();
     disposeTaskProgressPanel(body);
     disposeConversationTurnNavigator(body);
     disposeChatRendering(body);
@@ -8796,19 +10051,22 @@ export function setupHandlers(
     queuedFollowUpBody.__llmQueuedFollowUpRegisteredThreadKey = null;
     activeContextPanelStateSync.delete(body);
     // Rebuilding the root of a still-mounted body must retain its raw paper
-    // identity. A detached body, however, owns no surviving UI registration.
-    if (!body.isConnected) unregisterContextPanel(body);
-    delete (body as any).__llmApplyResolvedClaudeEffort;
-    delete (body as any).__llmRefreshContextSourceForCurrentItem;
+    // identity. A detached body, or one whose window closed, owns no
+    // surviving UI registration.
+    if (!isLivePanelBody(body)) {
+      unregisterContextPanel(body);
+      releaseInlineEdit(body);
+    }
+    releaseMenuTargets(body);
+    unpublishPanelHandle(body, panelHandle);
     delete (body as any)[SCHEDULE_QUEUED_FOLLOW_UP_DRAIN_PROPERTY];
     delete (body as any)[SCHEDULE_QUEUED_FOLLOW_UP_THREAD_DRAIN_PROPERTY];
-    delete (body as any).__llmScheduleClaudeQueueDrain;
-    delete (body as any).__llmScheduleClaudeThreadQueueDrain;
     delete (body as any).__llmQueueTurnDeletion;
     delete (body as any).__llmSearchPanelHistory;
     panelLifecycle.dispose();
     unregisterContextSurfaceActions();
     disposePendingDeletionSubscriptionForBody(body);
+    disposeConversationCatalogSubscriptionForBody(body);
     void releaseClaudeRuntimeForBody(body);
     if (setupHandlersCleanupByBody.get(body) === cleanupSetupHandlers) {
       setupHandlersCleanupByBody.delete(body);

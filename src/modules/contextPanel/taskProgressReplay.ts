@@ -13,12 +13,12 @@ import { appendMessage } from "../../utils/chatStore";
 import { agentRunTraceCache } from "./agentState";
 import {
   buildAgentEngineDepsForTests,
-  buildCodexNativeTurnCallbacksForTests,
   ensureConversationLoaded,
   getConversationKey,
   refreshChat,
   refreshConversationPanels,
 } from "./chat";
+import { buildCodexNativeTurnCallbacksForTests } from "./codexNative/turnCallbacks";
 import { createCodexNativeActivityTraceController } from "./codexNativeTrace/controller";
 import { createActionCommandLifecycle } from "./setupHandlers/controllers/actionCommandLifecycle";
 import { runAgentActionWithLifecycle } from "./setupHandlers/controllers/actionExecutionRunner";
@@ -29,15 +29,16 @@ import {
   loadedConversationKeys,
   nextRequestId,
   tryBeginRequest,
-  initializedConversationComposeContextKeys,
-  selectedCollectionContextCache,
-  selectedPaperContextCache,
-  selectedTagContextCache,
 } from "./state";
+import { composeContextStore } from "./contexts/composeContextStore";
 import { createStreamingResponse } from "./streamingResponse";
 import { waitForTaskProgressHydrationForTests } from "./taskProgress/history";
 import { flushTaskProgressPanels } from "./taskProgress/panel";
-import { clearTaskProgress, completeTaskRun } from "./taskProgress/store";
+import {
+  clearTaskProgress,
+  completeTaskRun,
+  syncTaskAnswerCitations,
+} from "./taskProgress/store";
 import type { Message } from "./types";
 
 type Panel = { body: HTMLElement; item: Zotero.Item };
@@ -148,6 +149,8 @@ export type CodexTaskProgressReplayHandle = {
   planUpdated: (steps: Array<{ content: string; status?: string }>) => void;
   read: (requestId: string, delta: TaskPaperLedgerDelta) => void;
   answer: (text: string) => void;
+  /** Text of one Codex agent message, as the app server streams it. */
+  agentMessage: (itemId: string, delta: string) => void;
   /** Finish, persist the run's trace and messages, and end the request. */
   finish: () => Promise<void>;
 };
@@ -239,6 +242,9 @@ export async function startCodexTaskProgressReplay(
       void callbacks.onDelta?.(text);
       response.flush("event");
     },
+    agentMessage: (itemId, delta) => {
+      void callbacks.onAgentMessageDelta?.({ itemId, delta });
+    },
     finish: async () => {
       if (finished) return;
       finished = true;
@@ -249,6 +255,7 @@ export async function startCodexTaskProgressReplay(
         runId,
         quoteCitations: assistant.quoteCitations,
       });
+      syncTaskAnswerCitations(key, { runId }, assistant);
       await trace.persist(key, generation, "completed");
       assistant.streaming = false;
       // Stored like a real turn, so the conversation can be reopened.
@@ -347,14 +354,14 @@ export async function setTaskProgressComposerContexts(
   },
 ): Promise<void> {
   const { body, item } = panel;
-  const set = <T>(cache: Map<number, T[]>, list: T[] | undefined) => {
-    if (list?.length) cache.set(item.id, [...list]);
-    else cache.delete(item.id);
-  };
-  set(selectedPaperContextCache, input.paperContexts);
-  set(selectedCollectionContextCache, input.collectionContexts);
-  set(selectedTagContextCache, input.tagContexts);
-  initializedConversationComposeContextKeys.add(getConversationKey(item));
+  const copy = <T>(list: T[] | undefined) => (list ? [...list] : undefined);
+  composeContextStore.papers.replace(item.id, copy(input.paperContexts));
+  composeContextStore.collections.replace(
+    item.id,
+    copy(input.collectionContexts),
+  );
+  composeContextStore.tags.replace(item.id, copy(input.tagContexts));
+  composeContextStore.initializedConversations.mark(item.id);
   // The panel state too: the chips redraw, and Task progress follows them
   // through the same sync a chip added by hand goes through.
   refreshConversationPanels(body, item, { includePanelState: true });
@@ -366,15 +373,13 @@ export async function setTaskProgressComposerContexts(
 export function readTaskProgressComposerContexts(panel: Panel) {
   const id = panel.item.id;
   return {
-    paperItemIds: (selectedPaperContextCache.get(id) || []).map(
-      (paper) => paper.itemId,
-    ),
-    collections: (selectedCollectionContextCache.get(id) || []).map(
-      (collection) => ({
-        collectionId: collection.collectionId,
-        excludedItemIds: collection.excludedItemIds || [],
-      }),
-    ),
+    paperItemIds: composeContextStore.papers
+      .list(id)
+      .map((paper) => paper.itemId),
+    collections: composeContextStore.collections.list(id).map((collection) => ({
+      collectionId: collection.collectionId,
+      excludedItemIds: collection.excludedItemIds || [],
+    })),
     chipLabels: Array.from(
       panel.body.querySelectorAll(
         ".llm-collection-chip-title, .llm-tag-chip-title",
@@ -396,10 +401,10 @@ export async function reopenTaskProgressConversation(
   loadedConversationKeys.delete(key);
   // A restart starts with an empty context bar; the composer then sets it up
   // again from the conversation's history.
-  selectedPaperContextCache.delete(key);
-  selectedCollectionContextCache.delete(key);
-  selectedTagContextCache.delete(key);
-  initializedConversationComposeContextKeys.delete(key);
+  composeContextStore.papers.delete(key);
+  composeContextStore.collections.delete(key);
+  composeContextStore.tags.delete(key);
+  composeContextStore.initializedConversations.forget(key);
   await ensureConversationLoaded(item);
   refreshChat(body, item);
   flushTaskProgressPanels();

@@ -1,11 +1,6 @@
 import type { AgentToolInputValidation } from "../types";
-import type {
-  ChatAttachment,
-  PaperContentSourceMode,
-  PaperContextRef,
-} from "../../shared/types";
-
-export type NoteSaveTarget = "item" | "standalone";
+import type { ChatAttachment, PaperContextRef } from "../../shared/types";
+import { normalizePaperContentSourceMode } from "../../services/context/normalizers";
 
 export function validateObject<T extends Record<string, unknown>>(
   value: unknown,
@@ -58,25 +53,6 @@ function normalizeBracketedArray(value: unknown): unknown[] | null {
     return Array.isArray(parsed) ? parsed : null;
   } catch (_error) {
     return null;
-  }
-}
-
-function normalizePaperContentSourceMode(
-  value: unknown,
-): PaperContentSourceMode | undefined {
-  if (typeof value !== "string") return undefined;
-  const normalized = value.trim().toLowerCase();
-  switch (normalized) {
-    case "text":
-    case "mineru":
-    case "pdf":
-    case "markdown":
-    case "html":
-    case "txt":
-    case "docx":
-      return normalized;
-    default:
-      return undefined;
   }
 }
 
@@ -161,11 +137,13 @@ export function findAttachment(
   args: { attachmentId?: string; name?: string },
 ): ChatAttachment | null {
   const list = Array.isArray(attachments) ? attachments : [];
-  if (!args.attachmentId && !args.name) return null;
-  const matches = list.filter(
-    (entry) =>
-      (!args.attachmentId || entry.id === args.attachmentId) &&
-      (!args.name || entry.name === args.name),
-  );
-  return matches.length === 1 ? matches[0] : null;
+  if (args.attachmentId) {
+    const byId = list.find((entry) => entry.id === args.attachmentId);
+    if (byId) return byId;
+  }
+  if (args.name) {
+    const byName = list.find((entry) => entry.name === args.name);
+    if (byName) return byName;
+  }
+  return null;
 }

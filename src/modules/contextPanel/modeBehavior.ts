@@ -1,7 +1,10 @@
 import type { ChatRuntimeMode, PaperContextRef } from "./types";
+import {
+  isRuntimeConversationSystem,
+  type RuntimeConversationSystem,
+} from "../../core/conversations/conversationSystems";
 
 export type RuntimeModeResolutionInput = {
-  cachedMode?: ChatRuntimeMode | null;
   isRuntimeConversationSystem?: boolean;
   runtimeConversationSystem?:
     | "upstream"
@@ -17,10 +20,10 @@ export type RuntimeModeResolutionInput = {
     directWebPdf?: boolean;
   } | null;
   agentModeEnabled?: boolean;
-  displayConversationKind?: "global" | "paper" | null;
-  noteKind?: "standalone" | "item" | string | null;
-  /** Sticky mode from the last explicit toggle; null when never chosen. */
   lastUsedRuntimeMode?: ChatRuntimeMode | null;
+  cachedMode?: ChatRuntimeMode;
+  noteKind?: string;
+  displayConversationKind?: string;
 };
 
 export function isSamePaperContextRef(
@@ -56,15 +59,28 @@ export function isChatOnlyProfile(
   );
 }
 
+/** The mode each external runtime always runs in. */
+const RUNTIME_CONVERSATION_MODE: Record<
+  RuntimeConversationSystem,
+  ChatRuntimeMode
+> = {
+  codex: "chat",
+  claude_code: "agent",
+  // Antigravity runs through the shared agent engine like Claude Code (D4).
+  antigravity: "agent",
+};
+
+/**
+ * The built-in runtime is always Agent while the Agent feature is on and
+ * WebChat is off. Nothing chosen earlier (a cached per-conversation mode or a
+ * saved last-used mode) changes that. Codex stays chat; Claude Code is agent.
+ */
 export function resolveRuntimeModeForConversation(
   input: RuntimeModeResolutionInput,
 ): ChatRuntimeMode {
-  if (input.runtimeConversationSystem === "codex") return "chat";
-  if (
-    input.isRuntimeConversationSystem ||
-    input.runtimeConversationSystem === "claude_code"
-  ) {
-    return "agent";
+  const runtimeSystem = input.runtimeConversationSystem;
+  if (isRuntimeConversationSystem(runtimeSystem)) {
+    return RUNTIME_CONVERSATION_MODE[runtimeSystem];
   }
   if (input.isWebChat || isChatOnlyProfile(input.profile)) return "chat";
   if (!input.agentModeEnabled) return "chat";
@@ -81,5 +97,5 @@ export function resolveRuntimeModeForConversation(
   ) {
     return input.lastUsedRuntimeMode;
   }
-  return input.profile?.providerProtocol === "responses_api" ? "agent" : "chat";
+  return "agent";
 }

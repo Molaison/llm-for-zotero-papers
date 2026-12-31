@@ -1,3 +1,4 @@
+import { fnv1a32Raw } from "../utils/fnv1a";
 import type {
   WebAccessProvider,
   WebAccessUsage,
@@ -10,6 +11,8 @@ import type {
   WebSourceRecord,
 } from "./types";
 import { WebAccessError } from "./errors";
+import { normalizePageText } from "./pageText";
+import { recordOrEmpty, trimmedString } from "../core/values";
 
 const TAVILY_API_ORIGIN = "https://api.tavily.com";
 const TAVILY_SEARCH_URL = `${TAVILY_API_ORIGIN}/search`;
@@ -28,16 +31,6 @@ export type TavilyTransport = (params: {
   body?: string;
   signal?: AbortSignal;
 }) => Promise<TavilyTransportResponse>;
-
-function asRecord(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
-}
-
-function readString(value: unknown): string {
-  return typeof value === "string" ? value.trim() : "";
-}
 
 function readFiniteNumber(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value)
@@ -144,7 +137,7 @@ function isPrivateIpv6(hostname: string): boolean {
 }
 
 export function normalizePublicWebUrl(value: unknown): string {
-  const raw = readString(value);
+  const raw = trimmedString(value);
   if (!raw) throw new WebAccessError("A web URL is required.", "unsafe_url");
   let url: URL;
   try {
@@ -186,12 +179,7 @@ export function normalizePublicWebUrl(value: unknown): string {
 }
 
 export function buildWebSourceId(url: string): string {
-  let hash = 2166136261;
-  for (let index = 0; index < url.length; index += 1) {
-    hash ^= url.charCodeAt(index);
-    hash = Math.imul(hash, 16777619);
-  }
-  return `web_${(hash >>> 0).toString(36).padStart(7, "0")}`;
+  return `web_${fnv1a32Raw(url).toString(36).padStart(7, "0")}`;
 }
 
 function hostnameForUrl(url: string): string {
@@ -199,11 +187,11 @@ function hostnameForUrl(url: string): string {
 }
 
 function normalizeDisplayText(value: unknown, maxLength: number): string {
-  return readString(value).replace(/\s+/g, " ").slice(0, maxLength).trim();
+  return trimmedString(value).replace(/\s+/g, " ").slice(0, maxLength).trim();
 }
 
 function normalizeOptionalPublicWebUrl(value: unknown): string | undefined {
-  const raw = readString(value);
+  const raw = trimmedString(value);
   if (!raw) return undefined;
   try {
     return normalizePublicWebUrl(raw);
@@ -215,8 +203,9 @@ function normalizeOptionalPublicWebUrl(value: unknown): string | undefined {
 function normalizeSource(
   value: unknown,
   contentField: "content" | "raw_content",
+  wholePage = false,
 ) {
-  const record = asRecord(value);
+  const record = recordOrEmpty(value);
   const url = normalizePublicWebUrl(record.url);
   const hostname = hostnameForUrl(url);
   const siteName =
@@ -234,7 +223,13 @@ function normalizeSource(
   const faviconUrl = normalizeOptionalPublicWebUrl(record.favicon);
   if (faviconUrl) source.faviconUrl = faviconUrl;
   if (contentField === "content" && content) source.snippet = content;
-  if (contentField === "raw_content" && content) source.content = content;
+  if (contentField === "raw_content" && wholePage) {
+    const page = normalizePageText(record.raw_content);
+    if (page.text) source.content = page.text;
+    if (page.truncated) source.truncated = true;
+  } else if (contentField === "raw_content" && content) {
+    source.content = content;
+  }
   const score = readFiniteNumber(record.score);
   if (score !== undefined) source.score = score;
   const publishedDate = normalizeDisplayText(record.published_date, 80);
@@ -243,15 +238,15 @@ function normalizeSource(
 }
 
 function normalizeUsage(value: unknown): WebAccessUsage {
-  return { credits: readNonNegativeNumber(asRecord(value).credits) };
+  return { credits: readNonNegativeNumber(recordOrEmpty(value).credits) };
 }
 
 function readErrorDetail(body: unknown): string {
-  const record = asRecord(body);
+  const record = recordOrEmpty(body);
   const detail = record.detail;
   if (typeof detail === "string") return detail.trim();
-  const nested = asRecord(detail);
-  return readString(nested.error) || readString(record.error);
+  const nested = recordOrEmpty(detail);
+  return trimmedString(nested.error) || trimmedString(record.error);
 }
 
 export class TavilyApiError extends WebAccessError {
@@ -271,8 +266,8 @@ function mapTavilyError(
   body: unknown,
   apiKey: string,
 ): TavilyApiError {
-  const record = asRecord(body);
-  const requestId = readString(record.request_id) || undefined;
+  const record = recordOrEmpty(body);
+  const requestId = trimmedString(record.request_id) || undefined;
   const detail = readErrorDetail(body).split(apiKey).join("[redacted]");
   let message: string;
   let code: ConstructorParameters<typeof WebAccessError>[1];
@@ -361,10 +356,16 @@ export class TavilyClient implements WebAccessProvider {
     if (response.status < 200 || response.status >= 300) {
       throw mapTavilyError(response.status, response.body, this.apiKey);
     }
-    return asRecord(response.body);
+    return recordOrEmpty(response.body);
   }
 
   async search(request: WebSearchRequest): Promise<WebSearchResponse> {
+    if (!request.depth || !request.topic) {
+      throw new WebAccessError(
+        "Tavily requires depth and topic.",
+        "validation",
+      );
+    }
     const body = await this.request(
       "POST",
       TAVILY_SEARCH_URL,
@@ -402,38 +403,59 @@ export class TavilyClient implements WebAccessProvider {
       : [];
     return {
       provider: "tavily",
-      query: readString(body.query) || request.query,
+      query: trimmedString(body.query) || request.query,
       depth: request.depth,
       topic: request.topic,
       results,
       usage: normalizeUsage(body.usage),
-      ...(readString(body.request_id)
-        ? { requestId: readString(body.request_id) }
+      ...(trimmedString(body.request_id)
+        ? { requestId: trimmedString(body.request_id) }
         : {}),
     };
   }
 
   async read(request: WebReadRequest): Promise<WebReadResponse> {
+    const wholePage = Boolean(request.wholePage);
+    if (
+      !wholePage &&
+      (!request.query || !request.depth || !request.chunksPerSource)
+    ) {
+      throw new WebAccessError(
+        "Tavily requires query, depth, and chunksPerSource.",
+        "validation",
+      );
+    }
     const urls = request.urls.map(normalizePublicWebUrl);
     const body = await this.request(
       "POST",
       TAVILY_EXTRACT_URL,
-      {
-        urls,
-        query: request.query,
-        chunks_per_source: request.chunksPerSource,
-        extract_depth: request.depth,
-        include_images: false,
-        include_favicon: true,
-        include_usage: true,
-        format: "text",
-      },
+      wholePage
+        ? {
+            // No query: Tavily returns the whole page, as Markdown so its
+            // headings make the outline.
+            urls,
+            extract_depth: request.depth || "basic",
+            include_images: false,
+            include_favicon: true,
+            include_usage: true,
+            format: "markdown",
+          }
+        : {
+            urls,
+            query: request.query,
+            chunks_per_source: request.chunksPerSource,
+            extract_depth: request.depth,
+            include_images: false,
+            include_favicon: true,
+            include_usage: true,
+            format: "text",
+          },
       request.signal,
     );
     const pages = Array.isArray(body.results)
       ? body.results.flatMap((entry) => {
           try {
-            return [normalizeSource(entry, "raw_content")];
+            return [normalizeSource(entry, "raw_content", wholePage)];
           } catch {
             return [];
           }
@@ -441,7 +463,7 @@ export class TavilyClient implements WebAccessProvider {
       : [];
     const failedResults: WebReadFailure[] = Array.isArray(body.failed_results)
       ? body.failed_results.flatMap((entry) => {
-          const record = asRecord(entry);
+          const record = recordOrEmpty(entry);
           try {
             return [
               {
@@ -463,19 +485,19 @@ export class TavilyClient implements WebAccessProvider {
       pages,
       failedResults,
       usage: normalizeUsage(body.usage),
-      ...(readString(body.request_id)
-        ? { requestId: readString(body.request_id) }
+      ...(trimmedString(body.request_id)
+        ? { requestId: trimmedString(body.request_id) }
         : {}),
     };
   }
 
   async getUsage(signal?: AbortSignal): Promise<WebAccessUsageSnapshot> {
     const body = await this.request("GET", TAVILY_USAGE_URL, undefined, signal);
-    const key = asRecord(body.key);
-    const account = asRecord(body.account);
+    const key = recordOrEmpty(body.key);
+    const account = recordOrEmpty(body.account);
     return {
       provider: "tavily",
-      plan: readString(account.current_plan) || "Unknown",
+      plan: trimmedString(account.current_plan) || "Unknown",
       credential: {
         usage: numberField(key, "usage"),
         limit: numberField(key, "limit"),

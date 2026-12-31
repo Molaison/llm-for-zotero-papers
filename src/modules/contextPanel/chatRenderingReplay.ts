@@ -10,12 +10,12 @@ import {
   nextRequestId,
   tryBeginRequest,
   finishRequest,
-  inlineEditTarget,
-  inlineEditCleanup,
-  inlineEditInputSectionEl,
-  setInlineEditCleanup,
-  setInlineEditTarget,
 } from "./state";
+import {
+  endInlineEdit,
+  getInlineEditBorrowedInputSection,
+  getInlineEditTarget,
+} from "./inlineEditState";
 import { buildContextUsagePresentation } from "./textUtils";
 import { getConversationWriteGeneration } from "../../shared/conversationWriteFence";
 import { persistChatScrollSnapshotForConversationKey } from "./chatScrollSnapshots";
@@ -147,6 +147,29 @@ export async function exerciseChatRenderingLifecycle(panel: {
     const thinkingUpdated =
       wrapper().textContent?.includes("Updated thinking remains visible.") &&
       wrapper().textContent?.includes("Updated model");
+    // Growing thinking text, with the model unchanged, updates in place.
+    const thinkingBefore = wrapper().querySelector<HTMLDetailsElement>(
+      ".llm-agent-reasoning",
+    );
+    const wrapperBeforeThinking = wrapper();
+    for (let n = 0; n < 3; n++) {
+      message.reasoningSummary += ` Streamed thinking ${n}.`;
+      helpers.refreshAssistantMessageSafely(message);
+      await settle();
+    }
+    message.reasoningDetails = "Streamed **details** text.";
+    helpers.refreshAssistantMessageSafely(message);
+    await settle();
+    const thinkingStreamedInPlace =
+      Boolean(thinkingBefore) &&
+      wrapper() === wrapperBeforeThinking &&
+      wrapper().querySelector(".llm-agent-reasoning") === thinkingBefore &&
+      thinkingBefore!.open;
+    const thinkingStreamedText =
+      wrapper().querySelector(".llm-agent-reasoning")?.textContent ?? "";
+    const thinkingTextAppended =
+      thinkingStreamedText.includes("Streamed thinking 2.") &&
+      thinkingStreamedText.includes("Streamed details text.");
     const quote = "The quotation remains readable throughout streaming.";
     message.text = `# Final answer\n\n> ${quote}\n>\n> (Workflow, 2026)\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n[source][ref]\n\n[ref]: https://example.org/paper`;
     helpers.refreshAssistantMessageSafely(message);
@@ -157,6 +180,12 @@ export async function exerciseChatRenderingLifecycle(panel: {
     message.streaming = false;
     helpers.refreshAssistantMessageSafely(message);
     await settle();
+    // The final full render keeps the streamed thinking text.
+    const thinkingFinalText =
+      wrapper().querySelector(".llm-agent-reasoning")?.textContent ?? "";
+    const thinkingFinalMatches =
+      thinkingFinalText.includes("Streamed thinking 2.") &&
+      thinkingFinalText.includes("Streamed details text.");
     const finalQuoteReadable =
       wrapper()
         .querySelector(".llm-quote-card")
@@ -191,6 +220,9 @@ export async function exerciseChatRenderingLifecycle(panel: {
       manualScrollDelta,
       followBottomGap,
       thinkingUpdated: Boolean(thinkingUpdated),
+      thinkingStreamedInPlace,
+      thinkingTextAppended,
+      thinkingFinalMatches,
       streamingQuoteReadable: Boolean(streamingQuoteReadable),
       finalQuoteReadable: Boolean(finalQuoteReadable),
       finalControlsPresent,
@@ -259,11 +291,8 @@ export function createChatTurnPromptProbes(body: HTMLElement): {
     return probe;
   };
   const isPromptEditable = (message: Message): boolean =>
-    Boolean(
-      wrapperOf(message)
-        ?.querySelector(".llm-bubble.user")
-        ?.classList.contains("llm-bubble-editable"),
-    );
+    wrapperOf(message)?.querySelector<HTMLElement>(".llm-message-action-edit")
+      ?.hidden === false;
   return { wrapperOf, probePromptMenu, isPromptEditable, hidePromptMenu };
 }
 
@@ -359,11 +388,11 @@ export async function exerciseCompletedChatTurnRefresh(panel: {
     const promptLockedWhileStreaming =
       !isPromptEditable(prompt) && streamingProbe?.enabled === false;
     wrapperOf(earlierPrompt)
-      ?.querySelector<HTMLElement>(".llm-bubble")
+      ?.querySelector<HTMLElement>(".llm-message-action-edit")
       ?.click();
     await settle();
     const earlierPromptLockedWhileStreaming =
-      !isPromptEditable(earlierPrompt) && !inlineEditTarget;
+      !isPromptEditable(earlierPrompt) && !getInlineEditTarget(body);
     for (let n = 0; n < 3; n++) {
       answer.text += `Streaming paragraph ${n} with evidence.\n\n`;
       helpers.refreshAssistantMessageSafely(answer);
@@ -439,25 +468,24 @@ export async function exerciseCompletedChatTurnRefresh(panel: {
       ),
     };
     wrapperOf(earlierPrompt)
-      ?.querySelector<HTMLElement>(".llm-bubble")
+      ?.querySelector<HTMLElement>(".llm-message-action-edit")
       ?.click();
     await settle();
     return {
       ...result,
       earlierPromptClickOpensEditor:
-        inlineEditTarget?.userTimestamp === earlierPrompt.timestamp &&
+        getInlineEditTarget(body)?.userTimestamp === earlierPrompt.timestamp &&
         Boolean(
           wrapperOf(earlierPrompt)?.querySelector(".llm-inline-edit-wrapper"),
         ),
       earlierPromptEditorUsesOriginalText:
-        inlineEditInputSectionEl?.querySelector<HTMLTextAreaElement>(
-          "#llm-input",
-        )?.value === earlierPrompt.text,
+        getInlineEditBorrowedInputSection(
+          body,
+        ).el?.querySelector<HTMLTextAreaElement>("#llm-input")?.value ===
+        earlierPrompt.text,
     };
   } finally {
-    inlineEditCleanup?.();
-    setInlineEditCleanup(null);
-    setInlineEditTarget(null);
+    endInlineEdit(body);
     body
       .querySelector<HTMLElement>("#llm-prompt-menu")
       ?.style.setProperty("display", "none");

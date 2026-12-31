@@ -18,11 +18,61 @@ export type NoteImageImportInput = {
   };
 };
 
+/** A picture stored with a note, with its natural size when it can be drawn. */
+export type ImportedNoteImage = {
+  key: string;
+  width?: number;
+  height?: number;
+};
+
 export type NoteImageImporter = {
   importNoteImage: (
     params: NoteImageImportInput,
-  ) => Promise<{ key: string } | null>;
+  ) => Promise<ImportedNoteImage | null>;
 };
+
+/**
+ * The one form a new note picture is written in: with its size, as Zotero's
+ * note editor stores it. The editor adds a missing size as soon as the note
+ * is open, and that save would read as a change the user made after the
+ * agent's, so undo would refuse to touch it.
+ */
+export function noteImageHtml(image: ImportedNoteImage, alt: string): string {
+  const size =
+    image.width && image.height
+      ? ` width="${image.width}" height="${image.height}"`
+      : "";
+  return `<img data-attachment-key="${escapeNoteHtml(image.key)}" alt="${escapeNoteHtml(alt)}"${size} />`;
+}
+
+/** The pictures stored with a note, whether or not its text shows them. */
+export function storedNoteImages(note: Zotero.Item): Zotero.Item[] {
+  return Zotero.Items.get(note.getAttachments(true)).filter((item) =>
+    item.isEmbeddedImageAttachment(),
+  );
+}
+
+/** The size the note editor will read, measured as it does: by drawing. */
+async function naturalImageSize(
+  blob: Blob,
+): Promise<{ width: number; height: number } | null> {
+  const win = Zotero.getMainWindow() as unknown as
+    | (Window & { Image: typeof Image; URL: typeof URL })
+    | null;
+  if (!win) return null;
+  const url = win.URL.createObjectURL(blob);
+  try {
+    const image = new win.Image();
+    image.src = url;
+    await image.decode();
+    const { naturalWidth: width, naturalHeight: height } = image;
+    return width > 0 && height > 0 ? { width, height } : null;
+  } catch {
+    return null;
+  } finally {
+    win.URL.revokeObjectURL(url);
+  }
+}
 
 function bytesToArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   return bytes.buffer.slice(
@@ -76,7 +126,7 @@ async function readImageBytes(path: string): Promise<Uint8Array | null> {
 
 export async function importNoteImageAsset(
   params: NoteImageImportInput,
-): Promise<{ key: string } | null> {
+): Promise<ImportedNoteImage | null> {
   try {
     const bytes =
       params.bytes ||
@@ -93,7 +143,8 @@ export async function importNoteImageAsset(
       parentItemID: params.noteItemId,
       saveOptions: params.saveOptions,
     });
-    return attachment?.key ? { key: String(attachment.key) } : null;
+    if (!attachment?.key) return null;
+    return { key: String(attachment.key), ...(await naturalImageSize(blob)) };
   } catch (error) {
     appLogger.warn(
       `[llm-for-zotero] importNoteImageAsset failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -107,9 +158,18 @@ export async function importLocalImagesIntoNote(
   noteItemId: number,
   importer: NoteImageImporter,
   saveOptions?: NoteImageImportInput["saveOptions"],
+  options: {
+    /**
+     * Import only these files (separators read as "/"); every other local
+     * image link is left as it is.
+     */
+    onlyPaths?: ReadonlySet<string>;
+  } = {},
 ): Promise<string> {
   const markdownPattern = /!\[([^\]]*)\]\((file:\/\/\/?[^)]+)\)/g;
   const htmlPattern = /<img\s+[^>]*src\s*=\s*"(file:\/\/\/?[^"]+)"[^>]*\/?>/gi;
+  const allowed = (imagePath: string) =>
+    !options.onlyPaths || options.onlyPaths.has(imagePath.replace(/\\/g, "/"));
   let result = content;
 
   const mdMatches = [...content.matchAll(markdownPattern)];
@@ -117,7 +177,7 @@ export async function importLocalImagesIntoNote(
     const fullMatch = match[0];
     const alt = match[1];
     const imagePath = fileUrlToPath(match[2]);
-    if (!imagePath) continue;
+    if (!imagePath || !allowed(imagePath)) continue;
     try {
       const imported = await importer.importNoteImage({
         imagePath,
@@ -125,10 +185,7 @@ export async function importLocalImagesIntoNote(
         saveOptions,
       });
       if (imported?.key) {
-        result = result.replace(
-          fullMatch,
-          `<img data-attachment-key="${escapeNoteHtml(imported.key)}" alt="${escapeNoteHtml(alt)}" />`,
-        );
+        result = result.replace(fullMatch, noteImageHtml(imported, alt));
       }
     } catch (_err) {
       void _err;
@@ -139,7 +196,7 @@ export async function importLocalImagesIntoNote(
   for (const match of htmlMatches) {
     const fullMatch = match[0];
     const imagePath = fileUrlToPath(match[1]);
-    if (!imagePath) continue;
+    if (!imagePath || !allowed(imagePath)) continue;
     const altMatch = fullMatch.match(/alt\s*=\s*"([^"]*)"/i);
     const alt = altMatch?.[1] || "";
     try {
@@ -149,10 +206,7 @@ export async function importLocalImagesIntoNote(
         saveOptions,
       });
       if (imported?.key) {
-        result = result.replace(
-          fullMatch,
-          `<img data-attachment-key="${escapeNoteHtml(imported.key)}" alt="${escapeNoteHtml(alt)}" />`,
-        );
+        result = result.replace(fullMatch, noteImageHtml(imported, alt));
       }
     } catch (_err) {
       void _err;
@@ -208,9 +262,7 @@ export async function buildGeneratedImagesHtmlForNote(
       });
       if (!imported?.key) continue;
       const alt = image.label || `Generated image ${index + 1}`;
-      blocks.push(
-        `<p><img data-attachment-key="${escapeNoteHtml(imported.key)}" alt="${escapeNoteHtml(alt)}" /></p>`,
-      );
+      blocks.push(`<p>${noteImageHtml(imported, alt)}</p>`);
     } catch (error) {
       appLogger.warn(
         `[llm-for-zotero] Generated image note import failed: ${error instanceof Error ? error.message : String(error)}`,
